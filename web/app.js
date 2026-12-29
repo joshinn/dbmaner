@@ -204,7 +204,7 @@
     import: null,
     /** null or { type: 'delete-project', projectId, projectName, busy, error, returnFocus } */
     modal: null,
-    /** null or { projectId, value, busy, error } — inline rename on the project overview page */
+    /** null or { projectId, value, description, busy, error } — inline edit on the project overview page */
     rename: null,
     ui: {
       sidebarOpen: false,
@@ -356,11 +356,11 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Inline project rename (project overview page)
+  // Inline project editing: name + description (project overview page)
   // ---------------------------------------------------------------------------
 
-  function focusRenameInput(select = false) {
-    const input = document.getElementById('rename-input');
+  function focusEditField(id = 'rename-input', { select = false } = {}) {
+    const input = document.getElementById(id);
     if (!input) return;
     input.focus({ preventScroll: true });
     if (select && typeof input.select === 'function') {
@@ -373,16 +373,25 @@
     }
   }
 
-  function startRename(projectId, currentName) {
+  function clearRenameError(input) {
+    if (!state.rename || !state.rename.error) return;
+    state.rename.error = '';
+    const errorBox = document.querySelector('.rename-error');
+    if (errorBox) errorBox.remove();
+    if (input) input.setAttribute('aria-invalid', 'false');
+  }
+
+  function startRename(projectId, currentName, currentDescription = '') {
     if (state.rename && state.rename.busy) return;
     state.rename = {
       projectId,
       value: currentName || '',
+      description: currentDescription || '',
       busy: false,
       error: '',
     };
     render();
-    focusRenameInput(true);
+    focusEditField('rename-input', { select: true });
   }
 
   function cancelRename() {
@@ -400,17 +409,24 @@
     if (!rename || rename.busy) return;
     const projectId = rename.projectId;
     const name = String(rename.value == null ? '' : rename.value).trim();
+    const description = String(rename.description == null ? '' : rename.description).trim();
 
     if (!name) {
       state.rename = { ...rename, error: '项目名称不能为空。' };
       render();
-      focusRenameInput();
+      focusEditField('rename-input');
       return;
     }
     if (Array.from(name).length > 80) {
       state.rename = { ...rename, error: '项目名称不能超过 80 个字符。' };
       render();
-      focusRenameInput();
+      focusEditField('rename-input');
+      return;
+    }
+    if (Array.from(description).length > 300) {
+      state.rename = { ...rename, error: '项目描述不能超过 300 个字符。' };
+      render();
+      focusEditField('edit-description');
       return;
     }
 
@@ -418,22 +434,30 @@
     render();
 
     try {
-      const data = await apiPatch(`/api/projects/${encodeURIComponent(projectId)}`, { name });
+      const data = await apiPatch(`/api/projects/${encodeURIComponent(projectId)}`, {
+        name,
+        description,
+      });
       const updated = data && data.project ? data.project : null;
       const savedName = updated && updated.name ? updated.name : name;
+      const savedDescription =
+        updated && typeof updated.description === 'string' ? updated.description : description;
 
       const payload = state.project.data;
       if (payload && payload.project && payload.project.id === projectId) {
         payload.project.name = savedName;
+        payload.project.description = savedDescription;
         state.projectCache.set(projectId, payload);
       }
       state.home.projects = (state.home.projects || []).map((project) =>
-        project.id === projectId ? { ...project, ...(updated || {}), name: savedName } : project
+        project.id === projectId
+          ? { ...project, ...(updated || {}), name: savedName, description: savedDescription }
+          : project
       );
 
       state.rename = null;
       render();
-      showToast('项目名称已更新');
+      showToast('项目信息已更新');
       const editButton = document.querySelector('.project-edit');
       if (editButton) editButton.focus({ preventScroll: true });
     } catch (error) {
@@ -443,7 +467,7 @@
         error: error && error.message ? error.message : '保存失败，请稍后重试。',
       };
       render();
-      focusRenameInput();
+      focusEditField('rename-input');
     }
   }
 
@@ -1257,20 +1281,33 @@
     const editing = Boolean(state.rename && state.rename.projectId === project.id);
     const titleArea = editing
       ? `<form class="rename-form" id="rename-form" novalidate>
-          <div class="rename-field">
+          <div class="edit-form-field">
+            <label for="rename-input">项目名称</label>
             <input id="rename-input" class="rename-input" name="name" type="text" maxlength="80" value="${esc(
               state.rename.value
-            )}" placeholder="输入项目名称" autocomplete="off" spellcheck="false" aria-label="项目名称" aria-invalid="${
+            )}" placeholder="输入项目名称" autocomplete="off" spellcheck="false" aria-invalid="${
               state.rename.error ? 'true' : 'false'
             }" ${state.rename.busy ? 'disabled' : ''} />
-            <button type="submit" class="btn btn-primary btn-sm" ${
-              state.rename.busy ? 'disabled' : ''
-            }>${state.rename.busy ? '保存中…' : '保存'}</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-action="cancel-rename" ${
-              state.rename.busy ? 'disabled' : ''
-            }>取消</button>
           </div>
-          <div class="rename-hint">最多 80 个字符 · 按 Enter 保存，Esc 取消</div>
+          <div class="edit-form-field">
+            <label for="edit-description">项目描述</label>
+            <input id="edit-description" class="rename-description" name="description" type="text" maxlength="300" value="${esc(
+              state.rename.description
+            )}" placeholder="可选：简要描述这个项目" autocomplete="off" spellcheck="false" ${
+              state.rename.busy ? 'disabled' : ''
+            } />
+          </div>
+          <div class="rename-form-foot">
+            <div class="rename-hint">名称 1–80 个字符，描述最多 300 个字符 · Enter 保存，Esc 取消</div>
+            <div class="rename-form-actions">
+              <button type="submit" class="btn btn-primary btn-sm" ${
+                state.rename.busy ? 'disabled' : ''
+              }>${state.rename.busy ? '保存中…' : '保存'}</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="cancel-rename" ${
+                state.rename.busy ? 'disabled' : ''
+              }>取消</button>
+            </div>
+          </div>
           ${
             state.rename.error
               ? `<div class="rename-error" role="alert">${icon('alert')}<span>${esc(
@@ -1283,7 +1320,9 @@
           <h1 class="project-title">${esc(project.name)}</h1>
           <button type="button" class="icon-btn project-edit" data-action="start-rename" data-project="${esc(
             project.id
-          )}" data-name="${esc(project.name)}" title="编辑项目名称" aria-label="编辑项目名称 ${esc(
+          )}" data-name="${esc(project.name)}" data-description="${esc(
+            project.description || ''
+          )}" title="编辑项目名称与描述" aria-label="编辑项目名称与描述 ${esc(
             project.name
           )}">${icon('pencil')}</button>
         </div>
@@ -2633,7 +2672,8 @@
       case 'start-rename': {
         const projectId = target.dataset.project || '';
         const currentName = target.dataset.name || '';
-        if (projectId) startRename(projectId, currentName);
+        const currentDescription = target.dataset.description || '';
+        if (projectId) startRename(projectId, currentName, currentDescription);
         break;
       }
 
@@ -2771,12 +2811,13 @@
 
     if (target.id === 'rename-input' && state.rename) {
       state.rename.value = target.value;
-      if (state.rename.error) {
-        state.rename.error = '';
-        const errorBox = document.querySelector('.rename-error');
-        if (errorBox) errorBox.remove();
-        target.setAttribute('aria-invalid', 'false');
-      }
+      clearRenameError(target);
+      return;
+    }
+
+    if (target.id === 'edit-description' && state.rename) {
+      state.rename.description = target.value;
+      clearRenameError(target);
     }
   }
 

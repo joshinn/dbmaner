@@ -19,6 +19,7 @@ use crate::model::{build_model, ModelData, ProjectSummary};
 const INDEX_VERSION: u32 = 1;
 const MAX_FILENAME_CHARS: usize = 160;
 const MAX_PROJECT_NAME_CHARS: usize = 80;
+const MAX_PROJECT_DESCRIPTION_CHARS: usize = 300;
 const DEFAULT_FILENAME: &str = "未命名项目.json";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -75,6 +76,9 @@ struct IndexEntry {
     /// written before name editing existed keep working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    /// Current (possibly user-edited) project description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 pub struct ProjectStore {
@@ -155,6 +159,11 @@ impl ProjectStore {
                     model.project.name = valid_name;
                 }
             }
+            if let Some(saved_description) = entry.description.as_deref() {
+                if let Ok(valid_description) = normalize_project_description(saved_description) {
+                    model.project.description = valid_description;
+                }
+            }
             model.assign_identity(&entry.id, entry.imported_at_ms);
             projects.push(ProjectView {
                 id: entry.id,
@@ -176,6 +185,7 @@ impl ProjectStore {
                     file_name: project.source_file.clone(),
                     imported_at_ms: project.imported_at_ms,
                     name: Some(project.model.project.name.clone()),
+                    description: Some(project.model.project.description.clone()),
                 })
                 .collect();
             if let Err(err) = write_index(&index_path, entries) {
@@ -284,12 +294,23 @@ impl ProjectStore {
         Ok(ImportOutcome::Created(view))
     }
 
-    /// Change the display name of a stored project.  The raw model file is
-    /// left untouched; the new name is persisted in the index and wins over
-    /// the name inside the original JSON.  Returns `Ok(None)` when the id does
-    /// not exist.
-    pub fn rename(&self, id: &str, name: &str) -> Result<Option<ProjectView>, String> {
+    /// Update the display name and (optionally) description of a stored
+    /// project.  The raw model file is left untouched; edited values are
+    /// persisted in the index and win over the original JSON.  Passing `None`
+    /// for `description` keeps the current description.  Returns `Ok(None)`
+    /// when the id does not exist.
+    pub fn update_details(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<Option<ProjectView>, String> {
         let new_name = normalize_project_name(name)?;
+        let requested_description = match description {
+            Some(raw) => Some(normalize_project_description(raw)?),
+            None => None,
+        };
+
         let mut projects = self
             .projects
             .write()
@@ -297,13 +318,19 @@ impl ProjectStore {
         let Some(position) = projects.iter().position(|project| project.id == id) else {
             return Ok(None);
         };
-        if projects[position].model.project.name == new_name {
+
+        let next_description = requested_description
+            .unwrap_or_else(|| projects[position].model.project.description.clone());
+        if projects[position].model.project.name == new_name
+            && projects[position].model.project.description == next_description
+        {
             return Ok(Some(projects[position].clone()));
         }
 
         let mut next_projects = projects.clone();
         let mut model = (*next_projects[position].model).clone();
         model.project.name = new_name;
+        model.project.description = next_description;
         next_projects[position].model = Arc::new(model);
 
         let entries = entries_for(&next_projects);
@@ -353,6 +380,7 @@ fn entries_for(projects: &[ProjectView]) -> Vec<IndexEntry> {
             file_name: project.source_file.clone(),
             imported_at_ms: project.imported_at_ms,
             name: Some(project.model.project.name.clone()),
+            description: Some(project.model.project.description.clone()),
         })
         .collect()
 }
@@ -429,6 +457,19 @@ fn normalize_project_name(raw: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+fn normalize_project_description(raw: &str) -> Result<String, String> {
+    let description = raw.trim();
+    if description.chars().any(|ch| ch.is_control()) {
+        return Err("项目描述不能包含换行或控制字符。".to_string());
+    }
+    if description.chars().count() > MAX_PROJECT_DESCRIPTION_CHARS {
+        return Err(format!(
+            "项目描述不能超过 {MAX_PROJECT_DESCRIPTION_CHARS} 个字符。"
+        ));
+    }
+    Ok(description.to_string())
+}
+
 /// File names are only used for display; never turn them into storage paths.
 fn sanitize_filename(raw: &str) -> String {
     let base = raw
@@ -496,18 +537,63 @@ mod tests {
         assert_eq!(store.count(), 2);
         assert_eq!(store.list_summaries()[0].id, second.view().id);
 
-        // Renaming trims the input, validates it and updates summaries.
-        let renamed_view = store.rename(&first.id, "  巡检项目·改  ").unwrap().unwrap();
-        assert_eq!(renamed_view.model.project.name, "巡检项目·改");
-        assert_eq!(renamed_view.summary().name, "巡检项目·改");
+        // Editing trims inputs, validates them and updates summaries.
+        let edited = store
+            .update_details(&first.id, "  巡检项目·改  ", Some("  改造项目描述  "))
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.model.project.name, "巡检项目·改");
+        assert_eq!(edited.model.project.description, "改造项目描述");
+        assert_eq!(edited.summary().name, "巡检项目·改");
+        assert_eq!(edited.summary().description, "改造项目描述");
         assert_eq!(store.get(&first.id).unwrap().summary().name, "巡检项目·改");
-        assert!(store.rename(&first.id, "   ").is_err());
-        assert!(store.rename(&first.id, "名称\n换行").is_err());
-        assert!(store.rename(&first.id, &"长".repeat(81)).is_err());
-        assert!(store.rename("missing-id", "新名称").unwrap().is_none());
+
+        // Omitting the description keeps the previous one.
+        let renamed_only = store
+            .update_details(&first.id, "巡检项目·改二", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(renamed_only.model.project.name, "巡检项目·改二");
+        assert_eq!(renamed_only.model.project.description, "改造项目描述");
+
+        // An empty description is allowed, then we set it back for persistence.
+        let cleared = store
+            .update_details(&first.id, "巡检项目·改二", Some("   "))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.model.project.description, "");
+        let final_edit = store
+            .update_details(&first.id, "巡检项目·改二", Some("  改造项目描述  "))
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_edit.model.project.description, "改造项目描述");
+
+        assert!(store
+            .update_details(&first.id, "   ", Some("描述"))
+            .is_err());
+        assert!(store
+            .update_details(&first.id, "名称\n换行", Some("描述"))
+            .is_err());
+        assert!(store
+            .update_details(&first.id, &"长".repeat(81), None)
+            .is_err());
+        assert!(store
+            .update_details(&first.id, "正常名称", Some("描述\n换行"))
+            .is_err());
+        assert!(store
+            .update_details(&first.id, "正常名称", Some(&"长".repeat(301)))
+            .is_err());
+        assert!(store
+            .update_details("missing-id", "新名称", None)
+            .unwrap()
+            .is_none());
         assert_eq!(
             store.get(&first.id).unwrap().model.project.name,
-            "巡检项目·改"
+            "巡检项目·改二"
+        );
+        assert_eq!(
+            store.get(&first.id).unwrap().model.project.description,
+            "改造项目描述"
         );
 
         // Invalid JSON is rejected without touching the library.
@@ -527,8 +613,10 @@ mod tests {
         let reopened = ProjectStore::open(&dir).unwrap();
         assert_eq!(reopened.count(), 2);
         let restored = reopened.get(&first.id).unwrap();
-        assert_eq!(restored.model.project.name, "巡检项目·改");
-        assert_eq!(restored.summary().name, "巡检项目·改");
+        assert_eq!(restored.model.project.name, "巡检项目·改二");
+        assert_eq!(restored.model.project.description, "改造项目描述");
+        assert_eq!(restored.summary().name, "巡检项目·改二");
+        assert_eq!(restored.summary().description, "改造项目描述");
         assert_eq!(restored.model.project.source_file, "巡检项目.json");
         assert_eq!(restored.source_file, "巡检项目.json");
         assert_eq!(restored.model.databases.len(), 2);

@@ -50,7 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}",
             get(get_project)
-                .patch(rename_project)
+                .patch(update_project)
                 .delete(delete_project),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
@@ -220,21 +220,29 @@ async fn import_project(
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct RenameRequest {
+#[serde(rename_all = "camelCase")]
+struct UpdateProjectRequest {
     #[serde(default)]
     name: String,
+    /// Optional: when omitted the current description is kept.  An empty
+    /// string clears the description.
+    #[serde(default)]
+    description: Option<String>,
 }
 
-async fn rename_project(
+async fn update_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    payload: Result<Json<RenameRequest>, JsonRejection>,
+    payload: Result<Json<UpdateProjectRequest>, JsonRejection>,
 ) -> Response {
     let Ok(Json(payload)) = payload else {
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
 
-    match state.store.rename(&id, &payload.name) {
+    match state
+        .store
+        .update_details(&id, &payload.name, payload.description.as_deref())
+    {
         Ok(Some(view)) => json_no_store(json!({ "project": view.summary() })),
         Ok(None) => json_error(StatusCode::NOT_FOUND, format!("未找到项目「{id}」。")),
         Err(message) => json_error(StatusCode::BAD_REQUEST, message),
