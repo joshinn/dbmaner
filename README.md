@@ -2,7 +2,7 @@
 
 一个用 **Rust 服务 + 系统浏览器前端** 实现的本地数据库结构浏览工具，支持导入多个 JSON 模型文件，每个文件作为一个独立项目保存在本机。
 
-前端页面、样式和脚本在编译时嵌入可执行文件；运行时不依赖 Node、CDN、网络或外部资源文件。启动可执行文件后会自动打开系统默认浏览器并进入项目库首页。
+前端使用 **Vue 3 + Ant Design Vue**（Vite 构建），构建产物位于 `web/dist`，在编译时通过 `include_str!` 嵌入可执行文件；运行时不依赖 Node、CDN、网络或外部资源文件。启动可执行文件后会自动打开系统默认浏览器并进入项目库首页。
 
 ## 功能
 
@@ -33,7 +33,7 @@
 - **细节体验**：深链接、浏览器前进 / 后退、一键复制表名 / 字段名、Toast 提示、键盘快捷键（`/` 聚焦搜索、`Esc` 清除搜索或关闭抽屉、左右方向键切换页签）、404／加载失败重试页面。
 - **导入反馈**：多文件逐个导入并显示进度；导入结束后汇总新增项目、重复跳过和失败原因（如 JSON 格式错误、根节点不是对象）。
 - **持久化**：项目保存在本地项目库，重启后自动恢复。
-- **安全**：只监听 `127.0.0.1`；模型中的 JDBC 用户名和密码在解析后即被丢弃，不会出现在任何 API 响应或页面中。
+- **安全**：默认监听 `0.0.0.0`（允许局域网设备访问，可用 `--host 127.0.0.1` 限制为仅本机）；模型中的 JDBC 用户名和密码在解析后即被丢弃，不会出现在任何 API 响应或页面中。
 
 ## 快速开始
 
@@ -49,7 +49,11 @@ cargo build --release
 ./target/release/dbv
 ```
 
-默认会在 `127.0.0.1:3860` 启动服务，并自动打开默认浏览器访问项目库首页。如果 `3860` 已被占用，会自动换用一个空闲端口。终端按 `Ctrl+C` 停止服务。
+默认会在 `0.0.0.0:3860` 启动服务（局域网设备可访问），终端会同时打印本机地址与局域网地址，并自动打开默认浏览器访问项目库首页。如果 `3860` 已被占用，会自动换用一个空闲端口。终端按 `Ctrl+C` 停止服务。
+
+> 局域网访问时，若其他设备打不开，请检查本机防火墙是否放行 `dbv.exe` 或对应端口（Windows 首次启动可能弹出「允许访问网络」提示，需勾选专用网络）。
+
+如需仅限本机访问，启动时加 `--host 127.0.0.1`。
 
 **首次启动时项目库为空**：点击页面右上角的「导入 JSON」或空状态中的「选择 JSON 文件」，选择一个或多个 JSON 模型文件即可开始使用。示例文件 `tests/fixtures/sample.pdma.json` 仅用于单元测试，不会在运行时自动加载。
 
@@ -62,6 +66,7 @@ cargo build --release
 选项:
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
   --data <PATH>   启动时导入指定的 JSON 项目文件并保存到项目库（可选，可多次使用）
+  --host <ADDR>   指定监听地址（默认 0.0.0.0，允许局域网设备访问；设为 127.0.0.1 可仅限本机）
   --port <PORT>   指定监听端口（默认 3860；默认端口被占用时自动改用空闲端口）
   --no-open       启动后不自动打开默认浏览器
   -h, --help      显示帮助
@@ -164,9 +169,15 @@ dbv/
 │   └── fixtures/
 │       └── sample.pdma.json   # 仅用于单元测试的样例模型
 └── web/
-    ├── index.html             # 单页应用外壳（include_str! 嵌入）
-    ├── styles.css             # 完整响应式样式（include_str! 嵌入）
-    └── app.js                 # 无框架前端逻辑（include_str! 嵌入）
+    ├── package.json           # Vue 3 + Ant Design Vue + Vite 依赖与构建脚本
+    ├── vite.config.js         # 固定产物名配置（assets/app.js、assets/app.css）
+    ├── index.html             # Vite 入口页面
+    ├── src/                   # Vue 组件、路由、API、状态管理与样式
+    └── dist/                  # 构建产物（include_str! 嵌入，随仓库提供）
+        ├── index.html
+        └── assets/
+            ├── app.js
+            └── app.css
 ```
 
 ## HTTP 接口
@@ -174,7 +185,7 @@ dbv/
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /`、`GET /projects/...` | 返回内嵌单页应用，支持前端路由刷新与深链接 |
-| `GET /assets/styles.css`、`GET /assets/app.js` | 返回内嵌静态资源 |
+| `GET /assets/app.css`、`GET /assets/app.js` | 返回内嵌静态资源 |
 | `GET /api/health` | 健康检查与项目数量 |
 | `GET /api/projects` | 项目库列表：每个项目的摘要（按最新导入排序，不含完整表结构） |
 | `POST /api/projects/import?filename=<name>` | 导入 JSON 项目。请求体为文件原始内容；成功返回 `201` 和 `{ created, project }`，重复内容返回 `200`、`created: false`，校验失败返回 `400` 和 `{ error }` |
@@ -199,7 +210,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
-node --check web/app.js
+cd web && npm ci && npm run build
 ```
 
 Rust 单元测试覆盖：模型解析与计数、引擎类型映射、关系解析、非对象 JSON 根节点拒绝、JDBC URL 解析、空集合／`null` 容错、凭据不序列化、项目库导入／持久化／去重／改名与描述编辑／数据库增删改与完整数据库信息编辑（多引擎切换）／表的增删与持久化（含关联关系过滤、新建空表与同名重建）／移除／损坏索引恢复、命令行参数解析等。
@@ -207,5 +218,5 @@ Rust 单元测试覆盖：模型解析与计数、引擎类型映射、关系解
 ## 技术栈
 
 - Rust 2021（`axum 0.8`、`tokio`、`serde` / `serde_json`）
-- 原生 HTML / CSS / JavaScript（无前端构建步骤、无第三方前端库）
+- Vue 3 + Ant Design Vue 4 + Vue Router 4 + Vite（构建产物内嵌，运行时无外部依赖）
 - 编译产物：`target/release/dbv`

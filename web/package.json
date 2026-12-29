@@ -1,0 +1,21 @@
+{
+  "name": "dbv-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "DBV frontend: Vue 3 + Ant Design Vue, embedded into the Rust binary",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "ant-design-vue": "^4.2.6",
+    "vue": "^3.5.13",
+    "vue-router": "^4.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.0",
+    "vite": "^6.2.0"
+  }
+}

@@ -1,5 +1,7 @@
 /target
 /.dbv-data
 .target
+/web/node_modules
+/.workbuddy
 tests
 .DS_Store

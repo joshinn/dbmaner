@@ -1,7 +1,8 @@
 //! HTTP layer: embedded web assets and the JSON API.
 //!
-//! The frontend below is compiled into the binary with `include_str!`; at
-//! runtime the executable does not read any HTML/CSS/JS from disk.
+//! The Vue 3 + Ant Design Vue bundle built into `web/dist` is compiled into the
+//! binary with `include_str!`; at runtime the executable does not read any
+//! HTML/CSS/JS from disk.
 
 use axum::{
     body::{Body, Bytes},
@@ -20,9 +21,9 @@ use crate::store::{
     DatabaseEditError, DatabaseInfoUpdate, ProjectStore, ProjectView, TableEditError,
 };
 
-pub const INDEX_HTML: &str = include_str!("../web/index.html");
-pub const STYLES_CSS: &str = include_str!("../web/styles.css");
-pub const APP_JS: &str = include_str!("../web/app.js");
+pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
+pub const STYLES_CSS: &str = include_str!("../web/dist/assets/app.css");
+pub const APP_JS: &str = include_str!("../web/dist/assets/app.js");
 
 /// Maximum accepted JSON payload for one imported project.
 pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
@@ -44,7 +45,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/favicon.ico", get(favicon))
-        .route("/assets/styles.css", get(styles))
+        .route("/assets/app.css", get(styles))
         .route("/assets/app.js", get(script))
         .route("/api/health", get(health))
         .route("/api/projects", get(list_projects))

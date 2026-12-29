@@ -5,9 +5,10 @@ mod store;
 use std::env;
 use std::fs;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::str::FromStr;
 
 use tokio::net::TcpListener;
 
@@ -20,6 +21,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct Options {
     store: Option<PathBuf>,
     data: Vec<PathBuf>,
+    host: Option<IpAddr>,
     port: Option<u16>,
     no_open: bool,
 }
@@ -40,6 +42,7 @@ fn print_help() {
 选项:
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
   --data <PATH>   启动时导入指定的 JSON 项目文件并保存到项目库（可选，可多次使用）
+  --host <ADDR>   指定监听地址（默认 0.0.0.0，允许局域网设备访问；设为 127.0.0.1 可仅限本机）
   --port <PORT>   指定监听端口（默认 {DEFAULT_PORT}；默认端口被占用时自动改用空闲端口）
   --no-open       启动后不自动打开默认浏览器
   -h, --help      显示本帮助
@@ -48,8 +51,14 @@ fn print_help() {
 默认启动后不会加载任何示例文件。系统会使用本地项目库中已保存的项目；
 首次使用请在页面中点击「导入 JSON」选择一个或多个模型文件。
 
-服务只监听本机 127.0.0.1。默认情况下启动后会打开系统默认浏览器并进入项目库首页。"
+服务默认监听 0.0.0.0，同一局域网内的设备可通过终端显示的局域网地址访问。
+如需只允许本机访问，请使用 --host 127.0.0.1。启动后会打开系统默认浏览器进入项目库首页。"
     );
+}
+
+fn parse_host(text: &str) -> Result<IpAddr, String> {
+    IpAddr::from_str(text)
+        .map_err(|_| format!("无效的监听地址「{text}」，请使用 IPv4 或 IPv6 地址。"))
 }
 
 fn parse_port(text: &str) -> Result<u16, String> {
@@ -57,11 +66,30 @@ fn parse_port(text: &str) -> Result<u16, String> {
         .map_err(|_| format!("无效的端口号「{text}」，应为 0-65535 之间的整数。"))
 }
 
+/// Best-effort detection of the primary LAN IPv4 address for the startup banner.
+/// UDP connect only chooses a route; no packets are sent.
+fn detect_lan_ip() -> Option<Ipv4Addr> {
+    for target in ["8.8.8.8:80", "1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80"] {
+        if let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            if socket.connect(target).is_ok() {
+                if let Ok(SocketAddr::V4(addr)) = socket.local_addr() {
+                    let ip = *addr.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
     let mut args = args.into_iter();
     let mut options = Options {
         store: None,
         data: Vec::new(),
+        host: None,
         port: None,
         no_open: false,
     };
@@ -83,6 +111,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
                     .ok_or_else(|| "--store 后面需要跟一个存储目录路径。".to_string())?;
                 options.store = Some(PathBuf::from(value));
             }
+            "--host" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--host 后面需要跟一个监听地址。".to_string())?;
+                options.host = Some(parse_host(&value)?);
+            }
             "--port" => {
                 let value = args
                     .next()
@@ -102,6 +136,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String> {
                     return Err("--store= 后面需要跟一个存储目录路径。".to_string());
                 }
                 options.store = Some(PathBuf::from(value));
+            }
+            _ if arg.starts_with("--host=") => {
+                let value = &arg["--host=".len()..];
+                if value.is_empty() {
+                    return Err("--host= 后面需要跟一个监听地址。".to_string());
+                }
+                options.host = Some(parse_host(value)?);
             }
             _ if arg.starts_with("--port=") => {
                 let value = &arg["--port=".len()..];
@@ -221,21 +262,22 @@ async fn run(options: Options) -> Result<(), String> {
         }
     }
 
-    // 2. Bind to localhost only.
+    // 2. Bind to all interfaces by default so LAN devices can reach the server.
+    let host = options.host.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     let listener = match options.port {
-        Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        Some(port) => TcpListener::bind(SocketAddr::new(host, port))
             .await
-            .map_err(|err| format!("无法监听 127.0.0.1:{port}：{err}"))?,
-        None => match TcpListener::bind((Ipv4Addr::LOCALHOST, DEFAULT_PORT)).await {
+            .map_err(|err| format!("无法监听 {host}:{port}：{err}"))?,
+        None => match TcpListener::bind(SocketAddr::new(host, DEFAULT_PORT)).await {
             Ok(listener) => listener,
             Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
                 eprintln!("提示：默认端口 {DEFAULT_PORT} 已被占用，自动改用空闲端口。");
-                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                TcpListener::bind(SocketAddr::new(host, 0))
                     .await
-                    .map_err(|err| format!("无法监听本地空闲端口：{err}"))?
+                    .map_err(|err| format!("无法监听 {host} 的空闲端口：{err}"))?
             }
             Err(err) => {
-                return Err(format!("无法监听 127.0.0.1:{DEFAULT_PORT}：{err}"));
+                return Err(format!("无法监听 {host}:{DEFAULT_PORT}：{err}"));
             }
         },
     };
@@ -245,12 +287,20 @@ async fn run(options: Options) -> Result<(), String> {
         .map_err(|err| format!("无法获取监听地址：{err}"))?
         .port();
     let url = format!("http://127.0.0.1:{port}/");
+    let lan_url = if host.is_unspecified() {
+        detect_lan_ip().map(|ip| format!("http://{ip}:{port}/"))
+    } else {
+        Some(format!("http://{host}:{port}/"))
+    };
 
     // 3. Print a compact banner before opening the browser.
     println!();
     println!("  DBV · 数据库结构浏览器  v{VERSION}");
     println!("  ────────────────────────────────────────────────────────");
     println!("  本地地址    {url}");
+    if let Some(lan_url) = &lan_url {
+        println!("  局域网地址  {lan_url}");
+    }
     println!("  项目存储    {}", store.dir().display());
     let project_count = store.count();
     if project_count == 0 {
@@ -393,6 +443,16 @@ mod tests {
     fn rejects_bad_port() {
         assert!(parse_args(["--port".to_string(), "not-a-port".to_string()]).is_err());
         assert!(parse_args(["--port".to_string(), "70000".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parses_host_option() {
+        let cli = parse_args(["--host=127.0.0.1".to_string()]).unwrap();
+        match cli {
+            Cli::Run(options) => assert_eq!(options.host, Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            _ => panic!("expected run options"),
+        }
+        assert!(parse_args(["--host".to_string(), "not-an-ip".to_string()]).is_err());
     }
 
     #[test]
