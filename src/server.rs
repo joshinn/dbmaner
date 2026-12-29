@@ -12,11 +12,13 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary};
-use crate::store::ProjectStore;
+use crate::store::{
+    DatabaseEditError, DatabaseInfoUpdate, ProjectStore, ProjectView, TableEditError,
+};
 
 pub const INDEX_HTML: &str = include_str!("../web/index.html");
 pub const STYLES_CSS: &str = include_str!("../web/styles.css");
@@ -52,6 +54,20 @@ pub fn router(state: AppState) -> Router {
             get(get_project)
                 .patch(update_project)
                 .delete(delete_project),
+        )
+        .route("/api/projects/{id}/databases", post(create_database))
+        .route(
+            "/api/projects/{id}/databases/{db_id}",
+            axum::routing::patch(update_database).delete(delete_database),
+        )
+        .route(
+            "/api/projects/{id}/databases/{db_id}/info",
+            axum::routing::patch(update_database_info),
+        )
+        .route("/api/projects/{id}/tables", post(create_table))
+        .route(
+            "/api/projects/{id}/tables/{table_key}",
+            axum::routing::delete(delete_table),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .fallback(fallback)
@@ -246,6 +262,194 @@ async fn update_project(
         Ok(Some(view)) => json_no_store(json!({ "project": view.summary() })),
         Ok(None) => json_error(StatusCode::NOT_FOUND, format!("未找到项目「{id}」。")),
         Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DatabaseNameRequest {
+    #[serde(default)]
+    name: String,
+}
+
+fn project_payload_response(view: &ProjectView, status: StatusCode) -> Response {
+    let databases = view.model.databases.iter().map(|db| &db.detail).collect();
+    let payload = ProjectResponse {
+        project: &view.model.project,
+        databases,
+    };
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(payload),
+    )
+        .into_response()
+}
+
+fn database_error_response(error: DatabaseEditError) -> Response {
+    let message = error.message();
+    match error {
+        DatabaseEditError::ProjectNotFound | DatabaseEditError::DatabaseNotFound => {
+            json_error(StatusCode::NOT_FOUND, message)
+        }
+        DatabaseEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
+        DatabaseEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+async fn create_database(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<DatabaseNameRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    match state.store.add_database(&project_id, &payload.name) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => database_error_response(error),
+    }
+}
+
+async fn update_database(
+    State(state): State<AppState>,
+    Path((project_id, database_id)): Path<(String, String)>,
+    payload: Result<Json<DatabaseNameRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    match state
+        .store
+        .update_database(&project_id, &database_id, &payload.name)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => database_error_response(error),
+    }
+}
+
+async fn delete_database(
+    State(state): State<AppState>,
+    Path((project_id, database_id)): Path<(String, String)>,
+) -> Response {
+    match state.store.remove_database(&project_id, &database_id) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => database_error_response(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DatabaseInfoRequest {
+    name: String,
+    engine_key: Option<String>,
+    host: Option<String>,
+    port: Option<Value>,
+    database: Option<String>,
+    driver: Option<String>,
+}
+
+fn parse_port_update(value: Option<&Value>) -> Result<Option<Option<u16>>, String> {
+    let invalid = || "端口必须是 1-65535 之间的整数，或留空。".to_string();
+    match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Ok(Some(None));
+            }
+            let port: u16 = text.parse().map_err(|_| invalid())?;
+            if port == 0 {
+                return Err(invalid());
+            }
+            Ok(Some(Some(port)))
+        }
+        Some(Value::Number(number)) => {
+            let port = number.as_u64().ok_or_else(invalid)?;
+            if !(1..=65535).contains(&port) {
+                return Err(invalid());
+            }
+            Ok(Some(Some(port as u16)))
+        }
+        Some(_) => Err(invalid()),
+    }
+}
+
+async fn update_database_info(
+    State(state): State<AppState>,
+    Path((project_id, database_id)): Path<(String, String)>,
+    payload: Result<Json<DatabaseInfoRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let port = match parse_port_update(payload.port.as_ref()) {
+        Ok(port) => port,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+    let update = DatabaseInfoUpdate {
+        name: payload.name,
+        engine_key: payload.engine_key,
+        host: payload.host,
+        port,
+        database: payload.database,
+        driver: payload.driver,
+    };
+    match state
+        .store
+        .update_database_info(&project_id, &database_id, &update)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => database_error_response(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CreateTableRequest {
+    key: String,
+    name: String,
+    group_id: String,
+}
+
+fn table_error_response(error: TableEditError) -> Response {
+    let message = error.message();
+    match error {
+        TableEditError::ProjectNotFound | TableEditError::TableNotFound => {
+            json_error(StatusCode::NOT_FOUND, message)
+        }
+        TableEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
+        TableEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+async fn create_table(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<CreateTableRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    match state
+        .store
+        .add_table(&project_id, &payload.key, &payload.name, &payload.group_id)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_table(
+    State(state): State<AppState>,
+    Path((project_id, table_key)): Path<(String, String)>,
+) -> Response {
+    match state.store.remove_table(&project_id, &table_key) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
     }
 }
 

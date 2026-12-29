@@ -14,13 +14,152 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{build_model, ModelData, ProjectSummary};
+use crate::model::{
+    build_model, build_model_with_overrides, AddedTableSpec, DatabaseSpec, ModelData,
+    ProjectSummary, SchemaOverrides,
+};
 
 const INDEX_VERSION: u32 = 1;
 const MAX_FILENAME_CHARS: usize = 160;
 const MAX_PROJECT_NAME_CHARS: usize = 80;
 const MAX_PROJECT_DESCRIPTION_CHARS: usize = 300;
+const MAX_DATABASE_NAME_CHARS: usize = 80;
+const MAX_TABLE_KEY_CHARS: usize = 64;
+const MAX_TABLE_NAME_CHARS: usize = 80;
+const MAX_HOST_CHARS: usize = 255;
+const MAX_DB_NAME_CHARS: usize = 128;
+const MAX_DRIVER_CHARS: usize = 255;
 const DEFAULT_FILENAME: &str = "未命名项目.json";
+
+/// (group id, group name, [(table key, table id)])
+type SchemaGroups = Vec<(String, String, Vec<(String, String)>)>;
+
+#[derive(Debug, Clone)]
+pub struct DatabaseInfoUpdate {
+    pub name: String,
+    pub engine_key: Option<String>,
+    pub host: Option<String>,
+    /// Outer `Some` means the field was supplied; inner `None` clears the port.
+    pub port: Option<Option<u16>>,
+    pub database: Option<String>,
+    pub driver: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableEditError {
+    ProjectNotFound,
+    TableNotFound,
+    Invalid(String),
+    Storage(String),
+}
+
+impl TableEditError {
+    pub fn message(&self) -> String {
+        match self {
+            TableEditError::ProjectNotFound => "项目不存在或已被移除。".to_string(),
+            TableEditError::TableNotFound => "数据表不存在或已被移除。".to_string(),
+            TableEditError::Invalid(message) | TableEditError::Storage(message) => message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EngineDefinition {
+    key: &'static str,
+    label: &'static str,
+    support_key: &'static str,
+    default_driver: &'static str,
+}
+
+const ENGINE_DEFINITIONS: &[EngineDefinition] = &[
+    EngineDefinition {
+        key: "mysql",
+        label: "MySQL",
+        support_key: "MYSQL",
+        default_driver: "com.mysql.cj.jdbc.Driver",
+    },
+    EngineDefinition {
+        key: "gbase",
+        label: "GBase 8s",
+        support_key: "GBase",
+        default_driver: "com.gbasedbt.jdbc.Driver",
+    },
+    EngineDefinition {
+        key: "oracle",
+        label: "Oracle",
+        support_key: "ORACLE",
+        default_driver: "oracle.jdbc.OracleDriver",
+    },
+    EngineDefinition {
+        key: "postgresql",
+        label: "PostgreSQL",
+        support_key: "PostgreSQL",
+        default_driver: "org.postgresql.Driver",
+    },
+    EngineDefinition {
+        key: "sqlserver",
+        label: "SQL Server",
+        support_key: "SQLServer",
+        default_driver: "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+    },
+    EngineDefinition {
+        key: "dm",
+        label: "达梦 DM",
+        support_key: "DM",
+        default_driver: "dm.jdbc.driver.DmDriver",
+    },
+    EngineDefinition {
+        key: "gaussdb",
+        label: "GaussDB",
+        support_key: "GaussDB",
+        default_driver: "com.huawei.gaussdb.jdbc.Driver",
+    },
+    EngineDefinition {
+        key: "kingbase",
+        label: "KingbaseES",
+        support_key: "Kingbase",
+        default_driver: "com.kingbase8.Driver",
+    },
+    EngineDefinition {
+        key: "sqlite",
+        label: "SQLite",
+        support_key: "SQLite",
+        default_driver: "org.sqlite.JDBC",
+    },
+    EngineDefinition {
+        key: "generic",
+        label: "逻辑模型",
+        support_key: "",
+        default_driver: "",
+    },
+];
+
+fn engine_definition(key: &str) -> Option<&'static EngineDefinition> {
+    let normalized = key.trim().to_ascii_lowercase();
+    ENGINE_DEFINITIONS
+        .iter()
+        .find(|definition| definition.key == normalized)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DatabaseEditError {
+    ProjectNotFound,
+    DatabaseNotFound,
+    Invalid(String),
+    Storage(String),
+}
+
+impl DatabaseEditError {
+    pub fn message(&self) -> String {
+        match self {
+            DatabaseEditError::ProjectNotFound => "项目不存在或已被移除。".to_string(),
+            DatabaseEditError::DatabaseNotFound => "数据库不存在或已被移除。".to_string(),
+            DatabaseEditError::Invalid(message) | DatabaseEditError::Storage(message) => {
+                message.clone()
+            }
+        }
+    }
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -79,6 +218,13 @@ struct IndexEntry {
     /// Current (possibly user-edited) project description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    /// Complete persisted database list once databases have been customized.
+    /// `None` means "derive from the raw model's dbConn entries".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    databases: Option<Vec<DatabaseSpec>>,
+    /// Persisted table additions / deletions.  `None` means "use raw tables".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema: Option<SchemaOverrides>,
 }
 
 pub struct ProjectStore {
@@ -143,7 +289,14 @@ impl ProjectStore {
                 }
             };
             let file_name = sanitize_filename(&entry.file_name);
-            let mut model = match build_model(&source, &file_name) {
+            let saved_databases = entry.databases.clone();
+            let saved_schema = entry.schema.clone();
+            let mut model = match build_model_with_overrides(
+                &source,
+                &file_name,
+                saved_databases.as_deref(),
+                saved_schema.as_ref(),
+            ) {
                 Ok(model) => model,
                 Err(err) => {
                     eprintln!(
@@ -186,6 +339,8 @@ impl ProjectStore {
                     imported_at_ms: project.imported_at_ms,
                     name: Some(project.model.project.name.clone()),
                     description: Some(project.model.project.description.clone()),
+                    databases: Some(project.model.database_specs()),
+                    schema: schema_for_index(project),
                 })
                 .collect();
             if let Err(err) = write_index(&index_path, entries) {
@@ -341,6 +496,408 @@ impl ProjectStore {
         Ok(Some(updated))
     }
 
+    /// Add a logical database to a project.  Only its name is customizable;
+    /// the new entry is persisted as an override list in the index.
+    pub fn add_database(
+        &self,
+        project_id: &str,
+        name: &str,
+    ) -> Result<ProjectView, DatabaseEditError> {
+        let clean_name = normalize_database_name(name).map_err(DatabaseEditError::Invalid)?;
+        let projects = self.projects.write().map_err(|_| {
+            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+        })?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(DatabaseEditError::ProjectNotFound);
+        };
+
+        let current = &projects[position];
+        let mut specs = current.model.database_specs();
+        ensure_unique_database_name(&specs, &clean_name, None)
+            .map_err(DatabaseEditError::Invalid)?;
+
+        let now_ms = unix_ms();
+        let new_id = self.generate_database_id(&specs, now_ms);
+        specs.push(DatabaseSpec {
+            id: new_id,
+            name: clean_name,
+            engine: "逻辑模型".to_string(),
+            engine_key: "generic".to_string(),
+            driver: String::new(),
+            host: String::new(),
+            port: None,
+            database: String::new(),
+            endpoint: String::new(),
+            db_type_id: String::new(),
+        });
+
+        let rebuilt = rebuild_project_with_databases(current, &specs)?;
+        self.commit_database_change(projects, position, rebuilt)
+    }
+
+    /// Rename an existing database (the only editable database attribute).
+    pub fn update_database(
+        &self,
+        project_id: &str,
+        database_id: &str,
+        name: &str,
+    ) -> Result<ProjectView, DatabaseEditError> {
+        let clean_name = normalize_database_name(name).map_err(DatabaseEditError::Invalid)?;
+        let projects = self.projects.write().map_err(|_| {
+            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+        })?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(DatabaseEditError::ProjectNotFound);
+        };
+
+        let current = &projects[position];
+        let mut specs = current.model.database_specs();
+        let Some(index) = specs.iter().position(|db| db.id == database_id) else {
+            return Err(DatabaseEditError::DatabaseNotFound);
+        };
+        ensure_unique_database_name(&specs, &clean_name, Some(database_id))
+            .map_err(DatabaseEditError::Invalid)?;
+        if specs[index].name == clean_name {
+            return Ok(current.clone());
+        }
+
+        specs[index].name = clean_name;
+        let rebuilt = rebuild_project_with_databases(current, &specs)?;
+        self.commit_database_change(projects, position, rebuilt)
+    }
+
+    /// Update full database information from the database overview page:
+    /// display name, engine, host, port, database name and JDBC driver.
+    pub fn update_database_info(
+        &self,
+        project_id: &str,
+        database_id: &str,
+        update: &DatabaseInfoUpdate,
+    ) -> Result<ProjectView, DatabaseEditError> {
+        let clean_name =
+            normalize_database_name(&update.name).map_err(DatabaseEditError::Invalid)?;
+        let projects = self.projects.write().map_err(|_| {
+            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+        })?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(DatabaseEditError::ProjectNotFound);
+        };
+
+        let current = &projects[position];
+        let mut specs = current.model.database_specs();
+        let Some(index) = specs.iter().position(|db| db.id == database_id) else {
+            return Err(DatabaseEditError::DatabaseNotFound);
+        };
+        ensure_unique_database_name(&specs, &clean_name, Some(database_id))
+            .map_err(DatabaseEditError::Invalid)?;
+        let current_spec = specs[index].clone();
+        let current_key_lower = current_spec.engine_key.trim().to_ascii_lowercase();
+        let requested_key = update
+            .engine_key
+            .as_deref()
+            .map(|key| key.trim().to_ascii_lowercase());
+
+        let (next_engine, next_engine_key, next_type_id, default_driver, is_generic) =
+            match requested_key.as_deref() {
+                None => (
+                    current_spec.engine.clone(),
+                    current_spec.engine_key.clone(),
+                    current_spec.db_type_id.clone(),
+                    current_spec.driver.clone(),
+                    current_key_lower == "generic",
+                ),
+                Some(key) if key == current_key_lower => (
+                    current_spec.engine.clone(),
+                    current_spec.engine_key.clone(),
+                    current_spec.db_type_id.clone(),
+                    current_spec.driver.clone(),
+                    key == "generic",
+                ),
+                Some(key) => {
+                    let Some(definition) = engine_definition(key) else {
+                        return Err(DatabaseEditError::Invalid(format!(
+                            "不支持的数据库引擎：{key}"
+                        )));
+                    };
+                    (
+                        definition.label.to_string(),
+                        definition.key.to_string(),
+                        support_type_id(&current.model, definition.support_key),
+                        definition.default_driver.to_string(),
+                        definition.key == "generic",
+                    )
+                }
+            };
+        let engine_changed = next_engine_key != current_spec.engine_key;
+
+        let (next_host, next_port, next_database, next_driver) = if is_generic {
+            // Logical databases are deliberately not bound to a connection.
+            (String::new(), None, String::new(), String::new())
+        } else {
+            let host = match update.host.as_deref() {
+                Some(raw) => normalize_limited_text(raw, "主机地址", MAX_HOST_CHARS)
+                    .map_err(DatabaseEditError::Invalid)?,
+                None => current_spec.host.clone(),
+            };
+            let port = match update.port {
+                Some(value) => value,
+                None => current_spec.port,
+            };
+            let database = match update.database.as_deref() {
+                Some(raw) => normalize_limited_text(raw, "数据库名", MAX_DB_NAME_CHARS)
+                    .map_err(DatabaseEditError::Invalid)?,
+                None => current_spec.database.clone(),
+            };
+            let driver = match update.driver.as_deref() {
+                Some(raw) => normalize_limited_text(raw, "JDBC 驱动", MAX_DRIVER_CHARS)
+                    .map_err(DatabaseEditError::Invalid)?,
+                None => {
+                    if engine_changed {
+                        default_driver
+                    } else {
+                        current_spec.driver.clone()
+                    }
+                }
+            };
+            (host, port, database, driver)
+        };
+
+        let endpoint = if next_host.is_empty() {
+            String::new()
+        } else {
+            match next_port {
+                Some(port) => format!("{next_host}:{port}"),
+                None => next_host.clone(),
+            }
+        };
+        let next_spec = DatabaseSpec {
+            id: current_spec.id.clone(),
+            name: clean_name,
+            engine: next_engine,
+            engine_key: next_engine_key,
+            driver: next_driver,
+            host: next_host,
+            port: next_port,
+            database: next_database,
+            endpoint,
+            db_type_id: next_type_id,
+        };
+        if next_spec == current_spec {
+            return Ok(current.clone());
+        }
+
+        specs[index] = next_spec;
+        let rebuilt = rebuild_project_with_databases(current, &specs)?;
+        self.commit_database_change(projects, position, rebuilt)
+    }
+
+    /// Add a custom (initially empty) table to the project schema.
+    pub fn add_table(
+        &self,
+        project_id: &str,
+        key: &str,
+        name: &str,
+        group_id: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
+        let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+
+        // Groups and tables are identical across all databases of a project;
+        // read them from the first database (or the schema itself when the
+        // project currently has zero databases).
+        let groups: SchemaGroups = current
+            .model
+            .databases
+            .first()
+            .map(|db| {
+                db.detail
+                    .groups
+                    .iter()
+                    .map(|group| {
+                        (
+                            group.id.clone(),
+                            group.name.clone(),
+                            group
+                                .tables
+                                .iter()
+                                .map(|table| (table.key.clone(), table.id.clone()))
+                                .collect(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let existing = groups
+            .iter()
+            .flat_map(|(_, _, tables)| tables.iter())
+            .find(|(table_key, _)| table_key.to_lowercase() == clean_key.to_lowercase());
+        if let Some((table_key, _)) = existing {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名数据表「{table_key}」，请换一个名称。"
+            )));
+        }
+        let requested_group = group_id.trim();
+        let effective_group_id = if groups.is_empty() {
+            String::new()
+        } else if requested_group.is_empty() {
+            groups[0].0.clone()
+        } else if groups.iter().any(|(id, _, _)| id == requested_group) {
+            requested_group.to_string()
+        } else {
+            return Err(TableEditError::Invalid("所属分组不存在。".to_string()));
+        };
+
+        let now_ms = unix_ms();
+        let used_ids: HashSet<String> = groups
+            .iter()
+            .flat_map(|(_, _, tables)| tables.iter().map(|(_, id)| id.clone()))
+            .collect();
+        let new_id = loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("tbl-{now_ms:x}-{counter:x}");
+            if !used_ids.contains(&candidate) {
+                break candidate;
+            }
+        };
+
+        let mut overrides = current.model.schema_overrides.clone();
+        overrides.added_tables.push(AddedTableSpec {
+            id: new_id,
+            key: clean_key,
+            name: clean_name,
+            comment: String::new(),
+            group_id: effective_group_id,
+        });
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Delete a table from the project schema.  Original tables are hidden via
+    /// overrides; custom tables are removed from the added list.
+    pub fn remove_table(
+        &self,
+        project_id: &str,
+        table_key: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let target_key = table_key.trim().to_string();
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let exists = current.model.databases.first().is_some_and(|db| {
+            db.detail
+                .groups
+                .iter()
+                .any(|group| group.tables.iter().any(|table| table.key == target_key))
+        });
+        if !exists {
+            return Err(TableEditError::TableNotFound);
+        }
+
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(index) = overrides
+            .added_tables
+            .iter()
+            .position(|table| table.key == target_key)
+        {
+            overrides.added_tables.remove(index);
+        } else if !overrides
+            .deleted_tables
+            .iter()
+            .any(|key| key == &target_key)
+        {
+            overrides.deleted_tables.push(target_key);
+        }
+
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Remove a database from a project.  The tables belong to the project and
+    /// stay intact even when the last database is removed.
+    pub fn remove_database(
+        &self,
+        project_id: &str,
+        database_id: &str,
+    ) -> Result<ProjectView, DatabaseEditError> {
+        let projects = self.projects.write().map_err(|_| {
+            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+        })?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(DatabaseEditError::ProjectNotFound);
+        };
+
+        let current = &projects[position];
+        let mut specs = current.model.database_specs();
+        let Some(index) = specs.iter().position(|db| db.id == database_id) else {
+            return Err(DatabaseEditError::DatabaseNotFound);
+        };
+        specs.remove(index);
+
+        let rebuilt = rebuild_project_with_databases(current, &specs)?;
+        self.commit_database_change(projects, position, rebuilt)
+    }
+
+    fn generate_database_id(&self, specs: &[DatabaseSpec], now_ms: u64) -> String {
+        let used: HashSet<&str> = specs.iter().map(|db| db.id.as_str()).collect();
+        loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("db-{now_ms:x}-{counter:x}");
+            if !used.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+    }
+
+    fn commit_database_change(
+        &self,
+        mut projects: std::sync::RwLockWriteGuard<'_, Vec<ProjectView>>,
+        position: usize,
+        rebuilt: ProjectView,
+    ) -> Result<ProjectView, DatabaseEditError> {
+        let mut next_projects = projects.clone();
+        next_projects[position] = rebuilt;
+        let entries = entries_for(&next_projects);
+        write_index(&self.index_path, entries)
+            .map_err(|err| DatabaseEditError::Storage(format!("无法更新项目索引：{err}")))?;
+        let saved = next_projects[position].clone();
+        *projects = next_projects;
+        Ok(saved)
+    }
+
+    fn commit_table_change(
+        &self,
+        mut projects: std::sync::RwLockWriteGuard<'_, Vec<ProjectView>>,
+        position: usize,
+        rebuilt: ProjectView,
+    ) -> Result<ProjectView, TableEditError> {
+        let mut next_projects = projects.clone();
+        next_projects[position] = rebuilt;
+        let entries = entries_for(&next_projects);
+        write_index(&self.index_path, entries)
+            .map_err(|err| TableEditError::Storage(format!("无法更新项目索引：{err}")))?;
+        let saved = next_projects[position].clone();
+        *projects = next_projects;
+        Ok(saved)
+    }
+
     /// Remove a project from the index and delete its stored model file.
     /// Returns `Ok(false)` when the id does not exist.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
@@ -372,6 +929,40 @@ impl ProjectStore {
     }
 }
 
+fn rebuild_project_with_databases(
+    current: &ProjectView,
+    specs: &[DatabaseSpec],
+) -> Result<ProjectView, DatabaseEditError> {
+    let schema = current.model.schema_overrides.clone();
+    rebuild_project_with_schema(current, specs, &schema)
+}
+
+fn rebuild_project_with_schema(
+    current: &ProjectView,
+    specs: &[DatabaseSpec],
+    schema_overrides: &SchemaOverrides,
+) -> Result<ProjectView, DatabaseEditError> {
+    let mut model = build_model_with_overrides(
+        current.source.as_str(),
+        &current.source_file,
+        Some(specs),
+        Some(schema_overrides),
+    )
+    .map_err(|err| DatabaseEditError::Storage(format!("无法重建项目结构：{err}")))?;
+    // Structural changes must never undo user edits to the project name or
+    // description.
+    model.project.name = current.model.project.name.clone();
+    model.project.description = current.model.project.description.clone();
+    model.assign_identity(&current.id, current.imported_at_ms);
+    Ok(ProjectView {
+        id: current.id.clone(),
+        source_file: current.source_file.clone(),
+        imported_at_ms: current.imported_at_ms,
+        source: current.source.clone(),
+        model: Arc::new(model),
+    })
+}
+
 fn entries_for(projects: &[ProjectView]) -> Vec<IndexEntry> {
     projects
         .iter()
@@ -381,8 +972,18 @@ fn entries_for(projects: &[ProjectView]) -> Vec<IndexEntry> {
             imported_at_ms: project.imported_at_ms,
             name: Some(project.model.project.name.clone()),
             description: Some(project.model.project.description.clone()),
+            databases: Some(project.model.database_specs()),
+            schema: schema_for_index(project),
         })
         .collect()
+}
+
+fn schema_for_index(project: &ProjectView) -> Option<SchemaOverrides> {
+    if project.model.schema_overrides.is_empty() {
+        None
+    } else {
+        Some(project.model.schema_overrides.clone())
+    }
 }
 
 fn write_index(path: &Path, projects: Vec<IndexEntry>) -> Result<(), String> {
@@ -455,6 +1056,96 @@ fn normalize_project_name(raw: &str) -> Result<String, String> {
         ));
     }
     Ok(name.to_string())
+}
+
+fn support_type_id(model: &ModelData, support_key: &str) -> String {
+    if support_key.is_empty() {
+        return String::new();
+    }
+    if let Some(id) = model.type_support_ids.get(support_key) {
+        return id.clone();
+    }
+    model
+        .type_support_ids
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(support_key))
+        .map(|(_, id)| id.clone())
+        .unwrap_or_default()
+}
+
+fn normalize_limited_text(raw: &str, label: &str, max_chars: usize) -> Result<String, String> {
+    let value = raw.trim();
+    if value.chars().any(|ch| ch.is_control()) {
+        return Err(format!("{label}不能包含换行或控制字符。"));
+    }
+    if value.chars().count() > max_chars {
+        return Err(format!("{label}不能超过 {max_chars} 个字符。"));
+    }
+    Ok(value.to_string())
+}
+
+fn normalize_table_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("表名不能为空。".to_string());
+    }
+    if key.chars().count() > MAX_TABLE_KEY_CHARS {
+        return Err(format!("表名不能超过 {MAX_TABLE_KEY_CHARS} 个字符。"));
+    }
+    if !key
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '$')
+    {
+        return Err(
+            "表名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。".to_string(),
+        );
+    }
+    Ok(key.to_string())
+}
+
+fn normalize_table_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.chars().any(|ch| ch.is_control()) {
+        return Err("显示名称不能包含换行或控制字符。".to_string());
+    }
+    if name.chars().count() > MAX_TABLE_NAME_CHARS {
+        return Err(format!("显示名称不能超过 {MAX_TABLE_NAME_CHARS} 个字符。"));
+    }
+    Ok(name.to_string())
+}
+
+fn normalize_database_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("数据库名称不能为空。".to_string());
+    }
+    if name.chars().any(|ch| ch.is_control()) {
+        return Err("数据库名称不能包含换行或控制字符。".to_string());
+    }
+    if name.chars().count() > MAX_DATABASE_NAME_CHARS {
+        return Err(format!(
+            "数据库名称不能超过 {MAX_DATABASE_NAME_CHARS} 个字符。"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+fn ensure_unique_database_name(
+    specs: &[DatabaseSpec],
+    candidate: &str,
+    skip_id: Option<&str>,
+) -> Result<(), String> {
+    let key = candidate.to_lowercase();
+    if let Some(existing) = specs
+        .iter()
+        .find(|db| Some(db.id.as_str()) != skip_id && db.name.trim().to_lowercase() == key)
+    {
+        return Err(format!(
+            "已存在同名数据库「{}」，请换一个名称。",
+            existing.name
+        ));
+    }
+    Ok(())
 }
 
 fn normalize_project_description(raw: &str) -> Result<String, String> {
@@ -643,6 +1334,604 @@ mod tests {
                 .name,
             "巡检项目二期"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adds_updates_removes_and_persists_databases() {
+        let dir = temp_store_dir("databases");
+        let source = sample_source();
+        let store = ProjectStore::open(&dir).unwrap();
+
+        let created = store.import_str("巡检项目.json", &source).unwrap();
+        let pid = created.view().id.clone();
+        store
+            .update_details(&pid, "项目改名", Some("项目描述"))
+            .unwrap()
+            .unwrap();
+
+        // Add a logical database: only the name is customizable.
+        let added = store.add_database(&pid, "  报表库  ").unwrap();
+        assert_eq!(added.model.databases.len(), 3);
+        let added_db = added
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.name == "报表库")
+            .unwrap();
+        assert_eq!(added_db.summary.engine, "逻辑模型");
+        assert_eq!(added_db.summary.engine_key, "generic");
+        assert_eq!(added_db.summary.table_count, 56);
+        assert_eq!(added_db.summary.index_count, 19);
+        assert_eq!(added_db.summary.relation_count, 4);
+        assert!(added_db.summary.id.starts_with("db-"));
+        let added_id = added_db.summary.id.clone();
+        // Database changes must preserve edited project metadata.
+        assert_eq!(added.model.project.name, "项目改名");
+        assert_eq!(added.model.project.description, "项目描述");
+
+        // Duplicate / invalid names are rejected.
+        let duplicate = store.add_database(&pid, "HPMS").unwrap_err();
+        assert!(matches!(duplicate, DatabaseEditError::Invalid(ref m) if m.contains("同名数据库")));
+        assert!(matches!(
+            store.add_database(&pid, "   ").unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store.add_database(&pid, &"库".repeat(81)).unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+
+        // Rename an existing database.
+        let renamed = store
+            .update_database(&pid, &added_id, "  数据仓库  ")
+            .unwrap();
+        assert_eq!(
+            renamed
+                .model
+                .databases
+                .iter()
+                .find(|db| db.summary.id == added_id)
+                .unwrap()
+                .summary
+                .name,
+            "数据仓库"
+        );
+        assert_eq!(renamed.model.project.name, "项目改名");
+        assert_eq!(
+            store
+                .update_database("missing", &added_id, "x")
+                .unwrap_err(),
+            DatabaseEditError::ProjectNotFound
+        );
+        assert_eq!(
+            store.update_database(&pid, "missing-db", "x").unwrap_err(),
+            DatabaseEditError::DatabaseNotFound
+        );
+        assert!(matches!(
+            store
+                .update_database(&pid, &added_id, "hpms_gbase")
+                .unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+        // Renaming a database to its own name is a harmless no-op.
+        let same = store.update_database(&pid, &added_id, "数据仓库").unwrap();
+        assert_eq!(same.model.databases.len(), 3);
+
+        // Custom databases and project metadata survive a reopen.
+        drop(store);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        let view = reopened.get(&pid).unwrap();
+        let names: Vec<&str> = view
+            .model
+            .databases
+            .iter()
+            .map(|db| db.summary.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["hpms", "hpms_gbase", "数据仓库"]);
+        assert_eq!(view.model.project.name, "项目改名");
+        assert_eq!(view.model.project.description, "项目描述");
+
+        // Remove a raw database; tables stay in the project.
+        let first_db_id = view.model.databases[0].summary.id.clone();
+        let after_remove = reopened.remove_database(&pid, &first_db_id).unwrap();
+        assert_eq!(after_remove.model.databases.len(), 2);
+        assert!(after_remove
+            .model
+            .databases
+            .iter()
+            .all(|db| db.summary.id != first_db_id));
+        assert_eq!(after_remove.model.project.table_count, 56);
+        assert_eq!(
+            reopened.remove_database(&pid, &first_db_id).unwrap_err(),
+            DatabaseEditError::DatabaseNotFound
+        );
+        assert_eq!(
+            reopened
+                .remove_database("missing", &first_db_id)
+                .unwrap_err(),
+            DatabaseEditError::ProjectNotFound
+        );
+
+        // Remove the remaining databases; zero databases is a valid state.
+        let remaining_ids: Vec<String> = after_remove
+            .model
+            .databases
+            .iter()
+            .map(|db| db.summary.id.clone())
+            .collect();
+        let mut last = after_remove;
+        for id in remaining_ids {
+            last = reopened.remove_database(&pid, &id).unwrap();
+        }
+        assert_eq!(last.model.databases.len(), 0);
+        assert_eq!(last.summary().database_count, 0);
+        assert_eq!(last.model.project.table_count, 56);
+        assert_eq!(last.model.project.name, "项目改名");
+        drop(reopened);
+
+        let reopened_empty = ProjectStore::open(&dir).unwrap();
+        assert_eq!(reopened_empty.get(&pid).unwrap().model.databases.len(), 0);
+        assert_eq!(
+            reopened_empty.get(&pid).unwrap().model.project.name,
+            "项目改名"
+        );
+
+        // Even with zero databases a new one can be added later.
+        let added_again = reopened_empty.add_database(&pid, "新库").unwrap();
+        assert_eq!(added_again.model.databases.len(), 1);
+        assert_eq!(added_again.model.databases[0].summary.name, "新库");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn updates_database_info_engines_and_persists() {
+        let dir = temp_store_dir("db-info");
+        let source = sample_source();
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.import_str("巡检项目.json", &source).unwrap();
+        let pid = created.view().id.clone();
+        store
+            .update_details(&pid, "项目改名", Some("项目描述"))
+            .unwrap()
+            .unwrap();
+        let hpms_id = "B91EFCA5-201B-4719-B1BC-8F31036F404D";
+
+        // Switch MySQL -> GBase 8s and edit connection info.
+        let updated = store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "主业务库".to_string(),
+                    engine_key: Some("gbase".to_string()),
+                    host: Some("10.0.0.5".to_string()),
+                    port: Some(Some(5432)),
+                    database: Some("maindb".to_string()),
+                    driver: Some("com.custom.Driver".to_string()),
+                },
+            )
+            .unwrap();
+        let mut db = updated
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == hpms_id)
+            .unwrap();
+        assert_eq!(db.summary.name, "主业务库");
+        assert_eq!(db.summary.engine, "GBase 8s");
+        assert_eq!(db.summary.engine_key, "gbase");
+        assert_eq!(db.summary.host, "10.0.0.5");
+        assert_eq!(db.summary.port, Some(5432));
+        assert_eq!(db.summary.database, "maindb");
+        assert_eq!(db.summary.endpoint, "10.0.0.5:5432");
+        assert_eq!(db.summary.driver, "com.custom.Driver");
+        assert_eq!(
+            db.summary.id, hpms_id,
+            "database id must stay stable across engine changes"
+        );
+        let field = |db: &crate::model::DatabaseRecord, table_key: &str, field_key: &str| {
+            db.detail
+                .groups
+                .iter()
+                .flat_map(|group| group.tables.iter())
+                .find(|table| table.key == table_key)
+                .unwrap()
+                .fields
+                .iter()
+                .find(|field| field.key == field_key)
+                .unwrap()
+                .display_type
+                .clone()
+        };
+        assert_eq!(field(db, "inspection_line", "CREATED_TIME"), "DATE");
+        // Editing database info preserves edited project metadata.
+        assert_eq!(updated.model.project.name, "项目改名");
+        assert_eq!(updated.model.project.description, "项目描述");
+
+        // Switch to MySQL without supplying connection fields: engine/driver
+        // defaults apply, other existing fields stay.
+        let mysql = store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "主业务库".to_string(),
+                    engine_key: Some("mysql".to_string()),
+                    host: None,
+                    port: None,
+                    database: None,
+                    driver: None,
+                },
+            )
+            .unwrap();
+        db = mysql
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == hpms_id)
+            .unwrap();
+        assert_eq!(db.summary.engine, "MySQL");
+        assert_eq!(db.summary.driver, "com.mysql.cj.jdbc.Driver");
+        assert_eq!(db.summary.host, "10.0.0.5");
+        assert_eq!(db.summary.port, Some(5432));
+        assert_eq!(db.summary.database, "maindb");
+        assert_eq!(field(db, "inspection_line", "CREATED_TIME"), "DATETIME");
+
+        // Logical model clears connection fields and uses logical type names.
+        let logical = store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "逻辑库".to_string(),
+                    engine_key: Some("generic".to_string()),
+                    host: Some("ignored.example".to_string()),
+                    port: Some(Some(1234)),
+                    database: Some("ignored".to_string()),
+                    driver: Some("ignored.Driver".to_string()),
+                },
+            )
+            .unwrap();
+        db = logical
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == hpms_id)
+            .unwrap();
+        assert_eq!(db.summary.engine, "逻辑模型");
+        assert_eq!(db.summary.engine_key, "generic");
+        assert_eq!(db.summary.host, "");
+        assert_eq!(db.summary.port, None);
+        assert_eq!(db.summary.database, "");
+        assert_eq!(db.summary.endpoint, "");
+        assert_eq!(db.summary.driver, "");
+        assert_eq!(field(db, "inspection_line", "CREATED_TIME"), "日期");
+
+        // Oracle is available as a common engine and uses its own mapping.
+        let oracle = store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "主业务库".to_string(),
+                    engine_key: Some("oracle".to_string()),
+                    host: Some("db.internal".to_string()),
+                    port: Some(Some(1521)),
+                    database: Some("ORCL".to_string()),
+                    driver: Some("oracle.jdbc.OracleDriver".to_string()),
+                },
+            )
+            .unwrap();
+        db = oracle
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == hpms_id)
+            .unwrap();
+        assert_eq!(db.summary.engine, "Oracle");
+        assert_eq!(db.summary.engine_key, "oracle");
+        assert_eq!(db.summary.endpoint, "db.internal:1521");
+
+        // Omitted engine keeps the current engine; host-only edits recompute endpoint.
+        let host_only = store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "主业务库".to_string(),
+                    engine_key: None,
+                    host: Some("10.2.2.2".to_string()),
+                    port: None,
+                    database: None,
+                    driver: None,
+                },
+            )
+            .unwrap();
+        db = host_only
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == hpms_id)
+            .unwrap();
+        assert_eq!(db.summary.engine, "Oracle");
+        assert_eq!(db.summary.endpoint, "10.2.2.2:1521");
+        assert_eq!(db.summary.database, "ORCL");
+
+        // Validation failures leave the database untouched.
+        assert!(matches!(
+            store
+                .update_database_info(
+                    &pid,
+                    hpms_id,
+                    &DatabaseInfoUpdate {
+                        name: "  ".to_string(),
+                        engine_key: None,
+                        host: None,
+                        port: None,
+                        database: None,
+                        driver: None,
+                    },
+                )
+                .unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .update_database_info(
+                    &pid,
+                    hpms_id,
+                    &DatabaseInfoUpdate {
+                        name: "主业务库".to_string(),
+                        engine_key: Some("not-an-engine".to_string()),
+                        host: None,
+                        port: None,
+                        database: None,
+                        driver: None,
+                    },
+                )
+                .unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .update_database_info(
+                    &pid,
+                    hpms_id,
+                    &DatabaseInfoUpdate {
+                        name: "主业务库".to_string(),
+                        engine_key: Some("mysql".to_string()),
+                        host: Some("换\n行".to_string()),
+                        port: None,
+                        database: None,
+                        driver: None,
+                    },
+                )
+                .unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .update_database_info(
+                    &pid,
+                    hpms_id,
+                    &DatabaseInfoUpdate {
+                        name: "hpms_gbase".to_string(),
+                        engine_key: None,
+                        host: None,
+                        port: None,
+                        database: None,
+                        driver: None,
+                    },
+                )
+                .unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+        assert_eq!(
+            store
+                .update_database_info(
+                    "missing",
+                    hpms_id,
+                    &DatabaseInfoUpdate {
+                        name: "x".to_string(),
+                        engine_key: None,
+                        host: None,
+                        port: None,
+                        database: None,
+                        driver: None,
+                    },
+                )
+                .unwrap_err(),
+            DatabaseEditError::ProjectNotFound
+        );
+
+        drop(store);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        let persisted = reopened.get(&pid).unwrap();
+        let db = persisted
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == hpms_id)
+            .unwrap();
+        assert_eq!(db.summary.name, "主业务库");
+        assert_eq!(db.summary.engine, "Oracle");
+        assert_eq!(db.summary.host, "10.2.2.2");
+        assert_eq!(db.summary.port, Some(1521));
+        assert_eq!(db.summary.endpoint, "10.2.2.2:1521");
+        assert_eq!(db.summary.driver, "oracle.jdbc.OracleDriver");
+        assert_eq!(persisted.model.project.name, "项目改名");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adds_removes_and_persists_tables() {
+        let dir = temp_store_dir("tables");
+        let source = sample_source();
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.import_str("巡检项目.json", &source).unwrap();
+        let pid = created.view().id.clone();
+        store
+            .update_details(&pid, "项目改名", Some("项目描述"))
+            .unwrap()
+            .unwrap();
+
+        let table_count = |view: &ProjectView| view.model.project.table_count;
+        let group_names =
+            |view: &ProjectView, db_index: usize, group_index: usize| -> Vec<String> {
+                view.model.databases[db_index].detail.groups[group_index]
+                    .tables
+                    .iter()
+                    .map(|table| table.key.clone())
+                    .collect()
+            };
+
+        // Add a table into 水利 (first group).
+        let added = store
+            .add_table(&pid, "  inspection_report  ", "  巡检报表  ", "sl")
+            .unwrap();
+        assert_eq!(table_count(&added), 57);
+        assert_eq!(added.model.project.field_count, 750);
+        assert_eq!(added.model.project.index_count, 19);
+        assert_eq!(added.model.project.relation_count, 4);
+        assert_eq!(added.model.project.group_count, 2);
+        assert_eq!(added.model.project.name, "项目改名");
+        let report = added.model.databases[0].detail.groups[0]
+            .tables
+            .iter()
+            .find(|table| table.key == "inspection_report")
+            .unwrap();
+        assert_eq!(report.name, "巡检报表");
+        assert_eq!(report.group_name, "水利");
+        assert_eq!(report.field_count, 0);
+        assert!(report.id.starts_with("tbl-"));
+        // Group and database counts update for every database in the project.
+        let group_sl = added.model.databases[0].detail.groups[0].table_count;
+        assert_eq!(group_sl, 22);
+        assert_eq!(added.model.databases[0].summary.table_count, 57);
+        assert_eq!(added.model.databases[1].summary.table_count, 57);
+        assert!(added.model.databases[1].detail.groups[0]
+            .tables
+            .iter()
+            .any(|table| table.key == "inspection_report"));
+
+        // A second table with no display name, in 水利水电.
+        let added = store.add_table(&pid, "audit_log", "", "slsd").unwrap();
+        assert_eq!(table_count(&added), 58);
+        assert_eq!(added.model.databases[0].detail.groups[1].table_count, 36);
+
+        // Duplicate / invalid table definitions are rejected.
+        assert!(matches!(
+            store
+                .add_table(&pid, "INSPECTION_REPORT", "重复", "sl")
+                .unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store.add_table(&pid, "bad key", "", "sl").unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store.add_table(&pid, "bad/key", "", "sl").unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .add_table(&pid, &"t".repeat(65), "", "sl")
+                .unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .add_table(&pid, "valid_key", "", "no-such-group")
+                .unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert_eq!(
+            store
+                .add_table("missing", "valid_key", "", "sl")
+                .unwrap_err(),
+            TableEditError::ProjectNotFound
+        );
+
+        // Delete an original table that participates in relations.
+        let removed = store.remove_table(&pid, "inspection_item").unwrap();
+        assert_eq!(table_count(&removed), 57);
+        assert_eq!(removed.model.project.field_count, 750 - 28);
+        assert_eq!(removed.model.project.index_count, 19);
+        assert_eq!(removed.model.project.relation_count, 2);
+        for db in &removed.model.databases {
+            assert!(db
+                .detail
+                .groups
+                .iter()
+                .flat_map(|group| group.tables.iter())
+                .all(|table| table.key != "inspection_item"));
+        }
+
+        // Delete a custom table: only the added list entry disappears.
+        let removed = store.remove_table(&pid, "inspection_report").unwrap();
+        assert_eq!(table_count(&removed), 56);
+        assert_eq!(removed.model.project.field_count, 750 - 28);
+
+        // A deleted original key can be re-created as a custom empty table.
+        let recreated = store
+            .add_table(&pid, "inspection_item", "重建巡检项", "slsd")
+            .unwrap();
+        assert_eq!(table_count(&recreated), 57);
+        assert_eq!(recreated.model.project.field_count, 750 - 28);
+        assert_eq!(recreated.model.project.relation_count, 2);
+        let custom = recreated.model.databases[0].detail.groups[1]
+            .tables
+            .iter()
+            .find(|table| table.key == "inspection_item")
+            .unwrap();
+        assert_eq!(custom.name, "重建巡检项");
+        assert_eq!(custom.field_count, 0);
+        assert!(custom.id.starts_with("tbl-"));
+
+        assert_eq!(
+            store
+                .remove_table("missing", "inspection_map_data")
+                .unwrap_err(),
+            TableEditError::ProjectNotFound
+        );
+        assert_eq!(
+            store.remove_table(&pid, "no_such_table").unwrap_err(),
+            TableEditError::TableNotFound
+        );
+
+        // Persist across reopen.
+        drop(store);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        let view = reopened.get(&pid).unwrap();
+        assert_eq!(table_count(&view), 57);
+        assert_eq!(view.model.project.field_count, 750 - 28);
+        assert_eq!(view.model.project.relation_count, 2);
+        assert_eq!(view.model.project.name, "项目改名");
+        assert_eq!(view.model.project.description, "项目描述");
+        let keys = group_names(&view, 0, 1);
+        assert!(keys.contains(&"audit_log".to_string()));
+        assert!(keys.contains(&"inspection_item".to_string()));
+        assert!(!keys.contains(&"inspection_report".to_string()));
+        assert_eq!(view.model.databases[0].summary.table_count, 57);
+        // Original field structure of untouched tables survives.
+        let map_table = view.model.databases[0].detail.groups[0]
+            .tables
+            .iter()
+            .find(|table| table.key == "inspection_map_data")
+            .unwrap();
+        assert_eq!(map_table.field_count, 8);
+
+        // Removing the custom tables restores the original schema minus the
+        // intentionally deleted original table.
+        let after_cleanup = reopened.remove_table(&pid, "inspection_item").unwrap();
+        assert_eq!(table_count(&after_cleanup), 56);
+        let after_cleanup = reopened.remove_table(&pid, "audit_log").unwrap();
+        assert_eq!(table_count(&after_cleanup), 55);
+        assert_eq!(after_cleanup.model.project.relation_count, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

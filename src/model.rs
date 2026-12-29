@@ -196,8 +196,56 @@ pub struct DatabaseDetail {
     pub relations: Vec<Relation>,
 }
 
+/// Persisted description of one database entry inside a project.  These
+/// values can be customized per project (add / remove / rename databases)
+/// without rewriting the original uploaded JSON file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DatabaseSpec {
+    pub id: String,
+    pub name: String,
+    pub engine: String,
+    pub engine_key: String,
+    pub driver: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: String,
+    pub endpoint: String,
+    /// Database type id used to resolve data-domain field types.
+    pub db_type_id: String,
+}
+
+/// Project-level schema customization: hide original tables and/or add new
+/// (initially empty) tables.  Persisted in the project index so the original
+/// uploaded JSON file stays untouched.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SchemaOverrides {
+    /// Keys of tables from the original JSON that are hidden.
+    pub deleted_tables: Vec<String>,
+    /// Tables created in DBV.
+    pub added_tables: Vec<AddedTableSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AddedTableSpec {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub comment: String,
+    pub group_id: String,
+}
+
+impl SchemaOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.deleted_tables.is_empty() && self.added_tables.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DatabaseRecord {
+    pub spec: DatabaseSpec,
     pub summary: DatabaseSummary,
     pub detail: DatabaseDetail,
 }
@@ -206,6 +254,10 @@ pub struct DatabaseRecord {
 pub struct ModelData {
     pub project: ProjectInfo,
     pub databases: Vec<DatabaseRecord>,
+    /// Schema overrides applied when this model was built.
+    pub schema_overrides: SchemaOverrides,
+    /// Raw `profile.dataTypeSupports`: support defKey -> type id.
+    pub type_support_ids: HashMap<String, String>,
 }
 
 impl ModelData {
@@ -213,6 +265,11 @@ impl ModelData {
     pub fn assign_identity(&mut self, id: &str, imported_at: u64) {
         self.project.id = id.to_string();
         self.project.imported_at = imported_at;
+    }
+
+    /// Return the current database list in the form persisted by the store.
+    pub fn database_specs(&self) -> Vec<DatabaseSpec> {
+        self.databases.iter().map(|db| db.spec.clone()).collect()
     }
 
     /// Build the compact payload shown on the project library page.
@@ -515,6 +572,18 @@ fn unique_id(base: &str, fallback: impl FnOnce() -> String, used: &mut HashSet<S
 
 /// Build the complete, engine-aware model from the JSON source.
 pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String> {
+    build_model_with_overrides(source, source_file, None, None)
+}
+
+/// Build a model from raw JSON with optional persisted database and schema
+/// overrides.  An empty database slice yields a project with zero databases;
+/// schema overrides can hide original tables and append custom tables.
+pub fn build_model_with_overrides(
+    source: &str,
+    source_file: &str,
+    database_specs: Option<&[DatabaseSpec]>,
+    schema_overrides: Option<&SchemaOverrides>,
+) -> Result<ModelData, String> {
     let value: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))
         .map_err(|err| format!("JSON 格式不正确：{err}"))?;
     if !value.is_object() {
@@ -530,12 +599,234 @@ pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String>
         .map(|(index, entity)| entity_key(entity, index))
         .collect();
 
-    let group_plans = build_group_plans(&raw);
-    let relations = build_relations(&raw, &entity_keys);
+    let mut group_plans = build_group_plans(&raw);
+    let effective_overrides = schema_overrides.cloned().unwrap_or_default();
+    let deleted_keys: HashSet<String> = effective_overrides
+        .deleted_tables
+        .iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect();
 
-    // Collect connections.  PDManer 4.x keeps them in `dbConn`; a few builds
-    // use `dbConns`.  Merge both and de-duplicate by id (or connection
-    // signature when the id is missing).
+    let added_table_count = effective_overrides
+        .added_tables
+        .iter()
+        .filter(|table| !table.key.trim().is_empty())
+        .count();
+    // Added tables need a group to live in.  An originally empty schema gets a
+    // default "全部数据表" group as soon as the first custom table is added.
+    if group_plans.is_empty() && added_table_count > 0 {
+        group_plans.push(GroupPlan {
+            id: "all".to_string(),
+            name: "全部数据表".to_string(),
+            entity_indices: Vec::new(),
+        });
+    }
+    let valid_group_ids: HashSet<String> =
+        group_plans.iter().map(|group| group.id.clone()).collect();
+    let fallback_group_id = group_plans
+        .last()
+        .map(|group| group.id.clone())
+        .unwrap_or_default();
+    let mut added_by_group: HashMap<String, Vec<AddedTableSpec>> = HashMap::new();
+    for original in &effective_overrides.added_tables {
+        if original.key.trim().is_empty() {
+            continue;
+        }
+        let mut table = original.clone();
+        let group_id = if valid_group_ids.contains(table.group_id.trim()) {
+            table.group_id.trim().to_string()
+        } else {
+            fallback_group_id.clone()
+        };
+        table.group_id = group_id.clone();
+        added_by_group.entry(group_id).or_default().push(table);
+    }
+
+    // Keep only relations whose endpoints are still visible original tables.
+    // Custom tables start empty and have no relations of their own.
+    let retained_base_keys: HashSet<&str> = raw
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(index, _)| entity_keys[index].as_str())
+        .filter(|key| !deleted_keys.contains(*key))
+        .collect();
+    let relations: Vec<Relation> = build_relations(&raw, &entity_keys)
+        .into_iter()
+        .filter(|relation| {
+            retained_base_keys.contains(relation.source_table.as_str())
+                && retained_base_keys.contains(relation.target_table.as_str())
+        })
+        .collect();
+
+    let specs: Vec<DatabaseSpec> = match database_specs {
+        Some(specs) => specs.to_vec(),
+        None => default_database_specs(&raw),
+    };
+
+    let type_support_ids: HashMap<String, String> = raw
+        .profile
+        .data_type_supports
+        .iter()
+        .filter(|t| !t.def_key.trim().is_empty() && !t.id.trim().is_empty())
+        .map(|t| (t.def_key.trim().to_string(), t.id.trim().to_string()))
+        .collect();
+
+    let mut databases = Vec::with_capacity(specs.len());
+
+    for spec in specs {
+        let type_ctx = TypeContext::new(&raw, &spec.db_type_id);
+
+        let mut group_details = Vec::with_capacity(group_plans.len());
+        for group in &group_plans {
+            let retained_indices = group
+                .entity_indices
+                .iter()
+                .filter(|&&index| !deleted_keys.contains(&entity_keys[index]))
+                .count();
+            let added_count = added_by_group
+                .get(&group.id)
+                .map(|tables| tables.len())
+                .unwrap_or(0);
+            let mut tables = Vec::with_capacity(retained_indices + added_count);
+            for &entity_index in &group.entity_indices {
+                if deleted_keys.contains(&entity_keys[entity_index]) {
+                    continue;
+                }
+                let entity = &raw.entities[entity_index];
+                tables.push(build_table(
+                    entity,
+                    &entity_keys[entity_index],
+                    group,
+                    &type_ctx,
+                ));
+            }
+            if let Some(extra_tables) = added_by_group.get(&group.id) {
+                for extra in extra_tables {
+                    tables.push(build_added_table(extra, group));
+                }
+            }
+            let field_count: usize = tables.iter().map(|t| t.field_count).sum();
+            group_details.push(GroupDetail {
+                id: group.id.clone(),
+                name: group.name.clone(),
+                table_count: tables.len(),
+                field_count,
+                tables,
+            });
+        }
+
+        let table_count: usize = group_details.iter().map(|g| g.table_count).sum();
+        let field_count: usize = group_details.iter().map(|g| g.field_count).sum();
+        let index_count: usize = group_details
+            .iter()
+            .flat_map(|g| g.tables.iter())
+            .map(|t| t.index_count)
+            .sum();
+        let group_summaries: Vec<GroupSummary> = group_details
+            .iter()
+            .map(|g| GroupSummary {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                table_count: g.table_count,
+                field_count: g.field_count,
+            })
+            .collect();
+
+        let summary = DatabaseSummary {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            engine: spec.engine.clone(),
+            engine_key: spec.engine_key.clone(),
+            driver: spec.driver.clone(),
+            host: spec.host.clone(),
+            port: spec.port,
+            database: spec.database.clone(),
+            endpoint: spec.endpoint.clone(),
+            table_count,
+            field_count,
+            index_count,
+            relation_count: relations.len(),
+            group_count: group_summaries.len(),
+            groups: group_summaries,
+        };
+        let detail = DatabaseDetail {
+            summary: summary.clone(),
+            groups: group_details,
+            relations: relations.clone(),
+        };
+        databases.push(DatabaseRecord {
+            spec,
+            summary,
+            detail,
+        });
+    }
+
+    let retained_base_entities: Vec<&RawEntity> = raw
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !deleted_keys.contains(&entity_keys[*index]))
+        .map(|(_, entity)| entity)
+        .collect();
+    let entity_field_total: usize = retained_base_entities.iter().map(|e| e.fields.len()).sum();
+    let entity_index_total: usize = retained_base_entities.iter().map(|e| e.indexes.len()).sum();
+    let project = ProjectInfo {
+        id: String::new(),
+        name: if raw.name.trim().is_empty() {
+            "未命名模型".to_string()
+        } else {
+            trimmed(&raw.name)
+        },
+        description: trimmed(&raw.describe),
+        version: trimmed(&raw.version),
+        created_at: trimmed(&raw.created_time),
+        updated_at: trimmed(&raw.updated_time),
+        source_file: if source_file.trim().is_empty() {
+            "未命名模型文件".to_string()
+        } else {
+            trimmed(source_file)
+        },
+        imported_at: 0,
+        table_count: retained_base_entities.len() + added_table_count,
+        field_count: entity_field_total,
+        group_count: group_plans.len(),
+        domain_count: raw.domains.len(),
+        index_count: entity_index_total,
+        relation_count: relations.len(),
+    };
+
+    Ok(ModelData {
+        project,
+        databases,
+        schema_overrides: effective_overrides,
+        type_support_ids,
+    })
+}
+
+fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
+    Table {
+        id: spec.id.clone(),
+        key: trimmed(&spec.key),
+        name: trimmed(&spec.name),
+        comment: trimmed(&spec.comment),
+        group_id: group.id.clone(),
+        group_name: group.name.clone(),
+        field_count: 0,
+        primary_key_count: 0,
+        index_count: 0,
+        fields: Vec::new(),
+        indexes: Vec::new(),
+        properties: Vec::new(),
+    }
+}
+
+/// Derive the initial database list from the raw `dbConn` / `dbConns` entries.
+fn default_database_specs(raw: &RawModel) -> Vec<DatabaseSpec> {
+    // PDManer 4.x keeps connections in `dbConn`; a few builds use `dbConns`.
+    // Merge both and de-duplicate by id (or connection signature when the id
+    // is missing).
     let mut seen_connections = HashSet::new();
     let mut raw_connections: Vec<&RawDbConn> = Vec::new();
     for conn in raw.db_conn.iter().chain(raw.db_conns.iter()) {
@@ -556,6 +847,7 @@ pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String>
         }
     }
 
+    let is_synthetic = raw.db_conn.is_empty() && raw.db_conns.is_empty();
     let synthetic_conn;
     let connections: Vec<&RawDbConn> = if raw_connections.is_empty() {
         synthetic_conn = RawDbConn {
@@ -572,7 +864,6 @@ pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String>
     } else {
         raw_connections
     };
-    let is_synthetic = raw.db_conn.is_empty() && raw.db_conns.is_empty();
 
     let type_supports: HashMap<&str, &str> = raw
         .profile
@@ -583,7 +874,7 @@ pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String>
         .collect();
 
     let mut used_db_ids = HashSet::new();
-    let mut databases = Vec::with_capacity(connections.len());
+    let mut specs = Vec::with_capacity(connections.len());
 
     for (db_index, conn) in connections.iter().enumerate() {
         let parsed = parse_jdbc_url(&property(conn, "url"));
@@ -623,44 +914,7 @@ pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String>
             }
         };
 
-        let type_ctx = TypeContext::new(&raw, conn.conn_type.trim());
-
-        let mut group_details = Vec::with_capacity(group_plans.len());
-        for group in &group_plans {
-            let mut tables = Vec::with_capacity(group.entity_indices.len());
-            for &entity_index in &group.entity_indices {
-                let entity = &raw.entities[entity_index];
-                let table = build_table(entity, &entity_keys[entity_index], group, &type_ctx);
-                tables.push(table);
-            }
-            let field_count: usize = tables.iter().map(|t| t.field_count).sum();
-            group_details.push(GroupDetail {
-                id: group.id.clone(),
-                name: group.name.clone(),
-                table_count: tables.len(),
-                field_count,
-                tables,
-            });
-        }
-
-        let table_count: usize = group_details.iter().map(|g| g.table_count).sum();
-        let field_count: usize = group_details.iter().map(|g| g.field_count).sum();
-        let index_count: usize = group_details
-            .iter()
-            .flat_map(|g| g.tables.iter())
-            .map(|t| t.index_count)
-            .sum();
-        let group_summaries: Vec<GroupSummary> = group_details
-            .iter()
-            .map(|g| GroupSummary {
-                id: g.id.clone(),
-                name: g.name.clone(),
-                table_count: g.table_count,
-                field_count: g.field_count,
-            })
-            .collect();
-
-        let summary = DatabaseSummary {
+        specs.push(DatabaseSpec {
             id: db_id,
             name,
             engine,
@@ -670,49 +924,11 @@ pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String>
             port: parsed.port,
             database: parsed.database,
             endpoint,
-            table_count,
-            field_count,
-            index_count,
-            relation_count: relations.len(),
-            group_count: group_summaries.len(),
-            groups: group_summaries,
-        };
-        let detail = DatabaseDetail {
-            summary: summary.clone(),
-            groups: group_details,
-            relations: relations.clone(),
-        };
-        databases.push(DatabaseRecord { summary, detail });
+            db_type_id: conn.conn_type.trim().to_string(),
+        });
     }
 
-    let entity_field_total: usize = raw.entities.iter().map(|e| e.fields.len()).sum();
-    let entity_index_total: usize = raw.entities.iter().map(|e| e.indexes.len()).sum();
-    let project = ProjectInfo {
-        id: String::new(),
-        name: if raw.name.trim().is_empty() {
-            "未命名模型".to_string()
-        } else {
-            trimmed(&raw.name)
-        },
-        description: trimmed(&raw.describe),
-        version: trimmed(&raw.version),
-        created_at: trimmed(&raw.created_time),
-        updated_at: trimmed(&raw.updated_time),
-        source_file: if source_file.trim().is_empty() {
-            "未命名模型文件".to_string()
-        } else {
-            trimmed(source_file)
-        },
-        imported_at: 0,
-        table_count: raw.entities.len(),
-        field_count: entity_field_total,
-        group_count: group_plans.len(),
-        domain_count: raw.domains.len(),
-        index_count: entity_index_total,
-        relation_count: relations.len(),
-    };
-
-    Ok(ModelData { project, databases })
+    specs
 }
 
 fn property(conn: &RawDbConn, key: &str) -> String {

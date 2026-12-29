@@ -57,7 +57,35 @@
     box: '<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>',
     pencil:
       '<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
   };
+
+  const ENGINE_OPTIONS = [
+    { key: 'mysql', label: 'MySQL', driver: 'com.mysql.cj.jdbc.Driver' },
+    { key: 'gbase', label: 'GBase 8s', driver: 'com.gbasedbt.jdbc.Driver' },
+    { key: 'oracle', label: 'Oracle', driver: 'oracle.jdbc.OracleDriver' },
+    { key: 'postgresql', label: 'PostgreSQL', driver: 'org.postgresql.Driver' },
+    {
+      key: 'sqlserver',
+      label: 'SQL Server',
+      driver: 'com.microsoft.sqlserver.jdbc.SQLServerDriver',
+    },
+    { key: 'dm', label: '达梦 DM', driver: 'dm.jdbc.driver.DmDriver' },
+    { key: 'gaussdb', label: 'GaussDB', driver: 'com.huawei.gaussdb.jdbc.Driver' },
+    { key: 'kingbase', label: 'KingbaseES', driver: 'com.kingbase8.Driver' },
+    { key: 'sqlite', label: 'SQLite', driver: 'org.sqlite.JDBC' },
+    { key: 'generic', label: '逻辑模型（不绑定连接）', driver: '' },
+  ];
+
+  function engineOption(key, fallbackLabel = '') {
+    return (
+      ENGINE_OPTIONS.find((option) => option.key === key) || {
+        key,
+        label: fallbackLabel || key,
+        driver: '',
+      }
+    );
+  }
 
   function icon(name, extraClass = '') {
     const body = ICONS[name] || ICONS.info;
@@ -202,7 +230,12 @@
     projectCache: new Map(),
     /** null or { active, total, done, currentName, imported, duplicates, errors: [{file,message}], finished } */
     import: null,
-    /** null or { type: 'delete-project', projectId, projectName, busy, error, returnFocus } */
+    /**
+     * null or a modal state object:
+     * - { type: 'delete-project', projectId, projectName, busy, error, returnFocus }
+     * - { type: 'database-form', mode: 'add'|'edit', projectId, databaseId, value, busy, error, returnFocus }
+     * - { type: 'delete-database', projectId, databaseId, databaseName, projectName, busy, error, returnFocus }
+     */
     modal: null,
     /** null or { projectId, value, description, busy, error } — inline edit on the project overview page */
     rename: null,
@@ -266,8 +299,10 @@
       return;
     }
 
+    let html = '';
+
     if (modal.type === 'delete-project') {
-      root.innerHTML = `<div class="modal-backdrop">
+      html = `<div class="modal-backdrop">
         <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
           <div class="modal-icon">${icon('trash')}</div>
           <h2 id="modal-title">移除项目？</h2>
@@ -289,8 +324,268 @@
           </div>
         </div>
       </div>`;
-      document.body.classList.add('modal-open');
+    } else if (modal.type === 'database-form') {
+      const isEdit = modal.mode === 'edit';
+      html = `<div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
+          <div class="modal-icon is-accent">${icon(isEdit ? 'pencil' : 'plus')}</div>
+          <h2 id="modal-title">${isEdit ? '编辑数据库名称' : '新增数据库'}</h2>
+          <p id="modal-desc">${
+            isEdit
+              ? '只能修改数据库名称；该数据库的引擎、连接地址等信息保持不变。'
+              : '只需填写数据库名称。新增的数据库会作为逻辑数据库，展示当前项目的全部数据表结构。'
+          }</p>
+          <form class="modal-form" id="database-form" novalidate>
+            <div class="edit-form-field">
+              <label for="database-name-input">数据库名称</label>
+              <input id="database-name-input" class="modal-input" name="name" type="text" maxlength="80" value="${esc(
+                modal.value || ''
+              )}" placeholder="输入数据库名称" autocomplete="off" spellcheck="false" aria-invalid="${
+                modal.error ? 'true' : 'false'
+              }" ${modal.busy ? 'disabled' : ''} />
+            </div>
+            ${
+              modal.error
+                ? `<div class="modal-error" role="alert">${icon('alert')}<span>${esc(
+                    modal.error
+                  )}</span></div>`
+                : ''
+            }
+            <div class="modal-actions">
+              <button type="button" class="btn btn-secondary" data-action="modal-cancel" ${
+                modal.busy ? 'disabled' : ''
+              }>取消</button>
+              <button type="submit" class="btn btn-primary" ${
+                modal.busy ? 'disabled' : ''
+              }>${
+                modal.busy
+                  ? isEdit
+                    ? '保存中…'
+                    : '添加中…'
+                  : isEdit
+                    ? '保存'
+                    : '添加数据库'
+              }</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    } else if (modal.type === 'delete-database') {
+      html = `<div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
+          <div class="modal-icon">${icon('trash')}</div>
+          <h2 id="modal-title">删除数据库？</h2>
+          <p id="modal-desc">确定要从项目「<strong>${esc(
+            modal.projectName
+          )}</strong>」中删除数据库「<strong>${esc(
+            modal.databaseName
+          )}</strong>」吗？该项目的全部数据表会保留，原始 JSON 文件不会被修改。</p>
+          ${
+            modal.error
+              ? `<div class="modal-error" role="alert">${icon('alert')}<span>${esc(modal.error)}</span></div>`
+              : ''
+          }
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-action="modal-cancel" ${
+              modal.busy ? 'disabled' : ''
+            }>取消</button>
+            <button type="button" class="btn btn-danger" data-action="modal-confirm-database-delete" ${
+              modal.busy ? 'disabled' : ''
+            }>${icon('trash')}${modal.busy ? '正在删除…' : '删除数据库'}</button>
+          </div>
+        </div>
+      </div>`;
+    } else if (modal.type === 'database-info') {
+      const currentOption = engineOption(modal.engineKey, modal.engineLabel || modal.engineKey);
+      const options = ENGINE_OPTIONS.slice();
+      if (!options.some((option) => option.key === currentOption.key)) {
+        options.unshift({
+          key: currentOption.key,
+          label: `${currentOption.label}（当前）`,
+          driver: currentOption.driver,
+        });
+      }
+      const engineOptions = options
+        .map(
+          (option) =>
+            `<option value="${esc(option.key)}"${
+              option.key === modal.engineKey ? ' selected' : ''
+            }>${esc(option.label)}</option>`
+        )
+        .join('');
+      const isGeneric = modal.engineKey === 'generic';
+      const connectionDisabled = modal.busy || isGeneric ? 'disabled' : '';
+      const formDisabled = modal.busy ? 'disabled' : '';
+
+      html = `<div class="modal-backdrop">
+        <div class="modal-card modal-card--wide" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
+          <div class="modal-icon is-accent">${icon('pencil')}</div>
+          <h2 id="modal-title">编辑数据库信息</h2>
+          <p id="modal-desc">修改数据库名称、引擎与连接信息。字段类型会按所选引擎重新映射；选择「逻辑模型」时不绑定真实连接。</p>
+          <form class="modal-form" id="database-info-form" novalidate>
+            <div class="modal-grid">
+              <div class="edit-form-field">
+                <label for="db-info-name">数据库名称</label>
+                <input id="db-info-name" class="modal-input" name="name" type="text" maxlength="80" value="${esc(
+                  modal.name
+                )}" placeholder="输入数据库名称" autocomplete="off" spellcheck="false" aria-invalid="${
+                  modal.error ? 'true' : 'false'
+                }" ${formDisabled} />
+              </div>
+              <div class="edit-form-field">
+                <label for="db-info-engine">数据库引擎</label>
+                <select id="db-info-engine" class="modal-input modal-select" name="engineKey" ${formDisabled}>${engineOptions}</select>
+              </div>
+              <div class="edit-form-field">
+                <label for="db-info-host">主机地址</label>
+                <input id="db-info-host" class="modal-input" name="host" type="text" maxlength="255" value="${esc(
+                  modal.host
+                )}" placeholder="例如：127.0.0.1" autocomplete="off" spellcheck="false" ${connectionDisabled} />
+              </div>
+              <div class="edit-form-field">
+                <label for="db-info-port">端口</label>
+                <input id="db-info-port" class="modal-input" name="port" type="text" inputmode="numeric" maxlength="5" value="${esc(
+                  modal.port
+                )}" placeholder="例如：3306" autocomplete="off" ${connectionDisabled} />
+              </div>
+              <div class="edit-form-field">
+                <label for="db-info-database">数据库名</label>
+                <input id="db-info-database" class="modal-input" name="database" type="text" maxlength="128" value="${esc(
+                  modal.database
+                )}" placeholder="例如：hpms" autocomplete="off" spellcheck="false" ${connectionDisabled} />
+              </div>
+              <div class="edit-form-field modal-field-wide">
+                <label for="db-info-driver">JDBC 驱动</label>
+                <input id="db-info-driver" class="modal-input" name="driver" type="text" maxlength="255" value="${esc(
+                  modal.driver
+                )}" placeholder="例如：com.mysql.cj.jdbc.Driver" autocomplete="off" spellcheck="false" ${connectionDisabled} />
+              </div>
+            </div>
+            ${
+              isGeneric
+                ? `<div class="modal-form-note">${icon(
+                    'info'
+                  )}<span>「逻辑模型」仅用于展示结构，不保存主机地址、端口、数据库名和 JDBC 驱动。</span></div>`
+                : ''
+            }
+            ${
+              modal.error
+                ? `<div class="modal-error" role="alert">${icon('alert')}<span>${esc(
+                    modal.error
+                  )}</span></div>`
+                : ''
+            }
+            <div class="modal-actions">
+              <button type="button" class="btn btn-secondary" data-action="modal-cancel" ${
+                modal.busy ? 'disabled' : ''
+              }>取消</button>
+              <button type="submit" class="btn btn-primary" ${
+                modal.busy ? 'disabled' : ''
+              }>${modal.busy ? '保存中…' : '保存'}</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    } else if (modal.type === 'table-form') {
+      const payload = state.project.data;
+      const db =
+        payload && Array.isArray(payload.databases)
+          ? payload.databases.find((item) => item.id === modal.databaseId)
+          : null;
+      const groups = db && Array.isArray(db.groups) ? db.groups : [];
+      const groupOptions = groups.length
+        ? groups
+            .map(
+              (group) =>
+                `<option value="${esc(group.id)}"${
+                  group.id === modal.groupId ? ' selected' : ''
+                }>${esc(group.name)}（${group.tableCount} 张表）</option>`
+            )
+            .join('')
+        : '<option value="">全部数据表</option>';
+
+      html = `<div class="modal-backdrop">
+        <div class="modal-card modal-card--wide" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
+          <div class="modal-icon is-accent">${icon('plus')}</div>
+          <h2 id="modal-title">新建表</h2>
+          <p id="modal-desc">新表会加入当前项目的所有数据库，创建后表内暂无字段。原始 JSON 文件不会被修改。</p>
+          <form class="modal-form" id="table-form" novalidate>
+            <div class="edit-form-field">
+              <label for="table-key-input">表名</label>
+              <input id="table-key-input" class="modal-input" name="key" type="text" maxlength="64" value="${esc(
+                modal.key
+              )}" placeholder="例如：inspection_report" autocomplete="off" spellcheck="false" aria-invalid="${
+                modal.error ? 'true' : 'false'
+              }" ${modal.busy ? 'disabled' : ''} />
+              <div class="modal-hint">必填，最长 64 个字符，只能包含字母、数字、下划线、连字符或 $。</div>
+            </div>
+            <div class="edit-form-field">
+              <label for="table-name-input">显示名称（可选）</label>
+              <input id="table-name-input" class="modal-input" name="name" type="text" maxlength="80" value="${esc(
+                modal.name
+              )}" placeholder="例如：巡检报表" autocomplete="off" spellcheck="false" ${
+                modal.busy ? 'disabled' : ''
+              } />
+            </div>
+            <div class="edit-form-field">
+              <label for="table-group-select">所属分组</label>
+              <select id="table-group-select" class="modal-input modal-select" name="groupId" ${
+                modal.busy ? 'disabled' : ''
+              }>${groupOptions}</select>
+            </div>
+            ${
+              modal.error
+                ? `<div class="modal-error" role="alert">${icon('alert')}<span>${esc(
+                    modal.error
+                  )}</span></div>`
+                : ''
+            }
+            <div class="modal-actions">
+              <button type="button" class="btn btn-secondary" data-action="modal-cancel" ${
+                modal.busy ? 'disabled' : ''
+              }>取消</button>
+              <button type="submit" class="btn btn-primary" ${
+                modal.busy ? 'disabled' : ''
+              }>${modal.busy ? '创建中…' : '创建表'}</button>
+            </div>
+          </form>
+        </div>
+      </div>`;
+    } else if (modal.type === 'delete-table') {
+      const nameText = modal.tableName
+        ? `（${esc(modal.tableName)}）`
+        : '';
+      const groupText = modal.groupName
+        ? `，所属分组「${esc(modal.groupName)}」`
+        : '';
+      html = `<div class="modal-backdrop">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-desc">
+          <div class="modal-icon">${icon('trash')}</div>
+          <h2 id="modal-title">删除数据表？</h2>
+          <p id="modal-desc">确定要从项目「<strong>${esc(
+            modal.projectName
+          )}</strong>」中删除数据表「<strong>${esc(
+            modal.tableKey
+          )}</strong>${nameText}」吗${groupText}？该表的字段、索引会一并移除，并同步影响该项目下的所有数据库；原始 JSON 文件不会被修改。</p>
+          ${
+            modal.error
+              ? `<div class="modal-error" role="alert">${icon('alert')}<span>${esc(modal.error)}</span></div>`
+              : ''
+          }
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" data-action="modal-cancel" ${
+              modal.busy ? 'disabled' : ''
+            }>取消</button>
+            <button type="button" class="btn btn-danger" data-action="modal-confirm-table-delete" ${
+              modal.busy ? 'disabled' : ''
+            }>${icon('trash')}${modal.busy ? '正在删除…' : '删除表'}</button>
+          </div>
+        </div>
+      </div>`;
     }
+
+    root.innerHTML = html;
+    document.body.classList.toggle('modal-open', Boolean(html));
   }
 
   function openDeleteModal(projectId, projectName) {
@@ -349,6 +644,500 @@
       }
     } catch (error) {
       state.modal = { ...modal, busy: false, error: error && error.message ? error.message : '移除失败。' };
+      renderModal();
+      const cancel = document.querySelector('#modal-root [data-action="modal-cancel"]');
+      if (cancel) cancel.focus({ preventScroll: true });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Database CRUD on the project overview page (name is the only editable field)
+  // ---------------------------------------------------------------------------
+
+  function applyProjectPayload(payload) {
+    if (!payload || !payload.project) return;
+    const projectId = payload.project.id;
+    state.projectCache.set(projectId, payload);
+    if (state.project.id === projectId) {
+      state.project = { status: 'ready', id: projectId, data: payload, error: '', notFound: false };
+    }
+    const databases = (payload.databases || []).map((db) => ({
+      id: db.id,
+      name: db.name,
+      engine: db.engine,
+      engineKey: db.engineKey,
+      host: db.host,
+      port: db.port,
+      database: db.database,
+      endpoint: db.endpoint,
+      tableCount: db.tableCount,
+      fieldCount: db.fieldCount,
+      groupCount: db.groupCount,
+    }));
+    state.home.projects = (state.home.projects || []).map((project) =>
+      project.id === projectId
+        ? { ...project, ...payload.project, databaseCount: databases.length, databases }
+        : project
+    );
+  }
+
+  function focusDatabaseNameInput(select = false) {
+    const input = document.getElementById('database-name-input');
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    if (select && typeof input.select === 'function') {
+      input.select();
+      return;
+    }
+    if (typeof input.setSelectionRange === 'function') {
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+    }
+  }
+
+  function openDatabaseFormModal(mode, projectId, databaseId, value) {
+    if (!projectId) return;
+    state.modal = {
+      type: 'database-form',
+      mode: mode === 'edit' ? 'edit' : 'add',
+      projectId,
+      databaseId: databaseId || null,
+      value: value || '',
+      busy: false,
+      error: '',
+      returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    renderModal();
+    focusDatabaseNameInput(mode === 'edit');
+  }
+
+  function openDeleteDatabaseModal(projectId, databaseId, databaseName) {
+    if (!projectId || !databaseId) return;
+    const payload = state.project.data;
+    const projectName =
+      payload && payload.project && payload.project.id === projectId
+        ? payload.project.name
+        : '当前项目';
+    state.modal = {
+      type: 'delete-database',
+      projectId,
+      databaseId,
+      databaseName: databaseName || '未命名数据库',
+      projectName,
+      busy: false,
+      error: '',
+      returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    renderModal();
+    const cancel = document.querySelector('#modal-root [data-action="modal-cancel"]');
+    if (cancel) cancel.focus({ preventScroll: true });
+  }
+
+  async function submitDatabaseForm() {
+    const modal = state.modal;
+    if (!modal || modal.type !== 'database-form' || modal.busy) return;
+    const { mode, projectId, databaseId } = modal;
+    const isEdit = mode === 'edit';
+    const name = String(modal.value == null ? '' : modal.value).trim();
+
+    if (!name) {
+      state.modal = { ...modal, error: '数据库名称不能为空。' };
+      renderModal();
+      focusDatabaseNameInput();
+      return;
+    }
+    if (Array.from(name).length > 80) {
+      state.modal = { ...modal, error: '数据库名称不能超过 80 个字符。' };
+      renderModal();
+      focusDatabaseNameInput();
+      return;
+    }
+
+    state.modal = { ...modal, busy: true, error: '' };
+    renderModal();
+
+    const baseUrl = `/api/projects/${encodeURIComponent(projectId)}/databases`;
+    const url = isEdit ? `${baseUrl}/${encodeURIComponent(databaseId)}` : baseUrl;
+    try {
+      const data = await apiJson(isEdit ? 'PATCH' : 'POST', url, { name });
+      state.modal = null;
+      renderModal();
+      applyProjectPayload(data);
+
+      if (state.route.name === 'project' && state.route.pid === projectId) {
+        render();
+      } else if (state.route.pid === projectId) {
+        navigate(projectUrl(projectId), { replace: true });
+      } else {
+        render();
+      }
+      showToast(isEdit ? '数据库名称已更新' : `已添加数据库「${name}」`);
+
+      if (isEdit) {
+        const buttons = Array.from(
+          document.querySelectorAll('.project-db-item [data-action="edit-database"]')
+        );
+        const target = buttons.find((button) => button.dataset.database === databaseId);
+        if (target) target.focus({ preventScroll: true });
+      } else {
+        const addButton = document.querySelector('.db-add-btn');
+        if (addButton) addButton.focus({ preventScroll: true });
+      }
+    } catch (error) {
+      state.modal = {
+        ...modal,
+        busy: false,
+        error: error && error.message ? error.message : '保存失败，请稍后重试。',
+      };
+      renderModal();
+      focusDatabaseNameInput();
+    }
+  }
+
+  async function confirmDeleteDatabase() {
+    const modal = state.modal;
+    if (!modal || modal.type !== 'delete-database' || modal.busy) return;
+    const { projectId, databaseId, databaseName } = modal;
+    state.modal = { ...modal, busy: true, error: '' };
+    renderModal();
+    const confirmButton = document.querySelector(
+      '#modal-root [data-action="modal-confirm-database-delete"]'
+    );
+    if (confirmButton) confirmButton.focus({ preventScroll: true });
+
+    try {
+      const data = await apiDelete(
+        `/api/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}`
+      );
+      state.modal = null;
+      renderModal();
+      applyProjectPayload(data);
+
+      if (state.route.name === 'project' && state.route.pid === projectId) {
+        render();
+      } else if (state.route.pid === projectId) {
+        navigate(projectUrl(projectId), { replace: true });
+      } else {
+        render();
+      }
+      showToast(`已删除数据库「${databaseName}」`);
+      const addButton = document.querySelector('.db-add-btn');
+      if (addButton) addButton.focus({ preventScroll: true });
+    } catch (error) {
+      state.modal = {
+        ...modal,
+        busy: false,
+        error: error && error.message ? error.message : '删除失败，请稍后重试。',
+      };
+      renderModal();
+      const cancel = document.querySelector('#modal-root [data-action="modal-cancel"]');
+      if (cancel) cancel.focus({ preventScroll: true });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Database information editing (database overview page)
+  // ---------------------------------------------------------------------------
+
+  function focusModalField(id, select = false) {
+    const field = document.getElementById(id);
+    if (!field) return;
+    field.focus({ preventScroll: true });
+    if (select && typeof field.select === 'function') field.select();
+  }
+
+  function clearModalInputError(input) {
+    const modal = state.modal;
+    if (!modal || !modal.error) return;
+    modal.error = '';
+    const errorBox = document.querySelector('#modal-root .modal-error');
+    if (errorBox) errorBox.remove();
+    if (input) input.setAttribute('aria-invalid', 'false');
+  }
+
+  function openDatabaseInfoModal() {
+    const db = currentDb();
+    const projectId = currentProjectId();
+    if (!db || !projectId) return;
+    state.modal = {
+      type: 'database-info',
+      projectId,
+      databaseId: db.id,
+      name: db.name || '',
+      engineKey: db.engineKey || 'generic',
+      engineLabel: db.engine || '',
+      host: db.host || '',
+      port: db.port != null ? String(db.port) : '',
+      database: db.database || '',
+      driver: db.driver || '',
+      busy: false,
+      error: '',
+      returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    renderModal();
+    focusModalField('db-info-name', true);
+  }
+
+  async function submitDatabaseInfo() {
+    const modal = state.modal;
+    if (!modal || modal.type !== 'database-info' || modal.busy) return;
+    const { projectId, databaseId, engineKey } = modal;
+    const isGeneric = engineKey === 'generic';
+    const name = String(modal.name == null ? '' : modal.name).trim();
+    const host = isGeneric ? '' : String(modal.host == null ? '' : modal.host).trim();
+    const portText = isGeneric ? '' : String(modal.port == null ? '' : modal.port).trim();
+    const database = isGeneric ? '' : String(modal.database == null ? '' : modal.database).trim();
+    const driver = isGeneric ? '' : String(modal.driver == null ? '' : modal.driver).trim();
+
+    let error = '';
+    let focusId = 'db-info-name';
+    if (!name) {
+      error = '数据库名称不能为空。';
+    } else if (Array.from(name).length > 80) {
+      error = '数据库名称不能超过 80 个字符。';
+    } else if (!isGeneric && portText && (!/^\d+$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535)) {
+      error = '端口必须是 1-65535 之间的整数，或留空。';
+      focusId = 'db-info-port';
+    }
+
+    if (error) {
+      state.modal = { ...modal, error };
+      renderModal();
+      focusModalField(focusId);
+      return;
+    }
+
+    state.modal = { ...modal, busy: true, error: '' };
+    renderModal();
+
+    try {
+      const data = await apiJson(
+        'PATCH',
+        `/api/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/info`,
+        {
+          name,
+          engineKey,
+          host,
+          port: portText === '' ? null : portText,
+          database,
+          driver,
+        }
+      );
+      state.modal = null;
+      renderModal();
+      applyProjectPayload(data);
+
+      if (
+        state.route.name === 'detail' &&
+        state.route.pid === projectId &&
+        state.route.dbId === databaseId
+      ) {
+        render();
+      } else if (state.route.pid === projectId) {
+        navigate(dbUrl(projectId, databaseId));
+      } else {
+        render();
+      }
+      showToast('数据库信息已更新');
+      const editButton = document.querySelector('[data-action="edit-database-info"]');
+      if (editButton) editButton.focus({ preventScroll: true });
+    } catch (requestError) {
+      state.modal = {
+        ...modal,
+        busy: false,
+        error:
+          requestError && requestError.message
+            ? requestError.message
+            : '保存失败，请稍后重试。',
+      };
+      renderModal();
+      focusModalField('db-info-name');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Table creation / deletion from the sidebar tree (project-level schema)
+  // ---------------------------------------------------------------------------
+
+  function openTableFormModal(databaseId) {
+    const payload = state.project.data;
+    const projectId = currentProjectId();
+    if (!payload || !projectId || !Array.isArray(payload.databases)) return;
+    const db = payload.databases.find((item) => item.id === databaseId) || currentDb();
+    if (!db) return;
+    const groups = db.groups || [];
+    const active = currentTable();
+    let defaultGroup = groups[0] ? groups[0].id : '';
+    if (active && groups.some((group) => group.id === active.groupId)) {
+      defaultGroup = active.groupId;
+    }
+    state.modal = {
+      type: 'table-form',
+      projectId,
+      databaseId: db.id,
+      key: '',
+      name: '',
+      groupId: defaultGroup,
+      busy: false,
+      error: '',
+      returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    renderModal();
+    focusModalField('table-key-input');
+  }
+
+  async function submitTableForm() {
+    const modal = state.modal;
+    if (!modal || modal.type !== 'table-form' || modal.busy) return;
+    const { projectId, databaseId } = modal;
+    const key = String(modal.key == null ? '' : modal.key).trim();
+    const name = String(modal.name == null ? '' : modal.name).trim();
+    const db = currentDb();
+    const groups = db ? db.groups || [] : [];
+    let groupId = String(modal.groupId || '');
+    if (groups.length && !groups.some((group) => group.id === groupId)) {
+      groupId = groups[0].id;
+    }
+
+    let error = '';
+    let focusId = 'table-key-input';
+    if (!key) {
+      error = '表名不能为空。';
+    } else if (Array.from(key).length > 64) {
+      error = '表名不能超过 64 个字符。';
+    } else if (!/^[\p{L}\p{N}_\-$]+$/u.test(key)) {
+      error = '表名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。';
+    } else if (Array.from(name).length > 80) {
+      error = '显示名称不能超过 80 个字符。';
+      focusId = 'table-name-input';
+    }
+
+    if (error) {
+      state.modal = { ...modal, groupId, error };
+      renderModal();
+      focusModalField(focusId);
+      return;
+    }
+
+    state.modal = { ...modal, groupId, busy: true, error: '' };
+    renderModal();
+
+    try {
+      const data = await apiJson('POST', `/api/projects/${encodeURIComponent(projectId)}/tables`, {
+        key,
+        name,
+        groupId,
+      });
+      state.modal = null;
+      renderModal();
+      applyProjectPayload(data);
+      // Clear any search filter and make sure the target group is open so the
+      // newly created table is visible in the tree.
+      state.ui.search = '';
+      state.ui.searchCollapsedGroups = new Set();
+      state.ui.searchRootCollapsed = false;
+      state.ui.rootCollapsed = false;
+      state.ui.collapsedGroups.delete(groupId);
+      showToast(`已创建表「${key}」`);
+      if (state.route.name === 'detail' && state.route.pid === projectId) {
+        navigate(tableUrl(projectId, databaseId, key));
+      } else {
+        render();
+      }
+    } catch (requestError) {
+      state.modal = {
+        ...modal,
+        groupId,
+        busy: false,
+        error:
+          requestError && requestError.message
+            ? requestError.message
+            : '创建失败，请稍后重试。',
+      };
+      renderModal();
+      focusModalField('table-key-input');
+    }
+  }
+
+  function openDeleteTableModal(projectId, databaseId, tableKey, tableName) {
+    if (!projectId || !databaseId || !tableKey) return;
+    const payload = state.project.data;
+    const projectName =
+      payload && payload.project && payload.project.id === projectId
+        ? payload.project.name
+        : '当前项目';
+    const db =
+      payload && Array.isArray(payload.databases)
+        ? payload.databases.find((item) => item.id === databaseId)
+        : null;
+    let groupName = '';
+    if (db) {
+      for (const group of db.groups || []) {
+        if ((group.tables || []).some((table) => table.key === tableKey)) {
+          groupName = group.name;
+          break;
+        }
+      }
+    }
+    state.modal = {
+      type: 'delete-table',
+      projectId,
+      databaseId,
+      tableKey,
+      tableName: tableName || '',
+      groupName,
+      projectName,
+      busy: false,
+      error: '',
+      returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    };
+    renderModal();
+    const cancel = document.querySelector('#modal-root [data-action="modal-cancel"]');
+    if (cancel) cancel.focus({ preventScroll: true });
+  }
+
+  async function confirmDeleteTable() {
+    const modal = state.modal;
+    if (!modal || modal.type !== 'delete-table' || modal.busy) return;
+    const { projectId, databaseId, tableKey } = modal;
+    state.modal = { ...modal, busy: true, error: '' };
+    renderModal();
+    const confirmButton = document.querySelector(
+      '#modal-root [data-action="modal-confirm-table-delete"]'
+    );
+    if (confirmButton) confirmButton.focus({ preventScroll: true });
+
+    try {
+      const data = await apiDelete(
+        `/api/projects/${encodeURIComponent(projectId)}/tables/${encodeURIComponent(tableKey)}`
+      );
+      applyProjectPayload(data);
+      state.modal = null;
+      renderModal();
+      showToast(`已删除表「${tableKey}」`);
+
+      const wasActive =
+        state.route.name === 'detail' &&
+        state.route.pid === projectId &&
+        state.route.tableKey === tableKey;
+      if (wasActive) {
+        navigate(dbUrl(projectId, databaseId), { replace: true });
+      } else if (state.route.name === 'detail' && state.route.pid === projectId) {
+        render();
+        const addButton = document.querySelector('.sidebar-add-table');
+        if (addButton) addButton.focus({ preventScroll: true });
+      } else {
+        render();
+      }
+    } catch (requestError) {
+      state.modal = {
+        ...modal,
+        busy: false,
+        error:
+          requestError && requestError.message
+            ? requestError.message
+            : '删除失败，请稍后重试。',
+      };
       renderModal();
       const cancel = document.querySelector('#modal-root [data-action="modal-cancel"]');
       if (cancel) cancel.focus({ preventScroll: true });
@@ -434,7 +1223,7 @@
     render();
 
     try {
-      const data = await apiPatch(`/api/projects/${encodeURIComponent(projectId)}`, {
+      const data = await apiJson('PATCH', `/api/projects/${encodeURIComponent(projectId)}`, {
         name,
         description,
       });
@@ -676,11 +1465,11 @@
     return body;
   }
 
-  async function apiPatch(url, payload) {
+  async function apiJson(method, url, payload) {
     let response;
     try {
       response = await fetch(url, {
-        method: 'PATCH',
+        method,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(payload),
       });
@@ -1106,6 +1895,9 @@
         </a>`
       )
       .join('');
+    const dbLinks = databases.length
+      ? `${dbChips}${moreDbs}`
+      : '<span class="project-db-empty">暂无数据库</span>';
 
     return `<article class="project-card">
       <div class="project-card-head">
@@ -1132,7 +1924,7 @@
         <span>${icon('folder')}<strong>${formatCount(project.groupCount)}</strong> 个分组</span>
       </div>
 
-      <div class="project-db-links">${dbChips}${moreDbs}</div>
+      <div class="project-db-links">${dbLinks}</div>
 
       <div class="project-card-foot">
         <span class="project-file" title="数据源：${esc(project.sourceFile)}">${icon('file')}<span>${esc(
@@ -1255,7 +2047,7 @@
     const project = payload.project;
     const databases = payload.databases || [];
     const stats = [
-      ['server', databases.length, '数据库连接'],
+      ['server', databases.length, '数据库'],
       ['table', project.tableCount, '数据表'],
       ['columns', project.fieldCount, '字段总数'],
       ['link', project.relationCount, '关联关系'],
@@ -1276,7 +2068,7 @@
       ? `<div class="db-grid project-db-grid">${databases
           .map((db) => dbCard(project.id, db))
           .join('')}</div>`
-      : '<div class="inline-empty"><strong>暂无数据库连接</strong>这个项目中没有可浏览的数据库。</div>';
+      : '<div class="inline-empty"><strong>暂无数据库</strong><span>点击右上角「新增数据库」添加一个数据库。</span></div>';
 
     const editing = Boolean(state.rename && state.rename.projectId === project.id);
     const titleArea = editing
@@ -1365,8 +2157,13 @@
 
           <section class="panel project-db-panel">
             <div class="panel-head">
-              <h2 class="panel-title">${icon('database')}数据库连接</h2>
-              <span class="panel-note">DATABASES · ${databases.length}</span>
+              <h2 class="panel-title">${icon('database')}数据库</h2>
+              <div class="panel-head-actions">
+                <span class="panel-note">DATABASES · ${databases.length}</span>
+                <button type="button" class="btn btn-secondary btn-sm db-add-btn" data-action="add-database" data-project="${esc(
+                  project.id
+                )}">${icon('plus')}新增数据库</button>
+              </div>
             </div>
             ${cards}
           </section>
@@ -1400,15 +2197,17 @@
   // ---------------------------------------------------------------------------
 
   function dbCard(projectId, db) {
+    const isGeneric = db.engineKey === 'generic';
     const host =
       db.host && db.host.trim()
         ? `<code>${esc(db.host)}</code>${
             db.port != null ? `<span class="colon">:</span><code>${esc(String(db.port))}</code>` : ''
           }`
-        : `<span>未配置连接地址</span>`;
+        : `<span>${isGeneric ? '逻辑数据库 · 未绑定连接' : '未配置连接地址'}</span>`;
     const database = db.database
       ? `<span class="slash">/</span><span class="db-name">${esc(db.database)}</span>`
       : '';
+    const driverText = isGeneric ? '手动添加的数据库' : db.driver || '未指定 JDBC 驱动';
     const metrics = [
       [db.tableCount, '数据表'],
       [db.fieldCount, '字段'],
@@ -1421,26 +2220,38 @@
       )
       .join('');
 
-    return `<a class="db-card ${engineClassFor(db.engineKey)}" href="${dbUrl(
-      projectId,
-      db.id
-    )}" data-link aria-label="进入数据库 ${esc(db.name)}">
-      <div class="db-card-top">
-        ${engineMark()}
-        <span class="engine-pill"><span class="dot"></span>${esc(db.engine)}</span>
+    return `<div class="project-db-item">
+      <a class="db-card ${engineClassFor(db.engineKey)}" href="${dbUrl(
+        projectId,
+        db.id
+      )}" data-link aria-label="进入数据库 ${esc(db.name)}">
+        <div class="db-card-top">
+          ${engineMark()}
+          <span class="engine-pill"><span class="dot"></span>${esc(db.engine)}</span>
+        </div>
+        <div class="db-card-body">
+          <h3>${esc(db.name)}</h3>
+          <p class="db-endpoint">${host}${database}</p>
+        </div>
+        <div class="db-card-metrics">${metrics}</div>
+        <div class="db-card-foot">
+          <span class="db-driver" title="${esc(db.driver || '')}">${esc(driverText)}</span>
+          <span class="db-cta">浏览数据库 ${icon('arrowRight')}</span>
+        </div>
+      </a>
+      <div class="db-card-actions">
+        <button type="button" class="icon-btn db-action-btn" data-action="edit-database" data-project="${esc(
+          projectId
+        )}" data-database="${esc(db.id)}" data-name="${esc(
+          db.name
+        )}" title="编辑数据库名称" aria-label="编辑数据库名称 ${esc(db.name)}">${icon('pencil')}</button>
+        <button type="button" class="icon-btn db-action-btn db-delete-btn" data-action="delete-database" data-project="${esc(
+          projectId
+        )}" data-database="${esc(db.id)}" data-name="${esc(
+          db.name
+        )}" title="删除数据库" aria-label="删除数据库 ${esc(db.name)}">${icon('trash')}</button>
       </div>
-      <div class="db-card-body">
-        <h3>${esc(db.name)}</h3>
-        <p class="db-endpoint">${host}${database}</p>
-      </div>
-      <div class="db-card-metrics">${metrics}</div>
-      <div class="db-card-foot">
-        <span class="db-driver" title="${esc(db.driver || '')}">${esc(
-          db.driver || '未指定 JDBC 驱动'
-        )}</span>
-        <span class="db-cta">浏览数据库 ${icon('arrowRight')}</span>
-      </div>
-    </a>`;
+    </div>`;
   }
 
   function renderRelationOverviewRow(projectId, db, relation) {
@@ -1515,6 +2326,19 @@
           .join('')}</div>`
       : `<div class="inline-empty"><strong>暂无关联关系</strong>模型关系图中没有定义表间关联。</div>`;
 
+    const isGeneric = db.engineKey === 'generic';
+    const overviewDescription = isGeneric
+      ? '这是手动添加的逻辑数据库，展示当前项目的全部数据表结构，字段类型按模型定义展示。'
+      : `从左侧目录选择一张数据表，查看它的字段定义、索引与关联关系。字段类型已按 ${esc(
+          db.engine
+        )} 引擎进行映射。`;
+    const endpointText = db.endpoint || (isGeneric ? '未绑定数据库连接' : '未配置连接地址');
+    const connNote = isGeneric
+      ? `${icon('info')}<span>这是手动添加的逻辑数据库，仅用于组织结构视图，未绑定真实数据库连接。</span>`
+      : `${icon(
+          'lock'
+        )}<span>用户名与密码只存在于服务端的模型解析过程中，不会写入页面，也不会通过接口发送到浏览器。</span>`;
+
     return `<div class="overview">
       <div class="page-kicker">
         <span>Database Overview</span><span class="sep">/</span><span class="kicker-cn">数据库概览</span>
@@ -1527,18 +2351,21 @@
               <h1>${esc(db.name)}</h1>
               <div class="overview-sub">
                 <span class="engine-pill"><span class="dot"></span>${esc(db.engine)}</span>
-                <code>${esc(db.endpoint || '未配置连接地址')}</code>
+                <code>${esc(endpointText)}</code>
                 ${db.database ? `<span>·</span><span>${esc(db.database)}</span>` : ''}
               </div>
             </div>
           </div>
-          <p class="overview-desc">从左侧目录选择一张数据表，查看它的字段定义、索引与关联关系。字段类型已按 ${esc(
-            db.engine
-          )} 引擎进行映射。</p>
+          <p class="overview-desc">${overviewDescription}</p>
         </div>
-        <button type="button" class="btn btn-primary" data-action="browse-first">浏览第一张表 ${icon(
-          'arrowRight'
-        )}</button>
+        <div class="overview-actions">
+          <button type="button" class="btn btn-secondary" data-action="edit-database-info">${icon(
+            'pencil'
+          )}编辑数据库信息</button>
+          <button type="button" class="btn btn-primary" data-action="browse-first">浏览第一张表 ${icon(
+            'arrowRight'
+          )}</button>
+        </div>
       </div>
 
       <div class="stat-grid">${stats}</div>
@@ -1546,8 +2373,8 @@
       <div class="overview-grid">
         <section class="panel">
           <div class="panel-head">
-            <h2 class="panel-title">${icon('server')}连接信息</h2>
-            <span class="panel-note">CONNECTION</span>
+            <h2 class="panel-title">${icon('server')}${isGeneric ? '数据库信息' : '连接信息'}</h2>
+            <span class="panel-note">${isGeneric ? 'DATABASE' : 'CONNECTION'}</span>
           </div>
           <div class="info-list">
             <div class="info-row"><span class="info-label">数据库引擎</span><span class="info-value"><span class="engine-pill"><span class="dot"></span>${esc(
@@ -1560,12 +2387,10 @@
               db.database || '—'
             )}</span></div>
             <div class="info-row"><span class="info-label">JDBC 驱动</span><span class="info-value mono">${esc(
-              db.driver || '未指定'
+              isGeneric ? '—' : db.driver || '未指定'
             )}</span></div>
           </div>
-          <div class="conn-note">${icon(
-            'lock'
-          )}<span>用户名与密码只存在于服务端的模型解析过程中，不会写入页面，也不会通过接口发送到浏览器。</span></div>
+          <div class="conn-note">${connNote}</div>
         </section>
 
         <section class="panel">
@@ -1681,20 +2506,27 @@
                 const secondary = fieldMatch
                   ? `字段 · ${fieldMatch.key}`
                   : table.name || '未命名数据表';
-                return `<a class="tree-row tree-table-row${
-                  active ? ' is-active' : ''
-                }" href="${tableUrl(projectId, db.id, table.key)}" data-link title="${esc(
-                  `${table.key}${table.name ? ` · ${table.name}` : ''}`
-                )}"${active ? ' aria-current="page"' : ''}>
-                  <span class="tree-table-icon">${icon('table')}</span>
-                  <span class="tree-table-text">
-                    <span class="tree-table-key">${esc(table.key)}</span>
-                    <span class="tree-table-name${
-                      fieldMatch ? ' is-match' : ''
-                    }">${esc(secondary)}</span>
-                  </span>
-                  <span class="tree-field-count" title="${table.fieldCount} 个字段">${table.fieldCount}</span>
-                </a>`;
+                return `<div class="tree-table-item">
+                  <a class="tree-row tree-table-row${
+                    active ? ' is-active' : ''
+                  }" href="${tableUrl(projectId, db.id, table.key)}" data-link title="${esc(
+                    `${table.key}${table.name ? ` · ${table.name}` : ''}`
+                  )}"${active ? ' aria-current="page"' : ''}>
+                    <span class="tree-table-icon">${icon('table')}</span>
+                    <span class="tree-table-text">
+                      <span class="tree-table-key">${esc(table.key)}</span>
+                      <span class="tree-table-name${
+                        fieldMatch ? ' is-match' : ''
+                      }">${esc(secondary)}</span>
+                    </span>
+                    <span class="tree-field-count" title="${table.fieldCount} 个字段">${table.fieldCount}</span>
+                  </a>
+                  <button type="button" class="tree-table-delete" data-action="delete-table" data-database="${esc(
+                    db.id
+                  )}" data-table="${esc(table.key)}" data-name="${esc(
+                    table.name || ''
+                  )}" title="删除数据表" aria-label="删除数据表 ${esc(table.key)}">${icon('trash')}</button>
+                </div>`;
               })
               .join('');
 
@@ -1766,6 +2598,9 @@
         )}</button>
         <kbd class="search-kbd" aria-hidden="true">/</kbd>
       </div>
+      <button type="button" class="btn btn-secondary btn-sm sidebar-add-table" data-action="add-table" data-database="${esc(
+        db.id
+      )}">${icon('plus')}新建表</button>
     </div>`;
   }
 
@@ -2681,6 +3516,28 @@
         cancelRename();
         break;
 
+      case 'add-database': {
+        const projectId = target.dataset.project || currentProjectId();
+        openDatabaseFormModal('add', projectId, null, '');
+        break;
+      }
+
+      case 'edit-database': {
+        const projectId = target.dataset.project || currentProjectId();
+        const databaseId = target.dataset.database || '';
+        const databaseName = target.dataset.name || '';
+        if (databaseId) openDatabaseFormModal('edit', projectId, databaseId, databaseName);
+        break;
+      }
+
+      case 'delete-database': {
+        const projectId = target.dataset.project || currentProjectId();
+        const databaseId = target.dataset.database || '';
+        const databaseName = target.dataset.name || '未命名数据库';
+        if (databaseId) openDeleteDatabaseModal(projectId, databaseId, databaseName);
+        break;
+      }
+
       case 'delete-project': {
         const projectId = target.dataset.project || '';
         const projectName = target.dataset.name || '未命名项目';
@@ -2694,6 +3551,36 @@
 
       case 'modal-confirm-delete':
         confirmDeleteProject();
+        break;
+
+      case 'modal-confirm-database-delete':
+        confirmDeleteDatabase();
+        break;
+
+      case 'edit-database-info':
+        openDatabaseInfoModal();
+        break;
+
+      case 'add-table': {
+        const db = currentDb();
+        const databaseId = target.dataset.database || (db ? db.id : '');
+        if (databaseId) openTableFormModal(databaseId);
+        break;
+      }
+
+      case 'delete-table': {
+        const projectId = target.dataset.project || currentProjectId();
+        const databaseId = target.dataset.database || (currentDb() ? currentDb().id : '');
+        const tableKey = target.dataset.table || '';
+        const tableName = target.dataset.name || '';
+        if (databaseId && tableKey) {
+          openDeleteTableModal(projectId, databaseId, tableKey, tableName);
+        }
+        break;
+      }
+
+      case 'modal-confirm-table-delete':
+        confirmDeleteTable();
         break;
 
       case 'toggle-sidebar':
@@ -2818,22 +3705,103 @@
     if (target.id === 'edit-description' && state.rename) {
       state.rename.description = target.value;
       clearRenameError(target);
+      return;
+    }
+
+    if (
+      target.id === 'database-name-input' &&
+      state.modal &&
+      state.modal.type === 'database-form'
+    ) {
+      state.modal.value = target.value;
+      if (state.modal.error) {
+        state.modal.error = '';
+        const errorBox = document.querySelector('#modal-root .modal-error');
+        if (errorBox) errorBox.remove();
+        target.setAttribute('aria-invalid', 'false');
+      }
+      return;
+    }
+
+    if (
+      state.modal &&
+      (state.modal.type === 'database-info' || state.modal.type === 'table-form')
+    ) {
+      const fields = {
+        'db-info-name': 'name',
+        'db-info-host': 'host',
+        'db-info-port': 'port',
+        'db-info-database': 'database',
+        'db-info-driver': 'driver',
+        'table-key-input': 'key',
+        'table-name-input': 'name',
+      };
+      const field = fields[target.id];
+      if (field) {
+        state.modal[field] = target.value;
+        clearModalInputError(target);
+      }
     }
   }
 
   function handleSubmit(event) {
-    if (event.target && event.target.id === 'rename-form') {
+    if (!event.target) return;
+    if (event.target.id === 'rename-form') {
       event.preventDefault();
       submitRename();
+      return;
+    }
+    if (event.target.id === 'database-form') {
+      event.preventDefault();
+      submitDatabaseForm();
+      return;
+    }
+    if (event.target.id === 'database-info-form') {
+      event.preventDefault();
+      submitDatabaseInfo();
+      return;
+    }
+    if (event.target.id === 'table-form') {
+      event.preventDefault();
+      submitTableForm();
     }
   }
 
   function handleChange(event) {
     const target = event.target;
-    if (!target || target.id !== 'import-input') return;
-    const files = Array.from(target.files || []);
-    target.value = '';
-    if (files.length) importFiles(files);
+    if (!target) return;
+
+    if (target.id === 'import-input') {
+      const files = Array.from(target.files || []);
+      target.value = '';
+      if (files.length) importFiles(files);
+      return;
+    }
+
+    if (target.id === 'table-group-select' && state.modal && state.modal.type === 'table-form') {
+      state.modal.groupId = target.value;
+      clearModalInputError(target);
+      return;
+    }
+
+    if (target.id === 'db-info-engine' && state.modal && state.modal.type === 'database-info') {
+      const key = target.value;
+      const known = ENGINE_OPTIONS.find((option) => option.key === key);
+      const option = engineOption(key, state.modal.engineLabel);
+      state.modal.engineKey = key;
+      state.modal.engineLabel = option.label;
+      if (key === 'generic') {
+        state.modal.host = '';
+        state.modal.port = '';
+        state.modal.database = '';
+        state.modal.driver = '';
+      } else if (known) {
+        state.modal.driver = known.driver;
+      }
+      clearModalInputError(target);
+      renderModal();
+      focusModalField('db-info-engine');
+    }
   }
 
   function trapModalFocus(event) {
