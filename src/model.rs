@@ -1,0 +1,1452 @@
+//! Parsing and normalization of PDManer (`.pdma.json`) models.
+//!
+//! The model file is a logical schema attached to one or more database
+//! connections.  Everything sent to the browser is built here, so raw
+//! credentials never leave the process.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+// ---------------------------------------------------------------------------
+// Public API payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectInfo {
+    /// Storage id assigned when the project is imported.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub source_file: String,
+    /// Import time in milliseconds since the Unix epoch (filled by the store).
+    pub imported_at: u64,
+    pub table_count: usize,
+    pub field_count: usize,
+    pub group_count: usize,
+    pub domain_count: usize,
+    pub index_count: usize,
+    pub relation_count: usize,
+}
+
+/// Compact project description used by the home page list.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    pub source_file: String,
+    pub imported_at: u64,
+    pub updated_at: String,
+    pub database_count: usize,
+    pub table_count: usize,
+    pub field_count: usize,
+    pub group_count: usize,
+    pub index_count: usize,
+    pub relation_count: usize,
+    pub databases: Vec<DatabaseBrief>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseBrief {
+    pub id: String,
+    pub name: String,
+    pub engine: String,
+    pub engine_key: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: String,
+    pub endpoint: String,
+    pub table_count: usize,
+    pub field_count: usize,
+    pub group_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupSummary {
+    pub id: String,
+    pub name: String,
+    pub table_count: usize,
+    pub field_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseSummary {
+    pub id: String,
+    pub name: String,
+    pub engine: String,
+    pub engine_key: String,
+    pub driver: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: String,
+    pub endpoint: String,
+    pub table_count: usize,
+    pub field_count: usize,
+    pub index_count: usize,
+    pub relation_count: usize,
+    pub group_count: usize,
+    pub groups: Vec<GroupSummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupDetail {
+    pub id: String,
+    pub name: String,
+    pub table_count: usize,
+    pub field_count: usize,
+    pub tables: Vec<Table>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Property {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Field {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub comment: String,
+    /// Type as it should be shown for the selected database engine,
+    /// including length / precision.
+    pub display_type: String,
+    pub base_type: String,
+    pub length: String,
+    pub scale: String,
+    /// `explicit`, `domain` or `unknown`.
+    pub type_origin: String,
+    pub domain_key: String,
+    pub domain_name: String,
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub auto_increment: bool,
+    pub default_value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexField {
+    pub key: String,
+    /// `A` (ascending) or `D` (descending).
+    pub order: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Index {
+    pub key: String,
+    pub caption: String,
+    pub unique: bool,
+    pub comment: String,
+    pub fields: Vec<IndexField>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Table {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub comment: String,
+    pub group_id: String,
+    pub group_name: String,
+    pub field_count: usize,
+    pub primary_key_count: usize,
+    pub index_count: usize,
+    pub fields: Vec<Field>,
+    pub indexes: Vec<Index>,
+    pub properties: Vec<Property>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Relation {
+    pub id: String,
+    pub relation: String,
+    pub diagram: String,
+    pub source_table: String,
+    pub source_table_name: String,
+    pub source_field: String,
+    pub target_table: String,
+    pub target_table_name: String,
+    pub target_field: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseDetail {
+    #[serde(flatten)]
+    pub summary: DatabaseSummary,
+    pub groups: Vec<GroupDetail>,
+    pub relations: Vec<Relation>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseRecord {
+    pub summary: DatabaseSummary,
+    pub detail: DatabaseDetail,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelData {
+    pub project: ProjectInfo,
+    pub databases: Vec<DatabaseRecord>,
+}
+
+impl ModelData {
+    /// Attach persisted identity metadata after the model has been imported.
+    pub fn assign_identity(&mut self, id: &str, imported_at: u64) {
+        self.project.id = id.to_string();
+        self.project.imported_at = imported_at;
+    }
+
+    /// Build the compact payload shown on the project library page.
+    pub fn summary(&self) -> ProjectSummary {
+        let databases = self
+            .databases
+            .iter()
+            .map(|db| DatabaseBrief {
+                id: db.summary.id.clone(),
+                name: db.summary.name.clone(),
+                engine: db.summary.engine.clone(),
+                engine_key: db.summary.engine_key.clone(),
+                host: db.summary.host.clone(),
+                port: db.summary.port,
+                database: db.summary.database.clone(),
+                endpoint: db.summary.endpoint.clone(),
+                table_count: db.summary.table_count,
+                field_count: db.summary.field_count,
+                group_count: db.summary.group_count,
+            })
+            .collect();
+        ProjectSummary {
+            id: self.project.id.clone(),
+            name: self.project.name.clone(),
+            description: self.project.description.clone(),
+            version: self.project.version.clone(),
+            source_file: self.project.source_file.clone(),
+            imported_at: self.project.imported_at,
+            updated_at: self.project.updated_at.clone(),
+            database_count: self.databases.len(),
+            table_count: self.project.table_count,
+            field_count: self.project.field_count,
+            group_count: self.project.group_count,
+            index_count: self.project.index_count,
+            relation_count: self.project.relation_count,
+            databases,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw PDManer structures (only fields we need; unknown fields are ignored)
+// ---------------------------------------------------------------------------
+
+/// Treat an explicit JSON `null` the same as a missing value for collections
+/// and nested objects.  PDManer files in the wild contain both forms.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawModel {
+    name: String,
+    describe: String,
+    version: String,
+    created_time: String,
+    updated_time: String,
+    #[serde(deserialize_with = "null_as_default")]
+    db_conn: Vec<RawDbConn>,
+    #[serde(deserialize_with = "null_as_default")]
+    db_conns: Vec<RawDbConn>,
+    #[serde(deserialize_with = "null_as_default")]
+    profile: RawProfile,
+    #[serde(deserialize_with = "null_as_default")]
+    entities: Vec<RawEntity>,
+    #[serde(deserialize_with = "null_as_default")]
+    view_groups: Vec<RawViewGroup>,
+    #[serde(deserialize_with = "null_as_default")]
+    data_type_mapping: RawDataTypeMapping,
+    #[serde(deserialize_with = "null_as_default")]
+    domains: Vec<RawDomain>,
+    #[serde(deserialize_with = "null_as_default")]
+    diagrams: Vec<RawDiagram>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDbConn {
+    def_key: String,
+    def_name: String,
+    #[serde(rename = "type")]
+    conn_type: String,
+    properties: HashMap<String, Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawProfile {
+    #[serde(deserialize_with = "null_as_default")]
+    data_type_supports: Vec<RawTypeSupport>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawTypeSupport {
+    def_key: String,
+    id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawEntity {
+    id: String,
+    def_key: String,
+    def_name: String,
+    comment: String,
+    properties: Value,
+    env: Value,
+    #[serde(deserialize_with = "null_as_default")]
+    fields: Vec<RawField>,
+    #[serde(deserialize_with = "null_as_default")]
+    indexes: Vec<RawIndex>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawField {
+    id: String,
+    def_key: String,
+    def_name: String,
+    comment: String,
+    domain: Option<String>,
+    #[serde(rename = "type")]
+    data_type: String,
+    len: Value,
+    scale: Value,
+    primary_key: bool,
+    not_null: bool,
+    auto_increment: bool,
+    default_value: Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawIndex {
+    def_key: String,
+    def_name: Value,
+    unique: bool,
+    comment: String,
+    #[serde(deserialize_with = "null_as_default")]
+    fields: Vec<RawIndexField>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawIndexField {
+    field_def_key: String,
+    asc_or_desc: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawViewGroup {
+    def_key: String,
+    def_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    ref_entities: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDataTypeMapping {
+    #[serde(deserialize_with = "null_as_default")]
+    mappings: Vec<RawDataTypeMap>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDataTypeMap {
+    id: String,
+    def_key: String,
+    def_name: String,
+    /// Database type id -> physical type name (e.g. MySQL -> VARCHAR).
+    #[serde(flatten)]
+    engine_types: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDomain {
+    id: String,
+    def_key: String,
+    def_name: String,
+    apply_for: String,
+    len: Value,
+    scale: Value,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDiagram {
+    def_key: String,
+    def_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    canvas_data: RawCanvasData,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawCanvasData {
+    #[serde(deserialize_with = "null_as_default")]
+    cells: Vec<RawDiagramCell>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDiagramCell {
+    id: String,
+    shape: String,
+    origin_key: String,
+    source: Option<RawPort>,
+    target: Option<RawPort>,
+    relation: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawPort {
+    cell: String,
+    port: String,
+}
+
+// ---------------------------------------------------------------------------
+// Model building
+// ---------------------------------------------------------------------------
+
+struct GroupPlan {
+    id: String,
+    name: String,
+    entity_indices: Vec<usize>,
+}
+
+struct TypeContext<'a> {
+    domains: HashMap<&'a str, &'a RawDomain>,
+    mappings_by_id: HashMap<&'a str, &'a RawDataTypeMap>,
+    mappings_by_key: HashMap<&'a str, &'a RawDataTypeMap>,
+    db_type_id: &'a str,
+}
+
+impl<'a> TypeContext<'a> {
+    fn new(raw: &'a RawModel, db_type_id: &'a str) -> Self {
+        let domains = raw
+            .domains
+            .iter()
+            .filter(|d| !d.id.trim().is_empty())
+            .map(|d| (d.id.trim(), d))
+            .collect();
+        let mut mappings_by_id = HashMap::new();
+        let mut mappings_by_key = HashMap::new();
+        for mapping in &raw.data_type_mapping.mappings {
+            if !mapping.id.trim().is_empty() {
+                mappings_by_id.insert(mapping.id.trim(), mapping);
+            }
+            if !mapping.def_key.trim().is_empty() {
+                mappings_by_key.insert(mapping.def_key.trim(), mapping);
+            }
+        }
+        Self {
+            domains,
+            mappings_by_id,
+            mappings_by_key,
+            db_type_id,
+        }
+    }
+}
+
+fn value_to_string(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn trimmed(value: &str) -> String {
+    value.trim().to_string()
+}
+
+fn unique_id(base: &str, fallback: impl FnOnce() -> String, used: &mut HashSet<String>) -> String {
+    let root = if base.trim().is_empty() {
+        fallback()
+    } else {
+        base.trim().to_string()
+    };
+    let mut candidate = root.clone();
+    let mut n = 2;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{root}-{n}");
+        n += 1;
+    }
+    candidate
+}
+
+/// Build the complete, engine-aware model from the JSON source.
+pub fn build_model(source: &str, source_file: &str) -> Result<ModelData, String> {
+    let value: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))
+        .map_err(|err| format!("JSON 格式不正确：{err}"))?;
+    if !value.is_object() {
+        return Err("JSON 根节点必须是一个对象（包含项目与数据表的模型文件）。".to_string());
+    }
+    let raw: RawModel = serde_json::from_value(value)
+        .map_err(|err| format!("JSON 结构不符合模型文件格式：{err}"))?;
+
+    let entity_keys: Vec<String> = raw
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| entity_key(entity, index))
+        .collect();
+
+    let group_plans = build_group_plans(&raw);
+    let relations = build_relations(&raw, &entity_keys);
+
+    // Collect connections.  PDManer 4.x keeps them in `dbConn`; a few builds
+    // use `dbConns`.  Merge both and de-duplicate by id (or connection
+    // signature when the id is missing).
+    let mut seen_connections = HashSet::new();
+    let mut raw_connections: Vec<&RawDbConn> = Vec::new();
+    for conn in raw.db_conn.iter().chain(raw.db_conns.iter()) {
+        let id = conn.def_key.trim();
+        let signature = if id.is_empty() {
+            format!(
+                "sig:{}|{}|{}|{}",
+                conn.def_name.trim(),
+                conn.conn_type.trim(),
+                property(conn, "driver_class_name"),
+                property(conn, "url")
+            )
+        } else {
+            format!("id:{id}")
+        };
+        if seen_connections.insert(signature) {
+            raw_connections.push(conn);
+        }
+    }
+
+    let synthetic_conn;
+    let connections: Vec<&RawDbConn> = if raw_connections.is_empty() {
+        synthetic_conn = RawDbConn {
+            def_key: "default".to_string(),
+            def_name: if raw.name.trim().is_empty() {
+                "默认数据库".to_string()
+            } else {
+                trimmed(&raw.name)
+            },
+            conn_type: String::new(),
+            properties: HashMap::new(),
+        };
+        vec![&synthetic_conn]
+    } else {
+        raw_connections
+    };
+    let is_synthetic = raw.db_conn.is_empty() && raw.db_conns.is_empty();
+
+    let type_supports: HashMap<&str, &str> = raw
+        .profile
+        .data_type_supports
+        .iter()
+        .filter(|t| !t.id.trim().is_empty())
+        .map(|t| (t.id.trim(), t.def_key.trim()))
+        .collect();
+
+    let mut used_db_ids = HashSet::new();
+    let mut databases = Vec::with_capacity(connections.len());
+
+    for (db_index, conn) in connections.iter().enumerate() {
+        let parsed = parse_jdbc_url(&property(conn, "url"));
+        let driver = property(conn, "driver_class_name");
+        let url = property(conn, "url");
+
+        let db_id = unique_id(
+            &conn.def_key,
+            || format!("database-{}", db_index + 1),
+            &mut used_db_ids,
+        );
+        let name = if !conn.def_name.trim().is_empty() {
+            trimmed(&conn.def_name)
+        } else if !parsed.database.is_empty() {
+            parsed.database.clone()
+        } else if !db_id.is_empty() {
+            db_id.clone()
+        } else {
+            format!("数据库 {}", db_index + 1)
+        };
+
+        let type_key = type_supports
+            .get(conn.conn_type.trim())
+            .map(|key| (*key).to_string());
+        let (engine, engine_key) = if is_synthetic {
+            ("逻辑模型".to_string(), "generic".to_string())
+        } else {
+            engine_label(type_key.as_deref().unwrap_or(""), &driver, &url)
+        };
+
+        let endpoint = if parsed.host.is_empty() {
+            String::new()
+        } else {
+            match parsed.port {
+                Some(port) => format!("{}:{port}", parsed.host),
+                None => parsed.host.clone(),
+            }
+        };
+
+        let type_ctx = TypeContext::new(&raw, conn.conn_type.trim());
+
+        let mut group_details = Vec::with_capacity(group_plans.len());
+        for group in &group_plans {
+            let mut tables = Vec::with_capacity(group.entity_indices.len());
+            for &entity_index in &group.entity_indices {
+                let entity = &raw.entities[entity_index];
+                let table = build_table(entity, &entity_keys[entity_index], group, &type_ctx);
+                tables.push(table);
+            }
+            let field_count: usize = tables.iter().map(|t| t.field_count).sum();
+            group_details.push(GroupDetail {
+                id: group.id.clone(),
+                name: group.name.clone(),
+                table_count: tables.len(),
+                field_count,
+                tables,
+            });
+        }
+
+        let table_count: usize = group_details.iter().map(|g| g.table_count).sum();
+        let field_count: usize = group_details.iter().map(|g| g.field_count).sum();
+        let index_count: usize = group_details
+            .iter()
+            .flat_map(|g| g.tables.iter())
+            .map(|t| t.index_count)
+            .sum();
+        let group_summaries: Vec<GroupSummary> = group_details
+            .iter()
+            .map(|g| GroupSummary {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                table_count: g.table_count,
+                field_count: g.field_count,
+            })
+            .collect();
+
+        let summary = DatabaseSummary {
+            id: db_id,
+            name,
+            engine,
+            engine_key,
+            driver,
+            host: parsed.host,
+            port: parsed.port,
+            database: parsed.database,
+            endpoint,
+            table_count,
+            field_count,
+            index_count,
+            relation_count: relations.len(),
+            group_count: group_summaries.len(),
+            groups: group_summaries,
+        };
+        let detail = DatabaseDetail {
+            summary: summary.clone(),
+            groups: group_details,
+            relations: relations.clone(),
+        };
+        databases.push(DatabaseRecord { summary, detail });
+    }
+
+    let entity_field_total: usize = raw.entities.iter().map(|e| e.fields.len()).sum();
+    let entity_index_total: usize = raw.entities.iter().map(|e| e.indexes.len()).sum();
+    let project = ProjectInfo {
+        id: String::new(),
+        name: if raw.name.trim().is_empty() {
+            "未命名模型".to_string()
+        } else {
+            trimmed(&raw.name)
+        },
+        description: trimmed(&raw.describe),
+        version: trimmed(&raw.version),
+        created_at: trimmed(&raw.created_time),
+        updated_at: trimmed(&raw.updated_time),
+        source_file: if source_file.trim().is_empty() {
+            "未命名模型文件".to_string()
+        } else {
+            trimmed(source_file)
+        },
+        imported_at: 0,
+        table_count: raw.entities.len(),
+        field_count: entity_field_total,
+        group_count: group_plans.len(),
+        domain_count: raw.domains.len(),
+        index_count: entity_index_total,
+        relation_count: relations.len(),
+    };
+
+    Ok(ModelData { project, databases })
+}
+
+fn property(conn: &RawDbConn, key: &str) -> String {
+    conn.properties
+        .get(key)
+        .map(value_to_string)
+        .unwrap_or_default()
+}
+
+fn entity_key(entity: &RawEntity, index: usize) -> String {
+    if !entity.def_key.trim().is_empty() {
+        trimmed(&entity.def_key)
+    } else if !entity.id.trim().is_empty() {
+        trimmed(&entity.id)
+    } else {
+        format!("table_{}", index + 1)
+    }
+}
+
+fn build_group_plans(raw: &RawModel) -> Vec<GroupPlan> {
+    let entity_lookup: HashMap<&str, usize> = raw
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.id.trim().is_empty())
+        .map(|(index, e)| (e.id.trim(), index))
+        .collect();
+
+    let mut assigned = vec![false; raw.entities.len()];
+    let mut used_group_ids = HashSet::new();
+    let mut groups = Vec::new();
+
+    for (group_index, raw_group) in raw.view_groups.iter().enumerate() {
+        let mut indices = Vec::new();
+        for ref_id in &raw_group.ref_entities {
+            if let Some(&entity_index) = entity_lookup.get(ref_id.trim()) {
+                if !assigned[entity_index] {
+                    assigned[entity_index] = true;
+                    indices.push(entity_index);
+                }
+            }
+        }
+        if indices.is_empty() {
+            continue;
+        }
+        let id = unique_id(
+            &raw_group.def_key,
+            || format!("group-{}", group_index + 1),
+            &mut used_group_ids,
+        );
+        let name = if raw_group.def_name.trim().is_empty() {
+            format!("分组 {}", group_index + 1)
+        } else {
+            trimmed(&raw_group.def_name)
+        };
+        groups.push(GroupPlan {
+            id,
+            name,
+            entity_indices: indices,
+        });
+    }
+
+    let unassigned: Vec<usize> = (0..raw.entities.len()).filter(|&i| !assigned[i]).collect();
+    if !unassigned.is_empty() {
+        // `unassigned` is collected in entity order, which is the order shown
+        // in the tree.
+        if groups.is_empty() {
+            groups.push(GroupPlan {
+                id: unique_id("all", || "all".to_string(), &mut used_group_ids),
+                name: "全部数据表".to_string(),
+                entity_indices: unassigned,
+            });
+        } else {
+            groups.push(GroupPlan {
+                id: unique_id("ungrouped", || "ungrouped".to_string(), &mut used_group_ids),
+                name: "未分组".to_string(),
+                entity_indices: unassigned,
+            });
+        }
+    }
+    groups
+}
+
+fn build_table(
+    entity: &RawEntity,
+    key: &str,
+    group: &GroupPlan,
+    type_ctx: &TypeContext<'_>,
+) -> Table {
+    let fields: Vec<Field> = entity
+        .fields
+        .iter()
+        .map(|field| resolve_field(field, type_ctx))
+        .collect();
+    let primary_key_count = fields.iter().filter(|f| f.primary_key).count();
+
+    let field_keys: HashMap<&str, &str> = entity
+        .fields
+        .iter()
+        .filter(|f| !f.id.trim().is_empty())
+        .map(|f| (f.id.trim(), f.def_key.trim()))
+        .collect();
+
+    let indexes: Vec<Index> = entity
+        .indexes
+        .iter()
+        .enumerate()
+        .map(|(index, raw_index)| {
+            let caption = value_to_string(&raw_index.def_name);
+            let index_key = if raw_index.def_key.trim().is_empty() {
+                format!("index_{}", index + 1)
+            } else {
+                trimmed(&raw_index.def_key)
+            };
+            let index_fields = raw_index
+                .fields
+                .iter()
+                .map(|raw_field| {
+                    let field_id = raw_field.field_def_key.trim();
+                    let field_key = field_keys
+                        .get(field_id)
+                        .map(|key| (*key).to_string())
+                        .unwrap_or_else(|| field_id.to_string());
+                    IndexField {
+                        key: field_key,
+                        order: if raw_field.asc_or_desc.trim().eq_ignore_ascii_case("D") {
+                            "D".to_string()
+                        } else {
+                            "A".to_string()
+                        },
+                    }
+                })
+                .collect();
+            Index {
+                key: index_key,
+                caption,
+                unique: raw_index.unique,
+                comment: trimmed(&raw_index.comment),
+                fields: index_fields,
+            }
+        })
+        .collect();
+
+    let mut all_properties = BTreeMap::new();
+    collect_properties(&entity.properties, "", &mut all_properties);
+    collect_properties(&entity.env, "env", &mut all_properties);
+    let properties = all_properties
+        .into_iter()
+        .map(|(key, value)| Property { key, value })
+        .collect();
+
+    Table {
+        id: trimmed(&entity.id),
+        key: key.to_string(),
+        name: trimmed(&entity.def_name),
+        comment: trimmed(&entity.comment),
+        group_id: group.id.clone(),
+        group_name: group.name.clone(),
+        field_count: fields.len(),
+        primary_key_count,
+        index_count: indexes.len(),
+        fields,
+        indexes,
+        properties,
+    }
+}
+
+fn resolve_field(field: &RawField, type_ctx: &TypeContext<'_>) -> Field {
+    let domain_id = field.domain.as_deref().unwrap_or("").trim();
+    let domain = type_ctx.domains.get(domain_id);
+    let domain_key = domain.map(|d| trimmed(&d.def_key)).unwrap_or_default();
+    let domain_name = domain.map(|d| trimmed(&d.def_name)).unwrap_or_default();
+
+    let raw_type = field.data_type.trim();
+    let mut base_type = String::new();
+    let mut type_origin = "unknown";
+
+    if !raw_type.is_empty() {
+        base_type = raw_type.to_string();
+        type_origin = "explicit";
+    } else if let Some(domain) = domain {
+        let apply_for = domain.apply_for.trim();
+        let mapping = type_ctx
+            .mappings_by_id
+            .get(apply_for)
+            .or_else(|| type_ctx.mappings_by_key.get(apply_for));
+        if let Some(mapping) = mapping {
+            let mapped = if type_ctx.db_type_id.is_empty() {
+                String::new()
+            } else {
+                mapping
+                    .engine_types
+                    .get(type_ctx.db_type_id)
+                    .map(value_to_string)
+                    .unwrap_or_default()
+            };
+            base_type = if mapped.is_empty() {
+                trimmed(&mapping.def_name)
+            } else {
+                mapped
+            };
+        }
+        if !base_type.is_empty() {
+            type_origin = "domain";
+        }
+    }
+
+    let mut length = value_to_string(&field.len);
+    if length.is_empty() {
+        length = domain.map(|d| value_to_string(&d.len)).unwrap_or_default();
+    }
+    let mut scale = value_to_string(&field.scale);
+    if scale.is_empty() {
+        scale = domain
+            .map(|d| value_to_string(&d.scale))
+            .unwrap_or_default();
+    }
+
+    Field {
+        id: trimmed(&field.id),
+        key: trimmed(&field.def_key),
+        name: trimmed(&field.def_name),
+        comment: trimmed(&field.comment),
+        display_type: format_data_type(&base_type, &length, &scale),
+        base_type,
+        length,
+        scale,
+        type_origin: type_origin.to_string(),
+        domain_key,
+        domain_name,
+        primary_key: field.primary_key,
+        not_null: field.not_null,
+        auto_increment: field.auto_increment,
+        default_value: value_to_string(&field.default_value),
+    }
+}
+
+fn format_data_type(base_type: &str, length: &str, scale: &str) -> String {
+    if base_type.is_empty() {
+        return String::new();
+    }
+    if length.is_empty() {
+        return base_type.to_string();
+    }
+    if scale.is_empty() {
+        format!("{base_type}({length})")
+    } else {
+        format!("{base_type}({length},{scale})")
+    }
+}
+
+fn collect_properties(value: &Value, prefix: &str, out: &mut BTreeMap<String, String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let next = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_properties(child, &next, out);
+            }
+        }
+        Value::Null => {}
+        Value::String(text) => {
+            let text = text.trim();
+            if !text.is_empty() && !prefix.is_empty() {
+                out.insert(prefix.to_string(), text.to_string());
+            }
+        }
+        Value::Bool(_) | Value::Number(_) => {
+            if !prefix.is_empty() {
+                out.insert(prefix.to_string(), value_to_string(value));
+            }
+        }
+        Value::Array(items) => {
+            if !items.is_empty() && !prefix.is_empty() {
+                out.insert(prefix.to_string(), value.to_string());
+            }
+        }
+    }
+}
+
+struct EntityLookup {
+    key: String,
+    name: String,
+    field_keys: HashMap<String, String>,
+}
+
+fn build_relations(raw: &RawModel, entity_keys: &[String]) -> Vec<Relation> {
+    let mut lookups: HashMap<String, EntityLookup> = HashMap::new();
+    for (index, entity) in raw.entities.iter().enumerate() {
+        let id = entity.id.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let field_keys = entity
+            .fields
+            .iter()
+            .filter(|f| !f.id.trim().is_empty())
+            .map(|f| (trimmed(&f.id), trimmed(&f.def_key)))
+            .collect();
+        lookups.insert(
+            id.to_string(),
+            EntityLookup {
+                key: entity_keys[index].clone(),
+                name: trimmed(&entity.def_name),
+                field_keys,
+            },
+        );
+    }
+
+    let mut relations = Vec::new();
+    let mut seen = HashSet::new();
+    let mut used_ids = HashSet::new();
+
+    for diagram in &raw.diagrams {
+        let cells = &diagram.canvas_data.cells;
+        let cell_to_entity: HashMap<&str, &str> = cells
+            .iter()
+            .filter(|cell| cell.shape == "table" && !cell.id.trim().is_empty())
+            .map(|cell| (cell.id.trim(), cell.origin_key.trim()))
+            .collect();
+
+        let diagram_name = if !diagram.def_name.trim().is_empty() {
+            trimmed(&diagram.def_name)
+        } else if !diagram.def_key.trim().is_empty() {
+            trimmed(&diagram.def_key)
+        } else {
+            "关系图".to_string()
+        };
+
+        for cell in cells.iter().filter(|cell| cell.shape == "erdRelation") {
+            let (Some(source), Some(target)) = (cell.source.as_ref(), cell.target.as_ref()) else {
+                continue;
+            };
+            let Some(source_entity_id) = cell_to_entity.get(source.cell.trim()) else {
+                continue;
+            };
+            let Some(target_entity_id) = cell_to_entity.get(target.cell.trim()) else {
+                continue;
+            };
+            let (Some(source_lookup), Some(target_lookup)) = (
+                lookups.get(*source_entity_id),
+                lookups.get(*target_entity_id),
+            ) else {
+                continue;
+            };
+
+            let source_field = port_field_key(source, source_lookup);
+            let target_field = port_field_key(target, target_lookup);
+            let relation = trimmed(&cell.relation);
+            let dedupe_key = (
+                source_lookup.key.clone(),
+                source_field.clone(),
+                target_lookup.key.clone(),
+                target_field.clone(),
+                relation.clone(),
+            );
+            if !seen.insert(dedupe_key) {
+                continue;
+            }
+
+            let id = unique_id(
+                &cell.id,
+                || format!("relation-{}", relations.len() + 1),
+                &mut used_ids,
+            );
+            relations.push(Relation {
+                id,
+                relation,
+                diagram: diagram_name.clone(),
+                source_table: source_lookup.key.clone(),
+                source_table_name: source_lookup.name.clone(),
+                source_field,
+                target_table: target_lookup.key.clone(),
+                target_table_name: target_lookup.name.clone(),
+                target_field,
+            });
+        }
+    }
+
+    relations
+}
+
+fn port_field_key(port: &RawPort, lookup: &EntityLookup) -> String {
+    let field_id = port.port.split('%').next().unwrap_or("").trim();
+    lookup.field_keys.get(field_id).cloned().unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Engine + JDBC helpers
+// ---------------------------------------------------------------------------
+
+fn engine_label(type_key: &str, driver: &str, url: &str) -> (String, String) {
+    let driver_lower = driver.to_ascii_lowercase();
+    let url_lower = url.to_ascii_lowercase();
+    let mut key = type_key.trim().to_ascii_uppercase();
+
+    if key.is_empty() {
+        if driver_lower.contains("mysql") || url_lower.contains("mysql") {
+            key = "MYSQL".to_string();
+        } else if driver_lower.contains("gbasedbt") || url_lower.contains("gbasedbt") {
+            key = "GBASE".to_string();
+        } else if driver_lower.contains("postgres") {
+            key = "POSTGRESQL".to_string();
+        } else if driver_lower.contains("oracle") {
+            key = "ORACLE".to_string();
+        } else if driver_lower.contains("sqlserver") || driver_lower.contains("mssql") {
+            key = "SQLSERVER".to_string();
+        } else if driver_lower.contains("sqlite") {
+            key = "SQLITE".to_string();
+        }
+    }
+
+    match key.as_str() {
+        "MYSQL" => ("MySQL".to_string(), "mysql".to_string()),
+        "ORACLE" => ("Oracle".to_string(), "oracle".to_string()),
+        "SQLSERVER" => ("SQL Server".to_string(), "sqlserver".to_string()),
+        "POSTGRESQL" => ("PostgreSQL".to_string(), "postgresql".to_string()),
+        "DB2" => ("IBM Db2".to_string(), "db2".to_string()),
+        "DM" => ("达梦 DM".to_string(), "dm".to_string()),
+        "GAUSSDB" => ("GaussDB".to_string(), "gaussdb".to_string()),
+        "KINGBASE" => ("KingbaseES".to_string(), "kingbase".to_string()),
+        "GBASE" => {
+            let label = if driver_lower.contains("gbasedbt") || url_lower.contains("gbasedbt") {
+                "GBase 8s"
+            } else {
+                "GBase"
+            };
+            (label.to_string(), "gbase".to_string())
+        }
+        "MAXCOMPUTE" => ("MaxCompute".to_string(), "maxcompute".to_string()),
+        "SQLITE" => ("SQLite".to_string(), "sqlite".to_string()),
+        "HIVE" => ("Hive".to_string(), "hive".to_string()),
+        "DORIS" => ("Apache Doris".to_string(), "doris".to_string()),
+        "" => ("数据库".to_string(), "generic".to_string()),
+        _ => {
+            if driver_lower.contains("gbasedbt") || url_lower.contains("gbasedbt") {
+                return ("GBase 8s".to_string(), "gbase".to_string());
+            }
+            let label = type_key.trim().to_string();
+            let slug: String = label
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            (
+                label,
+                if slug.is_empty() {
+                    "generic".to_string()
+                } else {
+                    slug
+                },
+            )
+        }
+    }
+}
+
+struct ParsedJdbc {
+    host: String,
+    port: Option<u16>,
+    database: String,
+}
+
+fn parse_jdbc_url(url: &str) -> ParsedJdbc {
+    let trimmed_url = url.trim();
+    let rest = trimmed_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed_url);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = parse_host_port(authority);
+    let database = path
+        .split(['?', ';', ':'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    ParsedJdbc {
+        host,
+        port,
+        database,
+    }
+}
+
+fn parse_host_port(authority: &str) -> (String, Option<u16>) {
+    let authority = authority
+        .split(['?', ';'])
+        .next()
+        .unwrap_or(authority)
+        .trim();
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = rest[..end].to_string();
+            let port = rest[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok());
+            return (host, port);
+        }
+    }
+    if let Some((host, port_text)) = authority.rsplit_once(':') {
+        if let Ok(port) = port_text.parse::<u16>() {
+            return (host.to_string(), Some(port));
+        }
+    }
+    (authority.to_string(), None)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn sample_source() -> String {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdma.json");
+        std::fs::read_to_string(&path).expect("sample fixture should exist")
+    }
+
+    fn database<'a>(model: &'a ModelData, id: &str) -> &'a DatabaseRecord {
+        model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == id)
+            .expect("database should exist")
+    }
+
+    #[test]
+    fn parses_sample_model_counts() {
+        let model = build_model(&sample_source(), "model.pdma.json").unwrap();
+        assert_eq!(model.project.name, "智能巡检121");
+        assert_eq!(model.project.version, "4.6.3");
+        assert_eq!(model.project.table_count, 56);
+        assert_eq!(model.project.field_count, 750);
+        assert_eq!(model.project.group_count, 2);
+        assert_eq!(model.project.index_count, 19);
+        assert_eq!(model.project.relation_count, 4);
+        assert_eq!(model.databases.len(), 2);
+    }
+
+    #[test]
+    fn builds_both_database_connections() {
+        let model = build_model(&sample_source(), "model.pdma.json").unwrap();
+        let hpms = database(&model, "B91EFCA5-201B-4719-B1BC-8F31036F404D");
+        assert_eq!(hpms.summary.name, "hpms");
+        assert_eq!(hpms.summary.engine, "MySQL");
+        assert_eq!(hpms.summary.engine_key, "mysql");
+        assert_eq!(hpms.summary.host, "127.0.0.1");
+        assert_eq!(hpms.summary.port, Some(3308));
+        assert_eq!(hpms.summary.database, "hpms");
+        assert_eq!(hpms.summary.table_count, 56);
+        assert_eq!(hpms.summary.group_count, 2);
+        assert_eq!(hpms.detail.groups[0].name, "水利");
+        assert_eq!(hpms.detail.groups[0].table_count, 21);
+        assert_eq!(hpms.detail.groups[1].name, "水利水电");
+        assert_eq!(hpms.detail.groups[1].table_count, 35);
+
+        let gbase = database(&model, "145440C2-9050-46D1-9B05-467800B66E06");
+        assert_eq!(gbase.summary.name, "hpms_gbase");
+        assert_eq!(gbase.summary.engine, "GBase 8s");
+        assert_eq!(gbase.summary.engine_key, "gbase");
+        assert_eq!(gbase.summary.host, "196.167.30.175");
+        assert_eq!(gbase.summary.port, Some(9088));
+        assert_eq!(gbase.summary.table_count, 56);
+    }
+
+    #[test]
+    fn resolves_domain_types_per_engine() {
+        let model = build_model(&sample_source(), "model.pdma.json").unwrap();
+        let hpms = database(&model, "B91EFCA5-201B-4719-B1BC-8F31036F404D");
+        let gbase = database(&model, "145440C2-9050-46D1-9B05-467800B66E06");
+
+        let hpms_line = hpms
+            .detail
+            .groups
+            .iter()
+            .flat_map(|g| g.tables.iter())
+            .find(|t| t.key == "inspection_line")
+            .unwrap();
+        let gbase_line = gbase
+            .detail
+            .groups
+            .iter()
+            .flat_map(|g| g.tables.iter())
+            .find(|t| t.key == "inspection_line")
+            .unwrap();
+
+        let hpms_created = hpms_line
+            .fields
+            .iter()
+            .find(|f| f.key == "CREATED_TIME")
+            .unwrap();
+        let gbase_created = gbase_line
+            .fields
+            .iter()
+            .find(|f| f.key == "CREATED_TIME")
+            .unwrap();
+        assert_eq!(hpms_created.type_origin, "domain");
+        assert_eq!(hpms_created.display_type, "DATETIME");
+        assert_eq!(gbase_created.display_type, "DATE");
+        assert_eq!(hpms_created.domain_key, "DateTime");
+
+        let hpms_by = hpms_line
+            .fields
+            .iter()
+            .find(|f| f.key == "CREATED_BY")
+            .unwrap();
+        assert_eq!(hpms_by.display_type, "VARCHAR(32)");
+    }
+
+    #[test]
+    fn parses_jdbc_urls() {
+        let mysql =
+            parse_jdbc_url("jdbc:mysql://127.0.0.1:3308/hpms?characterEncoding=UTF-8&useSSL=false");
+        assert_eq!(mysql.host, "127.0.0.1");
+        assert_eq!(mysql.port, Some(3308));
+        assert_eq!(mysql.database, "hpms");
+
+        let gbase = parse_jdbc_url(
+            "jdbc:gbasedbt-sqli://196.167.30.175:9088/hpms:GBASEDBTSERVER=gbase01;SQLMODE=Oracle;",
+        );
+        assert_eq!(gbase.host, "196.167.30.175");
+        assert_eq!(gbase.port, Some(9088));
+        assert_eq!(gbase.database, "hpms");
+    }
+
+    #[test]
+    fn resolves_relations_from_diagrams() {
+        let model = build_model(&sample_source(), "model.pdma.json").unwrap();
+        let db = &model.databases[0].detail;
+        assert_eq!(db.relations.len(), 4);
+        assert!(db.relations.iter().any(|r| {
+            r.source_table == "inspection_area"
+                && r.source_field == "ID"
+                && r.target_table == "inspection_area_version"
+                && r.target_field == "AREA_ID"
+                && r.relation == "1:n"
+        }));
+        assert!(db.relations.iter().any(|r| {
+            r.source_table == "inspection_item"
+                && r.target_table == "inspection_item_version"
+                && r.target_field == "ITEM_ID"
+        }));
+    }
+
+    #[test]
+    fn builds_project_summary_with_identity() {
+        let mut model = build_model(&sample_source(), "巡检模型.json").unwrap();
+        model.assign_identity("p-test", 1_700_000_000_000);
+        let summary = model.summary();
+        assert_eq!(summary.id, "p-test");
+        assert_eq!(summary.source_file, "巡检模型.json");
+        assert_eq!(summary.imported_at, 1_700_000_000_000);
+        assert_eq!(summary.database_count, 2);
+        assert_eq!(summary.table_count, 56);
+        assert_eq!(summary.databases.len(), 2);
+        assert_eq!(summary.databases[0].name, "hpms");
+        assert_eq!(summary.databases[1].engine, "GBase 8s");
+    }
+
+    #[test]
+    fn serialized_payload_never_contains_credentials() {
+        let model = build_model(&sample_source(), "model.pdma.json").unwrap();
+        let mut serialized = String::new();
+        for database in &model.databases {
+            serialized.push_str(&serde_json::to_string(&database.summary).unwrap());
+            serialized.push_str(&serde_json::to_string(&database.detail).unwrap());
+        }
+        for secret in [
+            "GBase8s.123",
+            "password",
+            "username",
+            "jdbc:mysql://",
+            "jdbc:gbasedbt-sqli://",
+        ] {
+            assert!(
+                !serialized.contains(secret),
+                "serialized payload must not contain {secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_utf8_bom_prefix() {
+        let source = format!("\u{feff}{}", sample_source());
+        let model = build_model(&source, "bom.json").unwrap();
+        assert_eq!(model.project.name, "智能巡检121");
+        assert_eq!(model.databases.len(), 2);
+    }
+
+    #[test]
+    fn rejects_non_object_json_roots() {
+        for source in ["[]", "\"text\"", "42", "null"] {
+            let error = build_model(source, "bad.json").unwrap_err();
+            assert!(
+                error.contains("根节点必须是一个对象"),
+                "unexpected error for {source}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn tolerates_null_sections_and_fields() {
+        let minimal = r#"{
+            "name": "demo",
+            "profile": null,
+            "entities": [{"id": "e1", "defKey": "t", "fields": null, "indexes": null}],
+            "viewGroups": null,
+            "diagrams": null,
+            "domains": null,
+            "dataTypeMapping": null
+        }"#;
+        let model = build_model(minimal, "demo.json").unwrap();
+        assert_eq!(model.databases[0].detail.groups[0].tables[0].field_count, 0);
+    }
+
+    #[test]
+    fn handles_model_without_connections() {
+        let minimal = r#"{
+            "name": "demo",
+            "entities": [{"id": "e1", "defKey": "users", "defName": "用户", "fields": [
+                {"id": "f1", "defKey": "ID", "type": "INT", "primaryKey": true}
+            ]}]
+        }"#;
+        let model = build_model(minimal, "demo.json").unwrap();
+        assert_eq!(model.databases.len(), 1);
+        assert_eq!(model.databases[0].summary.id, "default");
+        assert_eq!(model.databases[0].detail.groups.len(), 1);
+        assert_eq!(model.databases[0].detail.groups[0].tables[0].key, "users");
+    }
+}
