@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::model::{
     build_model, build_model_with_overrides, export_model_json, AddedFieldSpec, AddedGroupSpec,
     AddedTableSpec, DatabaseSpec, Field, FieldOverrideSpec, ModelData, ProjectSummary,
-    SchemaOverrides, TableOverrideSpec,
+    RelationSpec, SchemaOverrides, TableOverrideSpec,
 };
 
 const INDEX_VERSION: u32 = 1;
@@ -34,6 +34,8 @@ const MAX_FIELD_TYPE_CHARS: usize = 64;
 const MAX_FIELD_LENGTH_CHARS: usize = 32;
 const MAX_FIELD_COMMENT_CHARS: usize = 300;
 const MAX_FIELD_DEFAULT_CHARS: usize = 200;
+const MAX_RELATION_LABEL_CHARS: usize = 32;
+const MAX_RELATION_DIAGRAM_CHARS: usize = 80;
 const MAX_HOST_CHARS: usize = 255;
 const MAX_DB_NAME_CHARS: usize = 128;
 const MAX_DRIVER_CHARS: usize = 255;
@@ -42,7 +44,7 @@ const DEFAULT_FILENAME: &str = "未命名项目.json";
 /// (group id, group name, [(table key, table id)])
 type SchemaGroups = Vec<(String, String, Vec<(String, String)>)>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DatabaseInfoUpdate {
     pub name: String,
     pub engine_key: Option<String>,
@@ -51,6 +53,26 @@ pub struct DatabaseInfoUpdate {
     pub port: Option<Option<u16>>,
     pub database: Option<String>,
     pub driver: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RelationEdit {
+    pub relation: String,
+    pub diagram: String,
+    pub source_table: String,
+    pub source_field: String,
+    pub target_table: String,
+    pub target_field: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CleanRelation {
+    relation: String,
+    diagram: String,
+    source_table: String,
+    source_field: String,
+    target_table: String,
+    target_field: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,6 +108,7 @@ pub enum TableEditError {
     ProjectNotFound,
     TableNotFound,
     FieldNotFound,
+    RelationNotFound,
     Invalid(String),
     Storage(String),
 }
@@ -96,6 +119,7 @@ impl TableEditError {
             TableEditError::ProjectNotFound => "项目不存在或已被移除。".to_string(),
             TableEditError::TableNotFound => "数据表不存在或已被移除。".to_string(),
             TableEditError::FieldNotFound => "字段不存在或已被移除。".to_string(),
+            TableEditError::RelationNotFound => "关联关系不存在或已被移除。".to_string(),
             TableEditError::Invalid(message) | TableEditError::Storage(message) => message.clone(),
         }
     }
@@ -592,14 +616,90 @@ impl ProjectStore {
         Ok(Some(updated))
     }
 
-    /// Add a logical database to a project.  Only its name is customizable;
-    /// the new entry is persisted as an override list in the index.
+    /// Add a logical database to a project (name-only convenience wrapper).
+    #[cfg(test)]
     pub fn add_database(
         &self,
         project_id: &str,
         name: &str,
     ) -> Result<ProjectView, DatabaseEditError> {
-        let clean_name = normalize_database_name(name).map_err(DatabaseEditError::Invalid)?;
+        self.add_database_with_info(
+            project_id,
+            &DatabaseInfoUpdate {
+                name: name.to_string(),
+                engine_key: None,
+                host: None,
+                port: None,
+                database: None,
+                driver: None,
+            },
+        )
+    }
+
+    /// Add a database with the same fields as database info editing: name,
+    /// engine, host, port, database name and JDBC driver.
+    pub fn add_database_with_info(
+        &self,
+        project_id: &str,
+        update: &DatabaseInfoUpdate,
+    ) -> Result<ProjectView, DatabaseEditError> {
+        let clean_name =
+            normalize_database_name(&update.name).map_err(DatabaseEditError::Invalid)?;
+        let requested_key = update
+            .engine_key
+            .as_deref()
+            .map(|key| key.trim().to_ascii_lowercase())
+            .filter(|key| !key.is_empty());
+        let (engine, engine_key, support_key, default_driver, is_generic) =
+            match requested_key.as_deref() {
+                None => ("逻辑模型".to_string(), "generic".to_string(), "", "", true),
+                Some(key) => {
+                    let Some(definition) = engine_definition(key) else {
+                        return Err(DatabaseEditError::Invalid(format!(
+                            "不支持的数据库引擎：{key}"
+                        )));
+                    };
+                    (
+                        definition.label.to_string(),
+                        definition.key.to_string(),
+                        definition.support_key,
+                        definition.default_driver,
+                        definition.key == "generic",
+                    )
+                }
+            };
+        let (host, port, database, driver) = if is_generic {
+            (String::new(), None, String::new(), String::new())
+        } else {
+            let host = normalize_limited_text(
+                update.host.as_deref().unwrap_or(""),
+                "主机地址",
+                MAX_HOST_CHARS,
+            )
+            .map_err(DatabaseEditError::Invalid)?;
+            let port = update.port.flatten();
+            let database = normalize_limited_text(
+                update.database.as_deref().unwrap_or(""),
+                "数据库名",
+                MAX_DB_NAME_CHARS,
+            )
+            .map_err(DatabaseEditError::Invalid)?;
+            let driver = match update.driver.as_deref() {
+                Some(raw) => normalize_limited_text(raw, "JDBC 驱动", MAX_DRIVER_CHARS)
+                    .map_err(DatabaseEditError::Invalid)?,
+                None => default_driver.to_string(),
+            };
+            (host, port, database, driver)
+        };
+        let endpoint = if host.is_empty() {
+            String::new()
+        } else {
+            match port {
+                Some(port) => format!("{host}:{port}"),
+                None => host.clone(),
+            }
+        };
+
         let projects = self.projects.write().map_err(|_| {
             DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
         })?;
@@ -614,17 +714,18 @@ impl ProjectStore {
 
         let now_ms = unix_ms();
         let new_id = self.generate_database_id(&specs, now_ms);
+        let db_type_id = support_type_id(&current.model, support_key);
         specs.push(DatabaseSpec {
             id: new_id,
             name: clean_name,
-            engine: "逻辑模型".to_string(),
-            engine_key: "generic".to_string(),
-            driver: String::new(),
-            host: String::new(),
-            port: None,
-            database: String::new(),
-            endpoint: String::new(),
-            db_type_id: String::new(),
+            engine,
+            engine_key,
+            driver,
+            host,
+            port,
+            database,
+            endpoint,
+            db_type_id,
         });
 
         let mut overrides = current.model.schema_overrides.clone();
@@ -951,6 +1052,9 @@ impl ProjectStore {
                 overrides.deleted_tables.push(original_key);
             }
         }
+        overrides.relation_overrides.retain(|relation| {
+            relation.source_table.trim() != target_key && relation.target_table.trim() != target_key
+        });
 
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
@@ -1075,6 +1179,7 @@ impl ProjectStore {
         };
 
         let mut overrides = current.model.schema_overrides.clone();
+        let renamed_to = clean_key.clone();
         if let Some(table) = overrides
             .added_tables
             .iter_mut()
@@ -1090,12 +1195,22 @@ impl ProjectStore {
             spec.group_id = Some(effective_group_id);
         } else {
             overrides.table_overrides.push(TableOverrideSpec {
-                original_key: target_key,
+                original_key: target_key.clone(),
                 key: Some(clean_key),
                 name: Some(clean_name),
                 group_id: Some(effective_group_id),
                 ..Default::default()
             });
+        }
+        if renamed_to != target_key {
+            for relation in &mut overrides.relation_overrides {
+                if relation.source_table.trim() == target_key {
+                    relation.source_table = renamed_to.clone();
+                }
+                if relation.target_table.trim() == target_key {
+                    relation.target_table = renamed_to.clone();
+                }
+            }
         }
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
@@ -1200,6 +1315,7 @@ impl ProjectStore {
         }
 
         let mut overrides = current.model.schema_overrides.clone();
+        let renamed_field_key = clean.key.clone();
         if let Some(table_spec) = overrides
             .added_tables
             .iter_mut()
@@ -1239,6 +1355,20 @@ impl ProjectStore {
                     spec.field_overrides[i] = next_override;
                 } else {
                     spec.field_overrides.push(next_override);
+                }
+            }
+        }
+        if renamed_field_key != field_key {
+            for relation in &mut overrides.relation_overrides {
+                if relation.source_table.trim() == table_key
+                    && relation.source_field.trim() == field_key
+                {
+                    relation.source_field = renamed_field_key.clone();
+                }
+                if relation.target_table.trim() == table_key
+                    && relation.target_field.trim() == field_key
+                {
+                    relation.target_field = renamed_field_key.clone();
                 }
             }
         }
@@ -1318,6 +1448,189 @@ impl ProjectStore {
                     spec.deleted_fields.push(original_key);
                 }
             }
+        }
+        overrides.relation_overrides.retain(|relation| {
+            !((relation.source_table.trim() == table_key
+                && relation.source_field.trim() == field_key)
+                || (relation.target_table.trim() == table_key
+                    && relation.target_field.trim() == field_key))
+        });
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Add a relation between two tables/fields in the project schema.
+    pub fn add_relation(
+        &self,
+        project_id: &str,
+        input: &RelationEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let clean =
+            normalize_relation_edit(&current.model, input).map_err(TableEditError::Invalid)?;
+        let mut used_ids: HashSet<String> = current
+            .model
+            .databases
+            .first()
+            .map(|db| {
+                db.detail
+                    .relations
+                    .iter()
+                    .map(|relation| relation.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        used_ids.extend(
+            current
+                .model
+                .schema_overrides
+                .relation_overrides
+                .iter()
+                .map(|relation| relation.id.trim().to_string()),
+        );
+        used_ids.extend(
+            current
+                .model
+                .schema_overrides
+                .deleted_relations
+                .iter()
+                .map(|id| id.trim().to_string()),
+        );
+        let now_ms = unix_ms();
+        let new_id = loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("dbv-rel-{now_ms:x}-{counter:x}");
+            if !used_ids.contains(&candidate) {
+                break candidate;
+            }
+        };
+
+        let mut overrides = current.model.schema_overrides.clone();
+        overrides.relation_overrides.push(RelationSpec {
+            id: new_id,
+            relation: clean.relation,
+            diagram: clean.diagram,
+            source_table: clean.source_table,
+            source_field: clean.source_field,
+            target_table: clean.target_table,
+            target_field: clean.target_field,
+        });
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Edit an existing relation (raw or custom).
+    pub fn update_relation(
+        &self,
+        project_id: &str,
+        relation_id: &str,
+        input: &RelationEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let target_id = relation_id.trim().to_string();
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let exists = current.model.databases.first().is_some_and(|db| {
+            db.detail
+                .relations
+                .iter()
+                .any(|relation| relation.id == target_id)
+        });
+        if !exists {
+            return Err(TableEditError::RelationNotFound);
+        }
+        let clean =
+            normalize_relation_edit(&current.model, input).map_err(TableEditError::Invalid)?;
+        let mut overrides = current.model.schema_overrides.clone();
+        overrides
+            .deleted_relations
+            .retain(|id| id.trim() != target_id);
+        if let Some(spec) = overrides
+            .relation_overrides
+            .iter_mut()
+            .find(|relation| relation.id.trim() == target_id)
+        {
+            spec.relation = clean.relation;
+            spec.diagram = clean.diagram;
+            spec.source_table = clean.source_table;
+            spec.source_field = clean.source_field;
+            spec.target_table = clean.target_table;
+            spec.target_field = clean.target_field;
+        } else {
+            overrides.relation_overrides.push(RelationSpec {
+                id: target_id,
+                relation: clean.relation,
+                diagram: clean.diagram,
+                source_table: clean.source_table,
+                source_field: clean.source_field,
+                target_table: clean.target_table,
+                target_field: clean.target_field,
+            });
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Delete a relation from the project schema.
+    pub fn remove_relation(
+        &self,
+        project_id: &str,
+        relation_id: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let target_id = relation_id.trim().to_string();
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let exists = current.model.databases.first().is_some_and(|db| {
+            db.detail
+                .relations
+                .iter()
+                .any(|relation| relation.id == target_id)
+        });
+        if !exists {
+            return Err(TableEditError::RelationNotFound);
+        }
+        let mut overrides = current.model.schema_overrides.clone();
+        let removed_override = if let Some(index) = overrides
+            .relation_overrides
+            .iter()
+            .position(|relation| relation.id.trim() == target_id)
+        {
+            overrides.relation_overrides.remove(index);
+            true
+        } else {
+            false
+        };
+        if !(removed_override && target_id.starts_with("dbv-rel-"))
+            && !overrides
+                .deleted_relations
+                .iter()
+                .any(|id| id.trim() == target_id)
+        {
+            overrides.deleted_relations.push(target_id);
         }
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
@@ -1596,6 +1909,63 @@ fn normalize_field_edit(input: &FieldEdit) -> Result<CleanField, String> {
             "默认值",
             MAX_FIELD_DEFAULT_CHARS,
         )?,
+    })
+}
+
+fn normalize_relation_ref(raw: &str, label: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(format!("{label}不能为空。"));
+    }
+    if value.chars().any(|ch| ch.is_control()) {
+        return Err(format!("{label}不能包含换行或控制字符。"));
+    }
+    Ok(value.to_string())
+}
+
+fn normalize_relation_edit(
+    model: &ModelData,
+    input: &RelationEdit,
+) -> Result<CleanRelation, String> {
+    let relation = normalize_limited_text(&input.relation, "关联类型", MAX_RELATION_LABEL_CHARS)?;
+    if relation.is_empty() {
+        return Err("关联类型不能为空。".to_string());
+    }
+    let diagram_raw =
+        normalize_limited_text(&input.diagram, "关系图名称", MAX_RELATION_DIAGRAM_CHARS)?;
+    let diagram = if diagram_raw.is_empty() {
+        "默认关系图".to_string()
+    } else {
+        diagram_raw
+    };
+    let source_table = normalize_relation_ref(&input.source_table, "源表")?;
+    let source_field = normalize_relation_ref(&input.source_field, "源字段")?;
+    let target_table = normalize_relation_ref(&input.target_table, "目标表")?;
+    let target_field = normalize_relation_ref(&input.target_field, "目标字段")?;
+
+    let Some(source) = find_model_table(model, &source_table) else {
+        return Err(format!("源表「{source_table}」不存在。"));
+    };
+    if !source.fields.iter().any(|field| field.key == source_field) {
+        return Err(format!(
+            "源字段「{source_field}」在数据表「{source_table}」中不存在。"
+        ));
+    }
+    let Some(target) = find_model_table(model, &target_table) else {
+        return Err(format!("目标表「{target_table}」不存在。"));
+    };
+    if !target.fields.iter().any(|field| field.key == target_field) {
+        return Err(format!(
+            "目标字段「{target_field}」在数据表「{target_table}」中不存在。"
+        ));
+    }
+    Ok(CleanRelation {
+        relation,
+        diagram,
+        source_table,
+        source_field,
+        target_table,
+        target_field,
     })
 }
 
@@ -3387,6 +3757,409 @@ mod tests {
             .groups
             .iter()
             .any(|group| group.name == "空分组" && group.table_count == 0));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn adds_database_with_full_info_and_persists() {
+        let dir = temp_store_dir("add-db-info");
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.create_project("连接测试", "").unwrap();
+        let pid = created.id.clone();
+
+        let added = store
+            .add_database_with_info(
+                &pid,
+                &DatabaseInfoUpdate {
+                    name: " 主库 ".into(),
+                    engine_key: Some("mysql".into()),
+                    host: Some(" 10.0.0.8 ".into()),
+                    port: Some(Some(3306)),
+                    database: Some(" erp ".into()),
+                    driver: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(added.model.databases.len(), 1);
+        let main_db = &added.model.databases[0].summary;
+        assert_eq!(main_db.name, "主库");
+        assert_eq!(main_db.engine, "MySQL");
+        assert_eq!(main_db.engine_key, "mysql");
+        assert_eq!(main_db.host, "10.0.0.8");
+        assert_eq!(main_db.port, Some(3306));
+        assert_eq!(main_db.database, "erp");
+        assert_eq!(main_db.endpoint, "10.0.0.8:3306");
+        assert_eq!(main_db.driver, "com.mysql.cj.jdbc.Driver");
+        assert_eq!(added.model.project.group_count, 1);
+        assert_eq!(added.model.databases[0].detail.groups[0].name, "默认分组");
+
+        let generic = store
+            .add_database_with_info(
+                &pid,
+                &DatabaseInfoUpdate {
+                    name: "逻辑库".into(),
+                    engine_key: Some("generic".into()),
+                    host: Some("ignored".into()),
+                    port: Some(Some(3306)),
+                    database: Some("ignored".into()),
+                    driver: Some("ignored.Driver".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(generic.model.databases.len(), 2);
+        let logical = &generic.model.databases[1].summary;
+        assert_eq!(logical.engine, "逻辑模型");
+        assert_eq!(logical.engine_key, "generic");
+        assert_eq!(logical.host, "");
+        assert_eq!(logical.port, None);
+        assert_eq!(logical.database, "");
+        assert_eq!(logical.driver, "");
+        // Existing project groups are kept; no second default group is added.
+        assert_eq!(generic.model.project.group_count, 1);
+
+        assert!(matches!(
+            store
+                .add_database_with_info(
+                    &pid,
+                    &DatabaseInfoUpdate {
+                        name: "坏引擎".into(),
+                        engine_key: Some("unknown-engine".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .add_database_with_info(
+                    &pid,
+                    &DatabaseInfoUpdate {
+                        name: "主库".into(),
+                        engine_key: Some("generic".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err(),
+            DatabaseEditError::Invalid(_)
+        ));
+
+        drop(store);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        let view = reopened.get(&pid).unwrap();
+        assert_eq!(view.model.databases.len(), 2);
+        assert_eq!(view.model.databases[0].summary.engine, "MySQL");
+        assert_eq!(view.model.databases[0].summary.endpoint, "10.0.0.8:3306");
+        assert_eq!(view.model.databases[1].summary.engine_key, "generic");
+
+        let exported = reopened.export_project(&pid).unwrap().unwrap();
+        let export_dir = temp_store_dir("add-db-info-export");
+        let export_store = ProjectStore::open(&export_dir).unwrap();
+        let reimported = export_store
+            .import_str("导出的项目.json", &exported)
+            .unwrap();
+        let after = reimported.view();
+        assert_eq!(after.model.databases.len(), 2);
+        assert_eq!(after.model.databases[0].summary.engine, "MySQL");
+        assert_eq!(
+            after.model.databases[0].summary.driver,
+            "com.mysql.cj.jdbc.Driver"
+        );
+        assert_eq!(after.model.databases[0].summary.host, "10.0.0.8");
+        assert_eq!(after.model.databases[0].summary.port, Some(3306));
+        assert_eq!(after.model.databases[0].summary.database, "erp");
+        assert_eq!(after.model.databases[1].summary.engine_key, "generic");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn manages_relations_and_exports() {
+        let dir = temp_store_dir("relations");
+        let source = sample_source();
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.import_str("巡检项目.json", &source).unwrap();
+        let pid = created.view().id.clone();
+
+        let initial = store.get(&pid).unwrap();
+        let db_detail = &initial.model.databases[0].detail;
+        assert_eq!(db_detail.relations.len(), 4);
+        let raw_relation = db_detail.relations[0].clone();
+        let deleted_relation_id = db_detail.relations[1].id.clone();
+
+        let added = store
+            .add_relation(
+                &pid,
+                &RelationEdit {
+                    relation: "1:1".into(),
+                    diagram: "巡检关系图".into(),
+                    source_table: "inspection_line".into(),
+                    source_field: "ID".into(),
+                    target_table: "inspection_map_data".into(),
+                    target_field: "ID".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(added.model.project.relation_count, 5);
+        let added_relation = added.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| {
+                relation.source_table == "inspection_line"
+                    && relation.target_table == "inspection_map_data"
+            })
+            .unwrap()
+            .clone();
+        assert_eq!(added_relation.relation, "1:1");
+        assert_eq!(added_relation.diagram, "巡检关系图");
+        assert!(added_relation.id.starts_with("dbv-rel-"));
+        assert!(!added_relation.source_table_name.is_empty());
+        assert!(!added_relation.target_table_name.is_empty());
+        let added_id = added_relation.id.clone();
+
+        let updated = store
+            .update_relation(
+                &pid,
+                &added_id,
+                &RelationEdit {
+                    relation: "n:m".into(),
+                    diagram: "自定义关系图".into(),
+                    source_table: "inspection_line".into(),
+                    source_field: "LINE_NAME".into(),
+                    target_table: "inspection_map_data".into(),
+                    target_field: "POINT_NAME".into(),
+                },
+            )
+            .unwrap();
+        let updated_relation = updated.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| relation.id == added_id)
+            .unwrap();
+        assert_eq!(updated_relation.relation, "n:m");
+        assert_eq!(updated_relation.diagram, "自定义关系图");
+        assert_eq!(updated_relation.source_field, "LINE_NAME");
+        assert_eq!(updated_relation.target_field, "POINT_NAME");
+
+        let updated_raw = store
+            .update_relation(
+                &pid,
+                &raw_relation.id,
+                &RelationEdit {
+                    relation: "n:m".into(),
+                    diagram: raw_relation.diagram.clone(),
+                    source_table: raw_relation.source_table.clone(),
+                    source_field: raw_relation.source_field.clone(),
+                    target_table: raw_relation.target_table.clone(),
+                    target_field: raw_relation.target_field.clone(),
+                },
+            )
+            .unwrap();
+        let raw_after_update = updated_raw.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| relation.id == raw_relation.id)
+            .unwrap();
+        assert_eq!(raw_after_update.relation, "n:m");
+
+        assert!(matches!(
+            store
+                .add_relation(
+                    &pid,
+                    &RelationEdit {
+                        relation: "1:n".into(),
+                        diagram: "图".into(),
+                        source_table: "inspection_line".into(),
+                        source_field: "NO_SUCH_FIELD".into(),
+                        target_table: "inspection_map_data".into(),
+                        target_field: "ID".into(),
+                    },
+                )
+                .unwrap_err(),
+            TableEditError::Invalid(message) if message.contains("源字段")
+        ));
+        assert_eq!(
+            store
+                .update_relation(
+                    &pid,
+                    "missing-relation",
+                    &RelationEdit {
+                        relation: "1:n".into(),
+                        diagram: "图".into(),
+                        source_table: "inspection_line".into(),
+                        source_field: "ID".into(),
+                        target_table: "inspection_map_data".into(),
+                        target_field: "ID".into(),
+                    },
+                )
+                .unwrap_err(),
+            TableEditError::RelationNotFound
+        );
+
+        // Renaming the target table/field keeps editable relations in sync.
+        let map_group = store.get(&pid).unwrap().model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .find(|group| {
+                group
+                    .tables
+                    .iter()
+                    .any(|table| table.key == "inspection_map_data")
+            })
+            .unwrap()
+            .id
+            .clone();
+        store
+            .update_table(
+                &pid,
+                "inspection_map_data",
+                "map_rel",
+                "地图关联",
+                &map_group,
+            )
+            .unwrap();
+        let renamed_field = store
+            .update_field(
+                &pid,
+                "map_rel",
+                "POINT_NAME",
+                &FieldEdit {
+                    key: "MAP_PK".into(),
+                    name: "地图主键".into(),
+                    data_type: "VARCHAR".into(),
+                    length: "32".into(),
+                    primary_key: true,
+                    not_null: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let synced_relation = renamed_field.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| relation.id == added_id)
+            .unwrap();
+        assert_eq!(synced_relation.target_table, "map_rel");
+        assert_eq!(synced_relation.target_field, "MAP_PK");
+        assert_eq!(synced_relation.target_table_name, "地图关联");
+
+        // A second custom relation can be deleted cleanly.
+        let extra = store
+            .add_relation(
+                &pid,
+                &RelationEdit {
+                    relation: "1:n".into(),
+                    diagram: "自定义关系图".into(),
+                    source_table: "inspection_line".into(),
+                    source_field: "ID".into(),
+                    target_table: "map_rel".into(),
+                    target_field: "RECORD_ID".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(extra.model.project.relation_count, 6);
+        let extra_id = extra.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| {
+                relation.source_table == "inspection_line"
+                    && relation.target_table == "map_rel"
+                    && relation.target_field == "RECORD_ID"
+            })
+            .unwrap()
+            .id
+            .clone();
+        let after_extra_delete = store.remove_relation(&pid, &extra_id).unwrap();
+        assert_eq!(after_extra_delete.model.project.relation_count, 5);
+        assert!(after_extra_delete.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .all(|relation| relation.id != extra_id));
+
+        // Delete a raw relation.
+        let after_raw_delete = store.remove_relation(&pid, &deleted_relation_id).unwrap();
+        assert_eq!(after_raw_delete.model.project.relation_count, 4);
+        assert!(after_raw_delete
+            .model
+            .schema_overrides
+            .deleted_relations
+            .iter()
+            .any(|id| id == &deleted_relation_id));
+        assert!(after_raw_delete.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .all(|relation| relation.id != deleted_relation_id));
+
+        let exported = store.export_project(&pid).unwrap().unwrap();
+        assert!(exported.contains("自定义关系图"));
+        assert!(exported.contains("n:m"));
+
+        drop(store);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        let view = reopened.get(&pid).unwrap();
+        assert_eq!(view.model.project.relation_count, 4);
+        assert!(view.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .all(|relation| relation.id != deleted_relation_id));
+        assert_eq!(
+            view.model.databases[0]
+                .detail
+                .relations
+                .iter()
+                .find(|relation| relation.id == raw_relation.id)
+                .unwrap()
+                .relation,
+            "n:m"
+        );
+
+        let export_dir = temp_store_dir("relations-export");
+        let export_store = ProjectStore::open(&export_dir).unwrap();
+        let reimported = export_store
+            .import_str("导出的项目.json", &exported)
+            .unwrap();
+        let after = reimported.view();
+        assert_eq!(after.model.project.relation_count, 4);
+        let reimported_custom = after.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| {
+                relation.source_table == "inspection_line"
+                    && relation.target_table == "map_rel"
+                    && relation.source_field == "LINE_NAME"
+                    && relation.target_field == "MAP_PK"
+            })
+            .expect("custom relation should survive export/reimport");
+        assert_eq!(reimported_custom.relation, "n:m");
+        assert_eq!(reimported_custom.diagram, "自定义关系图");
+        assert!(after.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .all(|relation| relation.id != deleted_relation_id));
+        assert_eq!(
+            after.model.databases[0]
+                .detail
+                .relations
+                .iter()
+                .find(|relation| relation.id == raw_relation.id)
+                .unwrap()
+                .relation,
+            "n:m"
+        );
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&export_dir);

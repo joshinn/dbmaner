@@ -548,6 +548,7 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
 
 .relation-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; font-size: 11px; color: var(--muted); }
 .relation-top-label, .relation-diagram { display: inline-flex; align-items: center; gap: 5px; }
+.relation-top-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .relation-flow { display: flex; align-items: stretch; gap: 10px; }
 .rel-side {
   flex: 1 1 0; min-width: 0; padding: 10px 12px; background: var(--surface);

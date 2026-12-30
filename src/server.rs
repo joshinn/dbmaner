@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary};
 use crate::store::{
-    DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectStore, ProjectView, TableEditError,
+    DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectStore, ProjectView, RelationEdit,
+    TableEditError,
 };
 
 pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
@@ -79,6 +80,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}/tables/{table_key}/fields/{field_key}",
             axum::routing::patch(update_field).delete(delete_field),
+        )
+        .route("/api/projects/{id}/relations", post(create_relation))
+        .route(
+            "/api/projects/{id}/relations/{relation_id}",
+            axum::routing::patch(update_relation).delete(delete_relation),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .fallback(fallback)
@@ -376,12 +382,24 @@ fn database_error_response(error: DatabaseEditError) -> Response {
 async fn create_database(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<DatabaseNameRequest>, JsonRejection>,
+    payload: Result<Json<DatabaseInfoRequest>, JsonRejection>,
 ) -> Response {
     let Ok(Json(payload)) = payload else {
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
-    match state.store.add_database(&project_id, &payload.name) {
+    let port = match parse_port_update(payload.port.as_ref()) {
+        Ok(port) => port,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
+    };
+    let update = DatabaseInfoUpdate {
+        name: payload.name,
+        engine_key: payload.engine_key,
+        host: payload.host,
+        port,
+        database: payload.database,
+        driver: payload.driver,
+    };
+    match state.store.add_database_with_info(&project_id, &update) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
         Err(error) => database_error_response(error),
     }
@@ -526,7 +544,8 @@ fn table_error_response(error: TableEditError) -> Response {
     match error {
         TableEditError::ProjectNotFound
         | TableEditError::TableNotFound
-        | TableEditError::FieldNotFound => json_error(StatusCode::NOT_FOUND, message),
+        | TableEditError::FieldNotFound
+        | TableEditError::RelationNotFound => json_error(StatusCode::NOT_FOUND, message),
         TableEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
         TableEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -640,6 +659,73 @@ async fn delete_field(
         .store
         .remove_field(&project_id, &table_key, &field_key)
     {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RelationRequest {
+    relation: String,
+    diagram: String,
+    source_table: String,
+    source_field: String,
+    target_table: String,
+    target_field: String,
+}
+
+impl From<RelationRequest> for RelationEdit {
+    fn from(request: RelationRequest) -> Self {
+        Self {
+            relation: request.relation,
+            diagram: request.diagram,
+            source_table: request.source_table,
+            source_field: request.source_field,
+            target_table: request.target_table,
+            target_field: request.target_field,
+        }
+    }
+}
+
+async fn create_relation(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<RelationRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let update = RelationEdit::from(payload);
+    match state.store.add_relation(&project_id, &update) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn update_relation(
+    State(state): State<AppState>,
+    Path((project_id, relation_id)): Path<(String, String)>,
+    payload: Result<Json<RelationRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let update = RelationEdit::from(payload);
+    match state
+        .store
+        .update_relation(&project_id, &relation_id, &update)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_relation(
+    State(state): State<AppState>,
+    Path((project_id, relation_id)): Path<(String, String)>,
+) -> Response {
+    match state.store.remove_relation(&project_id, &relation_id) {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
         Err(error) => table_error_response(error),
     }

@@ -325,10 +325,30 @@ export function openDeleteDatabaseModal(projectId, databaseId, databaseName, pro
   };
 }
 
+export function openAddDatabaseModal(projectId) {
+  if (!projectId) return;
+  store.modal = {
+    type: 'database-info',
+    mode: 'add',
+    projectId,
+    databaseId: null,
+    name: '',
+    engineKey: 'generic',
+    engineLabel: '逻辑模型',
+    host: '',
+    port: '',
+    database: '',
+    driver: '',
+    busy: false,
+    error: '',
+  };
+}
+
 export function openDatabaseInfoModal(db) {
   if (!db) return;
   store.modal = {
     type: 'database-info',
+    mode: 'edit',
     projectId: currentProjectId(),
     databaseId: db.id,
     name: db.name || '',
@@ -405,6 +425,67 @@ export function openFieldFormModal(projectId, databaseId, table, field) {
     typeOrigin: editing ? field.typeOrigin || '' : '',
     domainKey: editing ? field.domainKey || '' : '',
     domainName: editing ? field.domainName || '' : '',
+    busy: false,
+    error: '',
+  };
+}
+
+function relationGroupIdForTable(db, tableKey) {
+  for (const group of db?.groups || []) {
+    if ((group.tables || []).some((item) => item.key === tableKey)) return group.id;
+  }
+  return '';
+}
+
+export function openRelationFormModal(projectId, databaseId, db, table, relation) {
+  if (!projectId || !db || !table) return;
+  const editing = Boolean(relation);
+  const firstField = (table.fields || [])[0]?.key || '';
+  const defaultDiagram =
+    relation?.diagram || (db.relations || [])[0]?.diagram || '默认关系图';
+  const tableGroupId = relationGroupIdForTable(db, table.key);
+  const fallbackGroupId =
+    tableGroupId ||
+    (db.groups || []).find((group) => (group.tables || []).length > 0)?.id ||
+    '';
+  const sourceTable = editing ? relation.sourceTable : table.key;
+  const targetTable = editing ? relation.targetTable : '';
+  store.modal = {
+    type: 'relation-form',
+    mode: editing ? 'edit' : 'add',
+    projectId,
+    databaseId,
+    relationId: editing ? relation.id : '',
+    relation: editing ? relation.relation || '1:n' : '1:n',
+    diagram: defaultDiagram,
+    sourceGroupId: editing
+      ? relationGroupIdForTable(db, relation.sourceTable) || fallbackGroupId
+      : fallbackGroupId,
+    sourceTable,
+    sourceField: editing ? relation.sourceField : firstField,
+    targetGroupId: editing
+      ? relationGroupIdForTable(db, relation.targetTable) || fallbackGroupId
+      : fallbackGroupId,
+    targetTable,
+    targetField: editing ? relation.targetField : '',
+    busy: false,
+    error: '',
+  };
+}
+
+export function openDeleteRelationModal(projectId, databaseId, relation) {
+  if (!projectId || !relation?.id) return;
+  store.modal = {
+    type: 'delete-relation',
+    projectId,
+    databaseId,
+    relationId: relation.id,
+    relationType: relation.relation || '',
+    diagram: relation.diagram || '',
+    sourceTable: relation.sourceTable || '',
+    sourceField: relation.sourceField || '',
+    targetTable: relation.targetTable || '',
+    targetField: relation.targetField || '',
     busy: false,
     error: '',
   };
@@ -526,6 +607,7 @@ export async function submitDatabaseInfo(onDone) {
   const modal = store.modal;
   if (!modal || modal.type !== 'database-info' || modal.busy) return;
   const { projectId, databaseId, engineKey } = modal;
+  const mode = modal.mode === 'add' ? 'add' : 'edit';
   const isGeneric = engineKey === 'generic';
   const name = String(modal.name == null ? '' : modal.name).trim();
   const host = isGeneric ? '' : String(modal.host == null ? '' : modal.host).trim();
@@ -549,30 +631,33 @@ export async function submitDatabaseInfo(onDone) {
   }
 
   store.modal = { ...modal, busy: true, error: '' };
+  const url =
+    mode === 'add'
+      ? `/api/projects/${encodeURIComponent(projectId)}/databases`
+      : `/api/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(
+          databaseId
+        )}/info`;
   try {
-    const data = await apiJson(
-      'PATCH',
-      `/api/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(
-        databaseId
-      )}/info`,
-      {
-        name,
-        engineKey,
-        host,
-        port: portText === '' ? null : portText,
-        database,
-        driver,
-      }
-    );
+    const data = await apiJson(mode === 'add' ? 'POST' : 'PATCH', url, {
+      name,
+      engineKey,
+      host,
+      port: portText === '' ? null : portText,
+      database,
+      driver,
+    });
     store.modal = null;
     applyProjectPayload(data);
-    toastSuccess('数据库信息已更新');
-    if (onDone) onDone({ projectId, databaseId });
+    toastSuccess(mode === 'add' ? `已添加数据库「${name}」` : '数据库信息已更新');
+    if (onDone) onDone({ projectId, databaseId, mode });
   } catch (requestError) {
     store.modal = {
       ...modal,
       busy: false,
-      error: errorMessage(requestError, '保存失败，请稍后重试。'),
+      error: errorMessage(
+        requestError,
+        mode === 'add' ? '添加失败，请稍后重试。' : '保存失败，请稍后重试。'
+      ),
     };
   }
 }
@@ -748,6 +833,83 @@ export async function submitFieldForm(onDone) {
       ...modal,
       busy: false,
       error: errorMessage(requestError, '保存失败，请稍后重试。'),
+    };
+  }
+}
+
+export async function submitRelationForm(onDone) {
+  const modal = store.modal;
+  if (!modal || modal.type !== 'relation-form' || modal.busy) return;
+  const { projectId, relationId, mode } = modal;
+  const relation = String(modal.relation == null ? '' : modal.relation).trim();
+  const diagram = String(modal.diagram == null ? '' : modal.diagram).trim();
+  const sourceTable = String(modal.sourceTable == null ? '' : modal.sourceTable).trim();
+  const sourceField = String(modal.sourceField == null ? '' : modal.sourceField).trim();
+  const targetTable = String(modal.targetTable == null ? '' : modal.targetTable).trim();
+  const targetField = String(modal.targetField == null ? '' : modal.targetField).trim();
+
+  let error = '';
+  if (!relation) error = '请选择关联类型。';
+  else if (charLength(relation) > 32) error = '关联类型不能超过 32 个字符。';
+  else if (charLength(diagram) > 80) error = '关系图名称不能超过 80 个字符。';
+  else if (!sourceTable || !sourceField) error = '请选择源表和源字段。';
+  else if (!targetTable || !targetField) error = '请选择目标表和目标字段。';
+
+  if (error) {
+    store.modal = { ...modal, error };
+    return;
+  }
+
+  const baseUrl = `/api/projects/${encodeURIComponent(projectId)}/relations`;
+  const url =
+    mode === 'edit'
+      ? `${baseUrl}/${encodeURIComponent(relationId)}`
+      : baseUrl;
+
+  store.modal = { ...modal, busy: true, error: '' };
+  try {
+    const data = await apiJson(mode === 'edit' ? 'PATCH' : 'POST', url, {
+      relation,
+      diagram,
+      sourceTable,
+      sourceField,
+      targetTable,
+      targetField,
+    });
+    store.modal = null;
+    applyProjectPayload(data);
+    store.ui.activeTab = 'relations';
+    toastSuccess(mode === 'edit' ? '关联关系已更新' : '已添加关联关系');
+    if (onDone) onDone({ projectId, relationId, mode });
+  } catch (requestError) {
+    store.modal = {
+      ...modal,
+      busy: false,
+      error: errorMessage(requestError, '保存失败，请稍后重试。'),
+    };
+  }
+}
+
+export async function confirmDeleteRelation(onDone) {
+  const modal = store.modal;
+  if (!modal || modal.type !== 'delete-relation' || modal.busy) return;
+  store.modal = { ...modal, busy: true, error: '' };
+  try {
+    const data = await apiDelete(
+      `/api/projects/${encodeURIComponent(modal.projectId)}/relations/${encodeURIComponent(
+        modal.relationId
+      )}`
+    );
+    store.modal = null;
+    applyProjectPayload(data);
+    store.ui.activeTab = 'relations';
+    toastSuccess('已删除关联关系');
+    if (onDone) onDone(modal);
+  } catch (requestError) {
+    store.modal = {
+      ...modal,
+      busy: false,
+      error: errorMessage(requestError, '删除失败，请稍后重试。'),
     };
   }
 }

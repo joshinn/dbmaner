@@ -19,6 +19,7 @@ import StatCards from '../components/StatCards.vue';
 import {
   cancelRename,
   loadProject,
+  openAddDatabaseModal,
   openDatabaseFormModal,
   openDeleteDatabaseModal,
   openDeleteProjectModal,
@@ -245,7 +246,7 @@ function onDatabaseDeleted(targetPid) {
               <h2 class="panel-title"><DatabaseOutlined />数据库</h2>
               <div class="panel-head-actions">
                 <span class="panel-note">DATABASES · {{ databases.length }}</span>
-                <a-button size="small" @click="openDatabaseFormModal('add', project.id, null, '')">
+                <a-button size="small" @click="openAddDatabaseModal(project.id)">
                   <template #icon><PlusOutlined /></template>
                   新增数据库
                 </a-button>

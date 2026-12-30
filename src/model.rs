@@ -229,6 +229,10 @@ pub struct SchemaOverrides {
     pub table_overrides: Vec<TableOverrideSpec>,
     /// Groups created in DBV.
     pub added_groups: Vec<AddedGroupSpec>,
+    /// Raw relation ids hidden in DBV.
+    pub deleted_relations: Vec<String>,
+    /// Relations edited or created in DBV.
+    pub relation_overrides: Vec<RelationSpec>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -236,6 +240,18 @@ pub struct SchemaOverrides {
 pub struct AddedGroupSpec {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RelationSpec {
+    pub id: String,
+    pub relation: String,
+    pub diagram: String,
+    pub source_table: String,
+    pub source_field: String,
+    pub target_table: String,
+    pub target_field: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -307,6 +323,8 @@ impl SchemaOverrides {
             && self.added_tables.is_empty()
             && self.table_overrides.is_empty()
             && self.added_groups.is_empty()
+            && self.deleted_relations.is_empty()
+            && self.relation_overrides.is_empty()
     }
 }
 
@@ -780,9 +798,18 @@ pub fn build_model_with_overrides(
         .map(|(index, key)| (key.as_str(), index))
         .collect();
 
+    let (effective_table_fields, effective_table_names) = build_effective_table_maps(
+        &raw,
+        &entity_keys,
+        &deleted_keys,
+        &overrides_by_original,
+        &effective_overrides,
+    );
+
     // Keep only relations whose endpoints are still visible original tables.
-    // Custom tables start empty and have no relations of their own.  Renamed
-    // tables and fields are remapped to their effective names.
+    // Custom tables have no raw relations of their own, but relations edited
+    // or created in DBV are merged afterwards.  Renamed tables and fields are
+    // remapped to their effective names.
     let retained_base_keys: HashSet<&str> = raw
         .entities
         .iter()
@@ -790,11 +817,18 @@ pub fn build_model_with_overrides(
         .map(|(index, _)| entity_keys[index].as_str())
         .filter(|key| !deleted_keys.contains(*key))
         .collect();
-    let relations: Vec<Relation> = build_relations(&raw, &entity_keys)
+    let deleted_relations: HashSet<&str> = effective_overrides
+        .deleted_relations
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut relations: Vec<Relation> = build_relations(&raw, &entity_keys)
         .into_iter()
         .filter(|relation| {
             retained_base_keys.contains(relation.source_table.as_str())
                 && retained_base_keys.contains(relation.target_table.as_str())
+                && !deleted_relations.contains(relation.id.as_str())
         })
         .filter_map(|mut relation| {
             let source_original = relation.source_table.clone();
@@ -823,6 +857,53 @@ pub fn build_model_with_overrides(
             Some(relation)
         })
         .collect();
+
+    for spec in &effective_overrides.relation_overrides {
+        let id = spec.id.trim();
+        if id.is_empty() || deleted_relations.contains(id) {
+            continue;
+        }
+        let source_table = spec.source_table.trim();
+        let target_table = spec.target_table.trim();
+        let source_field = trimmed(&spec.source_field);
+        let target_field = trimmed(&spec.target_field);
+        let source_exists = effective_table_fields
+            .get(source_table)
+            .is_some_and(|fields| fields.contains(&source_field));
+        let target_exists = effective_table_fields
+            .get(target_table)
+            .is_some_and(|fields| fields.contains(&target_field));
+        if !source_exists || !target_exists {
+            continue;
+        }
+        let diagram = trimmed(&spec.diagram);
+        let relation = Relation {
+            id: id.to_string(),
+            relation: trimmed(&spec.relation),
+            diagram: if diagram.is_empty() {
+                "默认关系图".to_string()
+            } else {
+                diagram
+            },
+            source_table: source_table.to_string(),
+            source_table_name: effective_table_names
+                .get(source_table)
+                .cloned()
+                .unwrap_or_default(),
+            source_field,
+            target_table: target_table.to_string(),
+            target_table_name: effective_table_names
+                .get(target_table)
+                .cloned()
+                .unwrap_or_default(),
+            target_field,
+        };
+        if let Some(existing) = relations.iter_mut().find(|item| item.id == id) {
+            *existing = relation;
+        } else {
+            relations.push(relation);
+        }
+    }
 
     let specs: Vec<DatabaseSpec> = match database_specs {
         Some(specs) => specs.to_vec(),
@@ -1063,6 +1144,84 @@ fn effective_field_key(spec: Option<&TableOverrideSpec>, original_key: &str) -> 
             .map(str::to_string)
     })
     .unwrap_or_else(|| original_key.to_string())
+}
+
+fn build_effective_table_maps(
+    raw: &RawModel,
+    entity_keys: &[String],
+    deleted_keys: &HashSet<String>,
+    overrides_by_original: &HashMap<String, &TableOverrideSpec>,
+    overrides: &SchemaOverrides,
+) -> (HashMap<String, HashSet<String>>, HashMap<String, String>) {
+    let mut fields_by_table: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut names_by_table: HashMap<String, String> = HashMap::new();
+    for (index, entity) in raw.entities.iter().enumerate() {
+        let original_key = &entity_keys[index];
+        if deleted_keys.contains(original_key) {
+            continue;
+        }
+        let spec = overrides_by_original.get(original_key).copied();
+        let table_key = effective_table_key(original_key, spec);
+        names_by_table.insert(
+            table_key.clone(),
+            effective_table_name(spec, &trimmed(&entity.def_name)),
+        );
+        let deleted_fields: HashSet<&str> = spec
+            .map(|spec| {
+                spec.deleted_fields
+                    .iter()
+                    .map(|key| key.trim())
+                    .filter(|key| !key.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let field_overrides: HashMap<&str, &FieldOverrideSpec> = spec
+            .map(|spec| {
+                spec.field_overrides
+                    .iter()
+                    .filter(|field| !field.original_key.trim().is_empty())
+                    .map(|field| (field.original_key.trim(), field))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut fields = HashSet::new();
+        for raw_field in &entity.fields {
+            let raw_field_key = trimmed(&raw_field.def_key);
+            if deleted_fields.contains(raw_field_key.as_str()) {
+                continue;
+            }
+            let field_key = field_overrides
+                .get(raw_field_key.as_str())
+                .map(|field| field.key.trim())
+                .filter(|key| !key.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| raw_field_key.clone());
+            fields.insert(field_key);
+        }
+        if let Some(spec) = spec {
+            for added in &spec.added_fields {
+                if !added.key.trim().is_empty() {
+                    fields.insert(trimmed(&added.key));
+                }
+            }
+        }
+        fields_by_table.insert(table_key, fields);
+    }
+    for table in &overrides.added_tables {
+        if table.key.trim().is_empty() {
+            continue;
+        }
+        let table_key = trimmed(&table.key);
+        names_by_table.insert(table_key.clone(), trimmed(&table.name));
+        let fields = table
+            .fields
+            .iter()
+            .filter(|field| !field.key.trim().is_empty())
+            .map(|field| trimmed(&field.key))
+            .collect();
+        fields_by_table.insert(table_key, fields);
+    }
+    (fields_by_table, names_by_table)
 }
 
 fn build_added_field(spec: &AddedFieldSpec) -> Field {
@@ -1685,6 +1844,224 @@ fn apply_schema_overrides(root: &mut Map<String, Value>, overrides: &SchemaOverr
     }
     *ensure_array_mut(root, "entities") = retained;
     apply_group_moves(root, &raw_group_by_id, &moves);
+    apply_relation_overrides_export(root, overrides);
+}
+
+fn collect_export_table_identities(
+    root: &mut Map<String, Value>,
+) -> (HashMap<String, String>, HashMap<(String, String), String>) {
+    let entities = ensure_array_mut(root, "entities");
+    let mut used_entity_ids: HashSet<String> = entities
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|obj| value_str(obj, "id").trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut table_entities = HashMap::new();
+    let mut field_entities = HashMap::new();
+    for (index, entity) in entities.iter_mut().enumerate() {
+        let Some(obj) = entity.as_object_mut() else {
+            continue;
+        };
+        let mut entity_id = value_str(obj, "id").trim().to_string();
+        if entity_id.is_empty() {
+            let base = format!("dbv-entity-{}", index + 1);
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while used_entity_ids.contains(&candidate) {
+                candidate = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            entity_id = candidate.clone();
+            used_entity_ids.insert(entity_id.clone());
+            obj.insert("id".to_string(), Value::String(entity_id.clone()));
+        }
+        let raw_key = value_str(obj, "defKey").trim().to_string();
+        let table_key = if raw_key.is_empty() {
+            entity_id.clone()
+        } else {
+            raw_key
+        };
+        table_entities.insert(table_key.clone(), entity_id);
+        let fields = ensure_array_mut(obj, "fields");
+        for (field_index, field) in fields.iter_mut().enumerate() {
+            let Some(field_obj) = field.as_object_mut() else {
+                continue;
+            };
+            let field_key = value_str(field_obj, "defKey").trim().to_string();
+            let mut field_id = value_str(field_obj, "id").trim().to_string();
+            if field_id.is_empty() {
+                field_id = format!("dbv-field-{}-{}", index + 1, field_index + 1);
+                field_obj.insert("id".to_string(), Value::String(field_id.clone()));
+            }
+            field_entities.insert((table_key.clone(), field_key), field_id);
+        }
+    }
+    (table_entities, field_entities)
+}
+
+fn ensure_export_diagram(root: &mut Map<String, Value>, name: &str) -> usize {
+    let target_name = name.trim();
+    let diagrams = ensure_array_mut(root, "diagrams");
+    if target_name.is_empty() && !diagrams.is_empty() {
+        return 0;
+    }
+    let lookup = if target_name.is_empty() {
+        "默认关系图"
+    } else {
+        target_name
+    };
+    if let Some(index) = diagrams.iter().position(|diagram| {
+        diagram.as_object().is_some_and(|obj| {
+            value_str(obj, "defName").trim() == lookup || value_str(obj, "defKey").trim() == lookup
+        })
+    }) {
+        return index;
+    }
+    let index = diagrams.len();
+    let def_key = if target_name.is_empty() {
+        "dbv-diagrams".to_string()
+    } else {
+        format!("dbv-diagram-{}", index + 1)
+    };
+    diagrams.push(json!({
+        "defKey": def_key,
+        "defName": lookup,
+        "relationType": "",
+        "canvasData": { "cells": [] },
+        "id": format!("dbv-diagram-id-{}", index + 1),
+        "comment": "",
+    }));
+    index
+}
+
+fn ensure_export_table_cell(cells: &mut Vec<Value>, entity_id: &str) -> String {
+    if let Some(existing) = cells
+        .iter()
+        .filter_map(Value::as_object)
+        .find(|obj| {
+            value_str(obj, "shape") == "table" && value_str(obj, "originKey").trim() == entity_id
+        })
+        .map(|obj| value_str(obj, "id").trim().to_string())
+        .filter(|id| !id.is_empty())
+    {
+        return existing;
+    }
+    let existing_ids: HashSet<String> = cells
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|obj| value_str(obj, "id").trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let base = format!("dbv-table-{entity_id}");
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while existing_ids.contains(&candidate) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    cells.push(json!({
+        "id": candidate,
+        "shape": "table",
+        "originKey": entity_id,
+    }));
+    candidate
+}
+
+fn apply_relation_overrides_export(root: &mut Map<String, Value>, overrides: &SchemaOverrides) {
+    if overrides.deleted_relations.is_empty() && overrides.relation_overrides.is_empty() {
+        return;
+    }
+    let (table_entities, field_entities) = collect_export_table_identities(root);
+    let deleted_relations: HashSet<&str> = overrides
+        .deleted_relations
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let override_ids: HashSet<&str> = overrides
+        .relation_overrides
+        .iter()
+        .map(|spec| spec.id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if let Some(diagrams) = root.get_mut("diagrams").and_then(Value::as_array_mut) {
+        for diagram in diagrams.iter_mut() {
+            let Some(canvas) = diagram.get_mut("canvasData").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            let Some(cells) = canvas.get_mut("cells").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            cells.retain(|cell| {
+                let Some(obj) = cell.as_object() else {
+                    return true;
+                };
+                if value_str(obj, "shape") != "erdRelation" {
+                    return true;
+                }
+                let id = value_str(obj, "id").trim();
+                !deleted_relations.contains(id) && !override_ids.contains(id)
+            });
+        }
+    }
+
+    for spec in &overrides.relation_overrides {
+        let id = spec.id.trim();
+        if id.is_empty() || deleted_relations.contains(id) {
+            continue;
+        }
+        let source_table = spec.source_table.trim();
+        let target_table = spec.target_table.trim();
+        let (Some(source_entity), Some(target_entity)) = (
+            table_entities.get(source_table),
+            table_entities.get(target_table),
+        ) else {
+            continue;
+        };
+        let source_field_id = field_entities.get(&(
+            source_table.to_string(),
+            spec.source_field.trim().to_string(),
+        ));
+        let target_field_id = field_entities.get(&(
+            target_table.to_string(),
+            spec.target_field.trim().to_string(),
+        ));
+        let (Some(source_field_id), Some(target_field_id)) = (source_field_id, target_field_id)
+        else {
+            continue;
+        };
+        let diagram_index = ensure_export_diagram(root, &spec.diagram);
+        let diagrams = ensure_array_mut(root, "diagrams");
+        let Some(diagram) = diagrams
+            .get_mut(diagram_index)
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        if !diagram.get("canvasData").is_some_and(Value::is_object) {
+            diagram.insert("canvasData".to_string(), json!({ "cells": [] }));
+        }
+        let Some(canvas) = diagram.get_mut("canvasData").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let cells = ensure_array_mut(canvas, "cells");
+        let source_cell = ensure_export_table_cell(cells, source_entity);
+        let target_cell = ensure_export_table_cell(cells, target_entity);
+        cells.push(json!({
+            "id": id,
+            "shape": "erdRelation",
+            "relation": spec.relation.trim(),
+            "source": {
+                "cell": source_cell,
+                "port": format!("{source_field_id}%out"),
+            },
+            "target": {
+                "cell": target_cell,
+                "port": format!("{target_field_id}%in"),
+            },
+        }));
+    }
 }
 
 /// Derive the initial database list from the raw `dbConn` / `dbConns` entries.

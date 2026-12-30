@@ -20,7 +20,9 @@ import {
 } from '@ant-design/icons-vue';
 import {
   openDeleteFieldModal,
+  openDeleteRelationModal,
   openFieldFormModal,
+  openRelationFormModal,
   openTableEditModal,
   store,
 } from '../store';
@@ -284,13 +286,48 @@ function rowClassName(record) {
         <section class="panel">
           <div class="panel-head">
             <h2 class="panel-title"><LinkOutlined />关联关系</h2>
-            <span class="panel-note">RELATIONS · {{ related.length }}</span>
+            <div class="panel-head-actions">
+              <span class="panel-note">RELATIONS · {{ related.length }}</span>
+              <a-button
+                size="small"
+                type="primary"
+                @click="openRelationFormModal(project.id, db.id, db, table, null)"
+              >
+                <template #icon><PlusOutlined /></template>
+                新增关联
+              </a-button>
+            </div>
           </div>
           <div v-if="related.length" class="relation-list">
-            <article v-for="relation in related" :key="`${relation.sourceTable}-${relation.sourceField}-${relation.targetTable}-${relation.targetField}`" class="relation-card">
+            <article v-for="relation in related" :key="relation.id" class="relation-card">
               <div class="relation-top">
                 <span class="relation-top-label"><NodeIndexOutlined />字段关联</span>
-                <span class="relation-diagram">关系图 · {{ relation.diagram || '未命名' }}</span>
+                <div class="relation-top-right">
+                  <span class="relation-diagram">关系图 · {{ relation.diagram || '未命名' }}</span>
+                  <div class="row-actions">
+                    <a-tooltip title="编辑关联关系">
+                      <a-button
+                        type="text"
+                        size="small"
+                        :aria-label="`编辑关联关系 ${relation.sourceTable}.${relation.sourceField}`"
+                        @click="openRelationFormModal(project.id, db.id, db, table, relation)"
+                      >
+                        <template #icon><EditOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
+                    <a-tooltip title="删除关联关系">
+                      <a-button
+                        type="text"
+                        size="small"
+                        danger
+                        :aria-label="`删除关联关系 ${relation.sourceTable}.${relation.sourceField}`"
+                        @click="openDeleteRelationModal(project.id, db.id, relation)"
+                      >
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
+                  </div>
+                </div>
               </div>
               <div class="relation-flow">
                 <router-link

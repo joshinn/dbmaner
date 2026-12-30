@@ -7,6 +7,7 @@ import {
   confirmDeleteDatabase,
   confirmDeleteField,
   confirmDeleteProject,
+  confirmDeleteRelation,
   confirmDeleteTable,
   store,
   submitDatabaseForm,
@@ -14,6 +15,7 @@ import {
   submitFieldForm,
   submitGroupForm,
   submitProjectForm,
+  submitRelationForm,
   submitTableEdit,
   submitTableForm,
 } from '../store';
@@ -35,6 +37,133 @@ const tableGroups = computed(() => {
   const db = store.project.data?.databases?.find((item) => item.id === modal.value?.databaseId);
   return db?.groups || [];
 });
+
+const relationTables = computed(() => {
+  if (!modal.value || modal.value.type !== 'relation-form') return [];
+  const db = store.project.data?.databases?.find(
+    (item) => item.id === modal.value.databaseId
+  );
+  if (!db) return [];
+  const tables = [];
+  for (const group of db.groups || []) {
+    for (const table of group.tables || []) tables.push(table);
+  }
+  return tables;
+});
+
+const relationGroups = computed(() => {
+  if (!modal.value || modal.value.type !== 'relation-form') return [];
+  const db = store.project.data?.databases?.find(
+    (item) => item.id === modal.value.databaseId
+  );
+  if (!db) return [];
+  return (db.groups || [])
+    .filter((group) => (group.tables || []).length > 0)
+    .map((group) => ({
+      id: group.id,
+      name: group.name,
+      tables: group.tables || [],
+    }));
+});
+
+const relationGroupOptions = computed(() =>
+  relationGroups.value.map((group) => ({
+    value: group.id,
+    label: `${group.name}（${group.tables.length} 张表）`,
+  }))
+);
+
+function relationTableOptionsForGroup(groupId) {
+  const group = relationGroups.value.find((item) => item.id === groupId);
+  return (group?.tables || []).map((table) => ({
+    value: table.key,
+    label:
+      table.name && table.name !== table.key
+        ? `${table.key} · ${table.name}`
+        : table.key,
+  }));
+}
+
+const relationSourceTables = computed(() =>
+  relationTableOptionsForGroup(modal.value?.sourceGroupId || '')
+);
+const relationTargetTables = computed(() =>
+  relationTableOptionsForGroup(modal.value?.targetGroupId || '')
+);
+
+function relationFieldOptions(tableKey) {
+  const table = relationTables.value.find((item) => item.key === tableKey);
+  return (table?.fields || []).map((field) => ({
+    value: field.key,
+    label:
+      field.name && field.name !== field.key
+        ? `${field.key} · ${field.name}`
+        : field.key,
+  }));
+}
+
+const relationSourceFields = computed(() =>
+  relationFieldOptions(modal.value?.sourceTable || '')
+);
+const relationTargetFields = computed(() =>
+  relationFieldOptions(modal.value?.targetTable || '')
+);
+const relationTypeOptions = computed(() => {
+  if (!modal.value || modal.value.type !== 'relation-form') return [];
+  const options = ['1:n', 'n:1', '1:1', 'n:m'].map((value) => ({
+    value,
+    label: value,
+  }));
+  const current = String(modal.value.relation || '').trim();
+  if (current && !options.some((option) => option.value === current)) {
+    options.unshift({ value: current, label: `${current}（当前）` });
+  }
+  return options;
+});
+
+function handleRelationSourceGroupChange(groupId) {
+  const m = store.modal;
+  if (!m || m.type !== 'relation-form') return;
+  m.sourceGroupId = groupId;
+  const group = relationGroups.value.find((item) => item.id === groupId);
+  const firstTable = group?.tables?.[0];
+  m.sourceTable = firstTable?.key || '';
+  m.sourceField = firstTable?.fields?.[0]?.key || '';
+  m.error = '';
+}
+
+function handleRelationTargetGroupChange(groupId) {
+  const m = store.modal;
+  if (!m || m.type !== 'relation-form') return;
+  m.targetGroupId = groupId;
+  const group = relationGroups.value.find((item) => item.id === groupId);
+  const firstTable = group?.tables?.[0];
+  m.targetTable = firstTable?.key || '';
+  m.targetField = firstTable?.fields?.[0]?.key || '';
+  m.error = '';
+}
+
+function handleRelationSourceTableChange(value) {
+  const m = store.modal;
+  if (!m || m.type !== 'relation-form') return;
+  m.sourceTable = value;
+  const options = relationFieldOptions(value);
+  if (!options.some((option) => option.value === m.sourceField)) {
+    m.sourceField = options[0]?.value || '';
+  }
+  m.error = '';
+}
+
+function handleRelationTargetTableChange(value) {
+  const m = store.modal;
+  if (!m || m.type !== 'relation-form') return;
+  m.targetTable = value;
+  const options = relationFieldOptions(value);
+  if (!options.some((option) => option.value === m.targetField)) {
+    m.targetField = options[0]?.value || '';
+  }
+  m.error = '';
+}
 
 const fieldTypeOptions = computed(() => {
   if (!modal.value || modal.value.type !== 'field-form') return [];
@@ -118,8 +247,8 @@ async function onDeleteDatabase() {
 }
 
 async function onDatabaseInfo() {
-  await submitDatabaseInfo(({ projectId, databaseId }) => {
-    if (route.params.pid === projectId && route.params.dbId !== databaseId) {
+  await submitDatabaseInfo(({ projectId, databaseId, mode }) => {
+    if (mode === 'edit' && route.params.pid === projectId && route.params.dbId !== databaseId) {
       router.push(dbUrl(projectId, databaseId));
     }
   });
@@ -154,6 +283,14 @@ async function onDeleteField() {
   await confirmDeleteField();
 }
 
+async function onRelationForm() {
+  await submitRelationForm();
+}
+
+async function onDeleteRelation() {
+  await confirmDeleteRelation();
+}
+
 async function onDeleteTable() {
   await confirmDeleteTable((m) => {
     if (route.params.tableKey === m.tableKey && route.params.dbId === m.databaseId) {
@@ -179,6 +316,8 @@ function submitActive() {
       return onTableEdit();
     case 'field-form':
       return onFieldForm();
+    case 'relation-form':
+      return onRelationForm();
     default:
       return undefined;
   }
@@ -194,7 +333,7 @@ function submitActive() {
     :mask-closable="!modal?.busy"
     :keyboard="!modal?.busy"
     :width="
-      modal?.type === 'field-form'
+      modal?.type === 'field-form' || modal?.type === 'relation-form'
         ? 660
         : modal?.type === 'database-info' ||
             modal?.type === 'table-form' ||
@@ -306,11 +445,15 @@ function submitActive() {
         </div>
       </template>
 
-      <!-- Edit full database info -->
+      <!-- Add / edit full database info -->
       <template v-else-if="modal.type === 'database-info'">
-        <h2 class="dbv-modal-title">编辑数据库信息</h2>
+        <h2 class="dbv-modal-title">{{ modal.mode === 'add' ? '新增数据库' : '编辑数据库信息' }}</h2>
         <p class="dbv-modal-desc">
-          修改数据库名称、引擎与连接信息。字段类型会按所选引擎重新映射；选择「逻辑模型」时不绑定真实连接。
+          {{
+            modal.mode === 'add'
+              ? '填写数据库名称、引擎与连接信息。字段类型会按所选引擎映射；选择「逻辑模型」时不绑定真实连接。'
+              : '修改数据库名称、引擎与连接信息。字段类型会按所选引擎重新映射；选择「逻辑模型」时不绑定真实连接。'
+          }}
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
           <div class="modal-form-grid">
@@ -376,7 +519,9 @@ function submitActive() {
           <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
           <div class="dbv-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
-            <a-button type="primary" :loading="modal.busy" @click="submitActive">保存</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'add' ? '添加数据库' : '保存' }}
+            </a-button>
           </div>
         </a-form>
       </template>
@@ -562,6 +707,125 @@ function submitActive() {
             </a-button>
           </div>
         </a-form>
+      </template>
+
+      <!-- Add / edit relation -->
+      <template v-else-if="modal.type === 'relation-form'">
+        <h2 class="dbv-modal-title">{{ modal.mode === 'edit' ? '编辑关联关系' : '新增关联关系' }}</h2>
+        <p class="dbv-modal-desc">
+          关联关系属于项目级结构，修改会同步影响项目下的所有数据库；原始 JSON 文件不会被修改。
+        </p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <div class="modal-form-grid">
+            <a-form-item label="关联类型" required>
+              <a-select
+                v-model:value="modal.relation"
+                :options="relationTypeOptions"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="关系图名称">
+              <a-input
+                v-model:value="modal.diagram"
+                maxlength="80"
+                placeholder="例如：默认关系图"
+                :disabled="modal.busy"
+                @input="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="源分组" required>
+              <a-select
+                v-model:value="modal.sourceGroupId"
+                :options="relationGroupOptions"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择源分组"
+                :disabled="modal.busy"
+                @change="handleRelationSourceGroupChange"
+              />
+            </a-form-item>
+            <a-form-item label="目标分组" required>
+              <a-select
+                v-model:value="modal.targetGroupId"
+                :options="relationGroupOptions"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择目标分组"
+                :disabled="modal.busy"
+                @change="handleRelationTargetGroupChange"
+              />
+            </a-form-item>
+            <a-form-item label="源表" required>
+              <a-select
+                v-model:value="modal.sourceTable"
+                :options="relationSourceTables"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择源表"
+                :disabled="modal.busy"
+                @change="handleRelationSourceTableChange"
+              />
+            </a-form-item>
+            <a-form-item label="目标表" required>
+              <a-select
+                v-model:value="modal.targetTable"
+                :options="relationTargetTables"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择目标表"
+                :disabled="modal.busy"
+                @change="handleRelationTargetTableChange"
+              />
+            </a-form-item>
+            <a-form-item label="源字段" required>
+              <a-select
+                v-model:value="modal.sourceField"
+                :options="relationSourceFields"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择源字段"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="目标字段" required>
+              <a-select
+                v-model:value="modal.targetField"
+                :options="relationTargetFields"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择目标字段"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+            </a-form-item>
+          </div>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
+          <div class="dbv-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'edit' ? '保存' : '新增关联' }}
+            </a-button>
+          </div>
+        </a-form>
+      </template>
+
+      <!-- Delete relation -->
+      <template v-else-if="modal.type === 'delete-relation'">
+        <h2 class="dbv-modal-title">删除关联关系？</h2>
+        <p class="dbv-modal-desc">
+          确定要删除关联关系「<strong>{{ modal.sourceTable }}.{{ modal.sourceField }}</strong>
+          → <strong>{{ modal.targetTable }}.{{ modal.targetField }}</strong>」<template v-if="modal.relationType">（{{ modal.relationType }}）</template>吗？该操作会同步影响项目下的所有数据库，原始 JSON 文件不会被修改。
+        </p>
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
+        <div class="dbv-modal-actions">
+          <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+          <a-button danger :loading="modal.busy" @click="onDeleteRelation">
+            <template #icon><DeleteOutlined /></template>
+            删除关联
+          </a-button>
+        </div>
       </template>
 
       <!-- Delete field -->
