@@ -36,13 +36,15 @@
   - `tests/fixtures/sample.pdma.json`：仅单元测试用样例，不在运行时加载。
   - `README.md`：使用说明、数据规则、API 文档。
 - 主要接口：
-  - `GET /api/projects`、`POST /api/projects/import?filename=...`、`GET/PATCH/DELETE /api/projects/{id}`
+  - `GET /api/projects`、`POST /api/projects`（首页新建空项目）、`POST /api/projects/import?filename=...`、`GET/PATCH/DELETE /api/projects/{id}`
   - `POST /api/projects/{id}/databases`、`PATCH/DELETE /api/projects/{id}/databases/{dbId}`
   - `PATCH /api/projects/{id}/databases/{dbId}/info`（完整数据库信息）
+  - `POST /api/projects/{id}/groups`（新建项目级分组）
   - `POST /api/projects/{id}/tables`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}`
   - `POST /api/projects/{id}/tables/{tableKey}/fields`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}`
+  - `GET /api/projects/{id}/export`（导出与导入同结构的完整模型 JSON，前端按 `项目名_yyyyMMddHHmmss.json` 下载）
   - `GET /api/health`
-- 当前测试：23 个 Rust 单元测试通过，clippy / fmt 干净，`npm run build` 通过；浏览器端到端脚本在临时目录运行过（未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
+- 当前测试：26 个 Rust 单元测试通过，clippy / fmt 干净，`npm run build` 通过；浏览器端到端脚本在临时目录运行过（未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
 
 ## 4. 已确认结论
 
@@ -50,7 +52,7 @@
 - 每个 JSON 对应一个项目；内容完全相同的文件会跳过重复导入；支持多选一次导入多个文件。
 - 首页不显示任何模型版本，项目卡片显示来源 JSON 文件名；项目概览页与数据库详情页不显示 JSON 文件名、模型版本。
 - 项目名称必填（≤80 字符），描述可选（≤300 字符）；行内编辑，`Enter` 保存、`Esc` 取消；保存后同步首页、面包屑、侧栏和数据库概览。
-- 项目概览的数据库操作只改数据库名称；新增数据库默认是「逻辑模型」；允许删除到 0 个数据库。
+- 项目概览的数据库操作只改数据库名称；新增数据库默认是「逻辑模型」；项目尚无任何分组时，新增数据库会自动创建「默认分组」；允许删除到 0 个数据库。
 - 数据库详情页「编辑数据库信息」支持引擎：MySQL、GBase 8s、Oracle、PostgreSQL、SQL Server、达梦 DM、GaussDB、KingbaseES、SQLite、逻辑模型；切换引擎自动填默认驱动并重映射数据域字段类型；逻辑模型会清空连接信息。
 - 表与字段属于**项目级结构**，同一项目的所有数据库共享同一套表结构；删除表会过滤相关关联关系；新建表初始 0 字段 / 0 索引；删除原始表后可用同名重建为空表；表名 / 显示名称 / 分组及字段均可在表详情页编辑（含原始表与新建表）；仅修改中文名称或约束时数据域字段保留按引擎类型映射，修改数据类型后保存为显式类型；重命名会同步映射索引字段与关联关系字段。
 - 原始 JSON 的 `dbConn` 只决定首次导入时的初始数据库列表；之后的数据库与表结构变更均由 `index.json` 中的 `databases`、`schema.deletedTables`、`schema.addedTables` 覆盖。
@@ -58,7 +60,7 @@
 
 ## 5. 待解决的问题 / 已知限制
 
-- 字段与表信息可编辑，但**仍不支持编辑索引、关联关系**，也不支持删除 / 重命名分组或新增分组；新建表仍需先创建再逐个添加字段。
+- 字段与表信息可编辑，支持新建分组，但**仍不支持编辑索引、关联关系**，也不支持删除 / 重命名分组；新建表仍需先创建再逐个添加字段。
 - 表增删是项目级共享的；如果产品后续要求“每个数据库独立表结构”，需要重构覆盖模型与 UI 文案。
 - 如果某个项目的原始数据类型映射缺少所选引擎的映射 ID，数据域继承字段会退回逻辑类型名（显式声明的字段类型不受影响）。
 - 数据库信息编辑只改模型配置，不会连接真实数据库验证主机 / 端口 / 驱动是否可用（产品定位为本地结构浏览器）。

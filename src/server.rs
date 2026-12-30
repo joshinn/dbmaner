@@ -48,7 +48,7 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/app.css", get(styles))
         .route("/assets/app.js", get(script))
         .route("/api/health", get(health))
-        .route("/api/projects", get(list_projects))
+        .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/import", post(import_project))
         .route(
             "/api/projects/{id}",
@@ -56,6 +56,7 @@ pub fn router(state: AppState) -> Router {
                 .patch(update_project)
                 .delete(delete_project),
         )
+        .route("/api/projects/{id}/export", get(export_project))
         .route("/api/projects/{id}/databases", post(create_database))
         .route(
             "/api/projects/{id}/databases/{db_id}",
@@ -65,6 +66,7 @@ pub fn router(state: AppState) -> Router {
             "/api/projects/{id}/databases/{db_id}/info",
             axum::routing::patch(update_database_info),
         )
+        .route("/api/projects/{id}/groups", post(create_group))
         .route("/api/projects/{id}/tables", post(create_table))
         .route(
             "/api/projects/{id}/tables/{table_key}",
@@ -174,6 +176,69 @@ async fn get_project(State(state): State<AppState>, Path(id): Path<String>) -> R
             format!("未找到项目「{id}」，它可能已被移除。"),
         ),
     }
+}
+
+async fn export_project(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.store.export_project(&id) {
+        Ok(Some(body)) => {
+            let mut response = Response::new(Body::from(body));
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            response
+        }
+        Ok(None) => json_error(
+            StatusCode::NOT_FOUND,
+            format!("未找到项目「{id}」，它可能已被移除。"),
+        ),
+        Err(message) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("导出失败：{message}"),
+        ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CreateProjectRequest {
+    name: String,
+    description: Option<String>,
+    describe: Option<String>,
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    payload: Result<Json<CreateProjectRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let description = payload.description.or(payload.describe).unwrap_or_default();
+    match state.store.create_project(&payload.name, &description) {
+        Ok(view) => {
+            json_no_store_with_status(StatusCode::CREATED, json!({ "project": view.summary() }))
+        }
+        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+fn json_no_store_with_status(status: StatusCode, value: Value) -> Response {
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(value),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -464,6 +529,26 @@ fn table_error_response(error: TableEditError) -> Response {
         | TableEditError::FieldNotFound => json_error(StatusCode::NOT_FOUND, message),
         TableEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
         TableEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateGroupRequest {
+    #[serde(default)]
+    name: String,
+}
+
+async fn create_group(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<CreateGroupRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    match state.store.add_group(&project_id, &payload.name) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
     }
 }
 

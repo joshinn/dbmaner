@@ -12,6 +12,8 @@ import {
   submitDatabaseForm,
   submitDatabaseInfo,
   submitFieldForm,
+  submitGroupForm,
+  submitProjectForm,
   submitTableEdit,
   submitTableForm,
 } from '../store';
@@ -88,6 +90,14 @@ async function onDeleteProject() {
   });
 }
 
+async function onProjectForm() {
+  await submitProjectForm();
+}
+
+async function onGroupForm() {
+  await submitGroupForm();
+}
+
 async function onDatabaseForm() {
   await submitDatabaseForm(({ isEdit, projectId }) => {
     if (route.name !== 'project' && route.params.pid === projectId) {
@@ -155,6 +165,10 @@ async function onDeleteTable() {
 function submitActive() {
   if (!modal.value || modal.value.busy) return;
   switch (modal.value.type) {
+    case 'project-form':
+      return onProjectForm();
+    case 'group-form':
+      return onGroupForm();
     case 'database-form':
       return onDatabaseForm();
     case 'database-info':
@@ -184,7 +198,8 @@ function submitActive() {
         ? 660
         : modal?.type === 'database-info' ||
             modal?.type === 'table-form' ||
-            modal?.type === 'table-edit'
+            modal?.type === 'table-edit' ||
+            modal?.type === 'project-form'
           ? 580
           : 460
     "
@@ -193,8 +208,43 @@ function submitActive() {
     @cancel="closeModal"
   >
     <div v-if="modal" class="dbv-modal">
+      <!-- Create project -->
+      <template v-if="modal.type === 'project-form'">
+        <h2 class="dbv-modal-title">新建项目</h2>
+        <p class="dbv-modal-desc">
+          输入项目名称和 describe（项目描述）。创建后可在项目概览中添加数据库和数据表，也可以随时导出为 JSON 文件。
+        </p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <a-form-item label="项目名称" required>
+            <a-input
+              v-model:value="modal.name"
+              autofocus
+              maxlength="80"
+              placeholder="输入项目名称"
+              :disabled="modal.busy"
+              @input="clearError"
+            />
+          </a-form-item>
+          <a-form-item label="项目描述（describe）">
+            <a-input
+              v-model:value="modal.description"
+              maxlength="300"
+              placeholder="可选：简要描述这个项目"
+              :disabled="modal.busy"
+              @input="clearError"
+            />
+            <div class="modal-hint">最多 300 个字符。</div>
+          </a-form-item>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
+          <div class="dbv-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">创建项目</a-button>
+          </div>
+        </a-form>
+      </template>
+
       <!-- Remove project -->
-      <template v-if="modal.type === 'delete-project'">
+      <template v-else-if="modal.type === 'delete-project'">
         <h2 class="dbv-modal-title">移除项目？</h2>
         <p class="dbv-modal-desc">
           确定要从本地项目库移除「<strong>{{ modal.projectName }}</strong>」吗？该项目的模型文件与导入记录将被删除，此操作无法撤销。
@@ -528,6 +578,32 @@ function submitActive() {
             删除字段
           </a-button>
         </div>
+      </template>
+
+      <!-- Create group -->
+      <template v-else-if="modal.type === 'group-form'">
+        <h2 class="dbv-modal-title">新建分组</h2>
+        <p class="dbv-modal-desc">
+          新分组会加入当前项目的所有数据库，可在编辑或新建数据表时选择该分组；原始 JSON 文件不会被修改。
+        </p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <a-form-item label="分组名称" required>
+            <a-input
+              v-model:value="modal.name"
+              autofocus
+              maxlength="80"
+              placeholder="例如：巡检业务"
+              :disabled="modal.busy"
+              @input="clearError"
+            />
+            <div class="modal-hint">必填，最长 80 个字符，同一项目内分组名称不能重复。</div>
+          </a-form-item>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
+          <div class="dbv-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">创建分组</a-button>
+          </div>
+        </a-form>
       </template>
 
       <!-- Delete table -->

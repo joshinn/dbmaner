@@ -8,6 +8,7 @@ import {
   ClockCircleOutlined,
   DatabaseOutlined,
   DeleteOutlined,
+  DownloadOutlined,
   EditOutlined,
   PlusOutlined,
   ReloadOutlined,
@@ -25,6 +26,8 @@ import {
   store,
   submitRename,
 } from '../store';
+import { apiDownload, errorMessage } from '../api';
+import { toastError, toastSuccess } from '../toast';
 import { dbUrl, formatCount, formatDate, formatTimestamp } from '../utils';
 
 const route = useRoute();
@@ -36,6 +39,7 @@ const payload = computed(() => store.project.data);
 const project = computed(() => payload.value?.project || null);
 const databases = computed(() => payload.value?.databases || []);
 const editing = computed(() => Boolean(store.rename && store.rename.projectId === pid.value));
+const exporting = ref(false);
 
 const stats = computed(() => [
   { icon: 'server', value: databases.value.length, label: '数据库' },
@@ -80,6 +84,47 @@ function endpointText(db) {
     return `${db.host}${db.port != null ? `:${db.port}` : ''}${db.database ? ` / ${db.database}` : ''}`;
   }
   return db.engineKey === 'generic' ? '逻辑数据库 · 未绑定连接' : '未配置连接地址';
+}
+
+function exportTimestamp(date) {
+  return [
+    date.getFullYear(),
+    String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0'),
+    String(date.getHours()).padStart(2, '0'),
+    String(date.getMinutes()).padStart(2, '0'),
+    String(date.getSeconds()).padStart(2, '0'),
+  ].join('');
+}
+
+function exportFileName(name) {
+  const safe = String(name || '项目')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  return `${safe || '项目'}_${exportTimestamp(new Date())}.json`;
+}
+
+async function exportProject() {
+  if (!project.value || exporting.value) return;
+  exporting.value = true;
+  try {
+    const blob = await apiDownload(`/api/projects/${encodeURIComponent(project.value.id)}/export`);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const filename = exportFileName(project.value.name);
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toastSuccess(`已导出 ${filename}`);
+  } catch (error) {
+    toastError(errorMessage(error, '导出失败，请稍后重试。'));
+  } finally {
+    exporting.value = false;
+  }
 }
 
 function onDatabaseDeleted(targetPid) {
@@ -182,6 +227,10 @@ function onDatabaseDeleted(targetPid) {
               </div>
             </div>
             <div class="project-head-actions">
+              <a-button :loading="exporting" @click="exportProject">
+                <template #icon><DownloadOutlined /></template>
+                导出
+              </a-button>
               <a-button danger type="text" @click="openDeleteProjectModal(project.id, project.name)">
                 <template #icon><DeleteOutlined /></template>
                 移除项目

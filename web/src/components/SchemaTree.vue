@@ -8,6 +8,7 @@ import {
   CloseOutlined,
   DatabaseOutlined,
   DeleteOutlined,
+  FolderAddOutlined,
   FolderOutlined,
   PlusOutlined,
   SearchOutlined,
@@ -24,7 +25,7 @@ const props = defineProps({
   drawer: { type: Boolean, default: false },
 });
 
-const emit = defineEmits(['add-table', 'delete-table', 'close']);
+const emit = defineEmits(['add-table', 'add-group', 'delete-table', 'close']);
 const router = useRouter();
 const searchInput = ref(null);
 
@@ -141,17 +142,29 @@ function openTable(tableKey) {
       </div>
       <div class="tree">
         <div class="tree-root">
-          <button type="button" class="tree-row tree-root-row" :aria-expanded="!rootCollapsed" @click="toggleRoot">
-            <RightOutlined class="tree-chevron" :class="{ 'is-open': !rootCollapsed }" />
-            <span class="tree-root-icon"><DatabaseOutlined /></span>
-            <span class="tree-root-text">
-              <span class="tree-root-name">{{ db.name }}</span>
-              <span class="tree-root-meta">
-                {{ searching ? `筛选出 ${shownCount} / ${db.tableCount} 张表` : `数据库 · 共 ${db.tableCount} 张表` }}
+          <div class="tree-root-item">
+            <button type="button" class="tree-row tree-root-row" :aria-expanded="!rootCollapsed" @click="toggleRoot">
+              <RightOutlined class="tree-chevron" :class="{ 'is-open': !rootCollapsed }" />
+              <span class="tree-root-icon"><DatabaseOutlined /></span>
+              <span class="tree-root-text">
+                <span class="tree-root-name">{{ db.name }}</span>
+                <span class="tree-root-meta">
+                  {{ searching ? `筛选出 ${shownCount} / ${db.tableCount} 张表` : `数据库 · 共 ${db.tableCount} 张表` }}
+                </span>
               </span>
-            </span>
-            <span class="tree-group-count">{{ shownCount }}</span>
-          </button>
+              <span class="tree-group-count">{{ shownCount }}</span>
+            </button>
+            <a-tooltip title="新建分组">
+              <button
+                type="button"
+                class="tree-root-add-group"
+                aria-label="新建分组"
+                @click="emit('add-group')"
+              >
+                <FolderAddOutlined />
+              </button>
+            </a-tooltip>
+          </div>
 
           <div v-if="!rootCollapsed" class="tree-children">
             <template v-if="groups.length">

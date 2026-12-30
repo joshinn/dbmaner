@@ -71,6 +71,23 @@ export async function apiJson(method, url, payload) {
   return body;
 }
 
+export async function apiDownload(url) {
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+  } catch (_error) {
+    throw connectionError();
+  }
+  if (!response.ok) {
+    const body = await parseBody(response);
+    throw errorFrom(response, body);
+  }
+  return response.blob();
+}
+
 export async function apiUploadProject(file) {
   const name = file && file.name ? file.name : '未命名项目.json';
   let response;

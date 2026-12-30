@@ -194,6 +194,111 @@ export function openDeleteProjectModal(projectId, projectName) {
   };
 }
 
+export function openGroupFormModal(projectId) {
+  if (!projectId) return;
+  store.modal = {
+    type: 'group-form',
+    projectId,
+    name: '',
+    busy: false,
+    error: '',
+  };
+}
+
+export async function submitGroupForm(onDone) {
+  const modal = store.modal;
+  if (!modal || modal.type !== 'group-form' || modal.busy) return;
+  const { projectId } = modal;
+  const name = String(modal.name == null ? '' : modal.name).trim();
+  if (!name) {
+    store.modal = { ...modal, error: '分组名称不能为空。' };
+    return;
+  }
+  if (charLength(name) > 80) {
+    store.modal = { ...modal, error: '分组名称不能超过 80 个字符。' };
+    return;
+  }
+
+  const existingIds = new Set();
+  for (const db of store.project.data?.databases || []) {
+    for (const group of db.groups || []) existingIds.add(group.id);
+  }
+
+  store.modal = { ...modal, busy: true, error: '' };
+  try {
+    const data = await apiJson(
+      'POST',
+      `/api/projects/${encodeURIComponent(projectId)}/groups`,
+      { name }
+    );
+    store.modal = null;
+    applyProjectPayload(data);
+    for (const db of store.project.data?.databases || []) {
+      for (const group of db.groups || []) {
+        if (!existingIds.has(group.id)) store.ui.collapsedGroups.delete(group.id);
+      }
+    }
+    toastSuccess(`已创建分组「${name}」`);
+    if (onDone) onDone({ projectId, name });
+  } catch (error) {
+    store.modal = {
+      ...modal,
+      busy: false,
+      error: errorMessage(error, '创建失败，请稍后重试。'),
+    };
+  }
+}
+
+export function openProjectFormModal() {
+  store.modal = {
+    type: 'project-form',
+    name: '',
+    description: '',
+    busy: false,
+    error: '',
+  };
+}
+
+export async function submitProjectForm(onDone) {
+  const modal = store.modal;
+  if (!modal || modal.type !== 'project-form' || modal.busy) return;
+  const name = String(modal.name == null ? '' : modal.name).trim();
+  const description = String(modal.description == null ? '' : modal.description).trim();
+  if (!name) {
+    store.modal = { ...modal, error: '项目名称不能为空。' };
+    return;
+  }
+  if (charLength(name) > 80) {
+    store.modal = { ...modal, error: '项目名称不能超过 80 个字符。' };
+    return;
+  }
+  if (charLength(description) > 300) {
+    store.modal = { ...modal, error: '项目描述不能超过 300 个字符。' };
+    return;
+  }
+
+  store.modal = { ...modal, busy: true, error: '' };
+  try {
+    const data = await apiJson('POST', '/api/projects', { name, description });
+    const summary = data?.project || null;
+    store.modal = null;
+    if (summary && summary.id) {
+      const existing = (store.home.projects || []).filter((project) => project.id !== summary.id);
+      store.home = { status: 'ready', projects: [summary, ...existing], error: '' };
+    } else {
+      await loadHome();
+    }
+    toastSuccess(`已创建项目「${name}」`);
+    if (onDone) onDone({ project: summary });
+  } catch (error) {
+    store.modal = {
+      ...modal,
+      busy: false,
+      error: errorMessage(error, '创建失败，请稍后重试。'),
+    };
+  }
+}
+
 export function openDatabaseFormModal(mode, projectId, databaseId, value) {
   if (!projectId) return;
   store.modal = {

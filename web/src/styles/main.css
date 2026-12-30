@@ -135,6 +135,7 @@ code, kbd { font-family: var(--font-mono); }
 
 .home-page { padding: 38px 0 30px; }
 .home-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 30px; }
+.home-head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .eyebrow {
   display: inline-flex;
   align-items: center;
@@ -272,6 +273,7 @@ code, kbd { font-family: var(--font-mono); }
 .page-kicker .kicker-cn { color: var(--muted); letter-spacing: 0.04em; font-weight: 600; }
 
 .overview-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 22px; }
+.project-head-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex: 0 0 auto; }
 .overview-title-wrap { display: flex; align-items: center; gap: 14px; }
 .engine-mark {
   width: 48px; height: 48px; border-radius: 13px;
@@ -447,7 +449,15 @@ code, kbd { font-family: var(--font-mono); }
 }
 button.tree-row { border: 0; background: none; cursor: pointer; }
 .tree-row:hover { background: var(--surface-soft); }
-.tree-root-row { font-weight: 600; }
+.tree-root-item { display: flex; align-items: center; gap: 2px; }
+.tree-root-row { flex: 1 1 auto; min-width: 0; font-weight: 600; }
+.tree-root-add-group {
+  appearance: none; -webkit-appearance: none;
+  flex: 0 0 auto; width: 26px; height: 26px; padding: 0;
+  border: 0; border-radius: 6px; background: transparent; box-shadow: none;
+  display: grid; place-items: center; color: var(--muted); cursor: pointer;
+}
+.tree-root-add-group:hover { background: var(--accent-soft); color: var(--accent); }
 .tree-root-icon { color: var(--accent); display: inline-flex; }
 .tree-root-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; line-height: 1.3; }
 .tree-root-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

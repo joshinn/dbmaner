@@ -10,13 +10,20 @@ import {
   DeleteOutlined,
   FileTextOutlined,
   FolderOutlined,
+  PlusOutlined,
   ReloadOutlined,
   TableOutlined,
   AlertOutlined,
 } from '@ant-design/icons-vue';
 import AppHeader from '../components/AppHeader.vue';
 import ImportBanner from '../components/ImportBanner.vue';
-import { importFiles, loadHome, openDeleteProjectModal, store } from '../store';
+import {
+  importFiles,
+  loadHome,
+  openDeleteProjectModal,
+  openProjectFormModal,
+  store,
+} from '../store';
 import { dbUrl, formatCount, formatTimestamp, projectUrl } from '../utils';
 
 const fileInput = ref(null);
@@ -63,6 +70,10 @@ function onFilesChange(event) {
           </p>
         </div>
         <div class="home-head-actions">
+          <a-button size="large" @click="openProjectFormModal">
+            <template #icon><PlusOutlined /></template>
+            新建项目
+          </a-button>
           <a-button type="primary" size="large" :loading="importing" @click="triggerImport">
             <template #icon><CloudUploadOutlined v-if="!importing" /></template>
             {{ importing ? '正在导入…' : '导入 JSON' }}

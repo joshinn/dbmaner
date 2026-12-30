@@ -5,7 +5,7 @@
 //! credentials never leave the process.
 
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 // ---------------------------------------------------------------------------
@@ -227,6 +227,15 @@ pub struct SchemaOverrides {
     pub added_tables: Vec<AddedTableSpec>,
     /// Edits applied to tables from the original JSON (rename, move, fields).
     pub table_overrides: Vec<TableOverrideSpec>,
+    /// Groups created in DBV.
+    pub added_groups: Vec<AddedGroupSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AddedGroupSpec {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -297,6 +306,7 @@ impl SchemaOverrides {
         self.deleted_tables.is_empty()
             && self.added_tables.is_empty()
             && self.table_overrides.is_empty()
+            && self.added_groups.is_empty()
     }
 }
 
@@ -646,6 +656,14 @@ pub fn build_model_with_overrides(
     if !value.is_object() {
         return Err("JSON 根节点必须是一个对象（包含项目与数据表的模型文件）。".to_string());
     }
+    let explicit_empty_connections = value
+        .get("dbConn")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && value
+            .get("dbConns")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty);
     let raw: RawModel = serde_json::from_value(value)
         .map_err(|err| format!("JSON 结构不符合模型文件格式：{err}"))?;
 
@@ -658,6 +676,26 @@ pub fn build_model_with_overrides(
 
     let mut group_plans = build_group_plans(&raw);
     let effective_overrides = schema_overrides.cloned().unwrap_or_default();
+    {
+        let mut used_group_ids: HashSet<String> =
+            group_plans.iter().map(|group| group.id.clone()).collect();
+        for (index, added) in effective_overrides.added_groups.iter().enumerate() {
+            let name = trimmed(&added.name);
+            if name.is_empty() {
+                continue;
+            }
+            let id = unique_id(
+                &added.id,
+                || format!("group-added-{}", index + 1),
+                &mut used_group_ids,
+            );
+            group_plans.push(GroupPlan {
+                id,
+                name,
+                entity_indices: Vec::new(),
+            });
+        }
+    }
     let deleted_keys: HashSet<String> = effective_overrides
         .deleted_tables
         .iter()
@@ -788,6 +826,7 @@ pub fn build_model_with_overrides(
 
     let specs: Vec<DatabaseSpec> = match database_specs {
         Some(specs) => specs.to_vec(),
+        None if explicit_empty_connections => Vec::new(),
         None => default_database_specs(&raw),
     };
 
@@ -1106,6 +1145,548 @@ fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
     }
 }
 
+/// Build a downloadable model document in the same JSON shape as the
+/// originally imported file, with all DBV edits merged in.  JDBC credentials
+/// are intentionally stripped from exported connection properties.
+pub fn export_model_json(
+    source: &str,
+    project_name: &str,
+    project_description: &str,
+    database_specs: &[DatabaseSpec],
+    schema_overrides: &SchemaOverrides,
+) -> Result<String, String> {
+    let mut root: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))
+        .map_err(|err| format!("JSON 格式不正确：{err}"))?;
+    let Some(root_obj) = root.as_object_mut() else {
+        return Err("JSON 根节点必须是一个对象（包含项目与数据表的模型文件）。".to_string());
+    };
+    root_obj.insert(
+        "name".to_string(),
+        Value::String(project_name.trim().to_string()),
+    );
+    root_obj.insert(
+        "describe".to_string(),
+        Value::String(project_description.trim().to_string()),
+    );
+    apply_database_overrides(root_obj, database_specs)?;
+    apply_schema_overrides(root_obj, schema_overrides);
+    serde_json::to_string_pretty(&root).map_err(|err| err.to_string())
+}
+
+fn value_str<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {
+    map.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn ensure_array_mut<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Vec<Value> {
+    if !map.get(key).is_some_and(Value::is_array) {
+        map.insert(key.to_string(), Value::Array(Vec::new()));
+    }
+    map.get_mut(key)
+        .and_then(Value::as_array_mut)
+        .expect("array field was just ensured")
+}
+
+fn database_support_key(spec: &DatabaseSpec) -> String {
+    let mapped = match spec.engine_key.trim().to_ascii_lowercase().as_str() {
+        "mysql" => "MYSQL",
+        "gbase" => "GBase",
+        "oracle" => "ORACLE",
+        "postgresql" => "PostgreSQL",
+        "sqlserver" => "SQLServer",
+        "dm" => "DM",
+        "gaussdb" => "GaussDB",
+        "kingbase" => "Kingbase",
+        "sqlite" => "SQLite",
+        "generic" => "GENERIC",
+        "db2" | "ibm db2" => "DB2",
+        "maxcompute" => "MaxCompute",
+        "hive" => "Hive",
+        "doris" => "Doris",
+        _ => "",
+    };
+    if !mapped.is_empty() {
+        return mapped.to_string();
+    }
+    let label = spec.engine.trim();
+    if !label.is_empty() {
+        label.to_string()
+    } else {
+        spec.engine_key.trim().to_string()
+    }
+}
+
+fn ensure_type_support_id(root: &mut Map<String, Value>, support_key: &str) -> String {
+    let key = support_key.trim();
+    if !root.get("profile").is_some_and(Value::is_object) {
+        root.insert("profile".to_string(), Value::Object(Map::new()));
+    }
+    let Some(profile) = root.get_mut("profile").and_then(Value::as_object_mut) else {
+        return String::new();
+    };
+    let supports = ensure_array_mut(profile, "dataTypeSupports");
+    for entry in supports.iter() {
+        if let Some(obj) = entry.as_object() {
+            if value_str(obj, "defKey").trim().eq_ignore_ascii_case(key)
+                && !value_str(obj, "id").trim().is_empty()
+            {
+                return value_str(obj, "id").trim().to_string();
+            }
+        }
+    }
+
+    let used_ids: HashSet<String> = supports
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|obj| value_str(obj, "id").trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let slug: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let base = format!(
+        "dbv-type-{}",
+        if slug.is_empty() {
+            "custom".to_string()
+        } else {
+            slug
+        }
+    );
+    let mut new_id = base.clone();
+    let mut suffix = 2;
+    while used_ids.contains(&new_id) {
+        new_id = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+
+    if let Some(entry) = supports
+        .iter_mut()
+        .filter_map(Value::as_object_mut)
+        .find(|obj| {
+            value_str(obj, "defKey").trim().eq_ignore_ascii_case(key)
+                && value_str(obj, "id").trim().is_empty()
+        })
+    {
+        entry.insert("id".to_string(), Value::String(new_id.clone()));
+    } else {
+        supports.push(json!({ "defKey": key, "id": new_id }));
+    }
+    new_id
+}
+
+fn build_database_url(spec: &DatabaseSpec) -> String {
+    if spec.engine_key.trim().eq_ignore_ascii_case("generic")
+        && spec.host.trim().is_empty()
+        && spec.database.trim().is_empty()
+    {
+        return String::new();
+    }
+    let host = spec.host.trim();
+    let database = spec.database.trim();
+    if host.is_empty() && database.is_empty() {
+        return String::new();
+    }
+    let key = spec.engine_key.trim().to_ascii_lowercase();
+    let scheme = if key.is_empty() {
+        "db".to_string()
+    } else {
+        key
+    };
+    let authority = match spec.port {
+        Some(port) if !host.is_empty() => format!("{host}:{port}"),
+        Some(port) => format!(":{port}"),
+        None => host.to_string(),
+    };
+    format!("jdbc:{scheme}://{authority}/{database}")
+}
+
+fn apply_database_overrides(
+    root: &mut Map<String, Value>,
+    specs: &[DatabaseSpec],
+) -> Result<(), String> {
+    if specs.is_empty() {
+        root.insert("dbConn".to_string(), Value::Array(Vec::new()));
+        root.insert("dbConns".to_string(), Value::Array(Vec::new()));
+        return Ok(());
+    }
+
+    let use_db_conns = root
+        .get("dbConns")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
+        && !root
+            .get("dbConn")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
+    let primary = if use_db_conns { "dbConns" } else { "dbConn" };
+    let secondary = if use_db_conns { "dbConn" } else { "dbConns" };
+
+    let mut entries = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let support_key = database_support_key(spec);
+        let type_id = ensure_type_support_id(root, &support_key);
+        let mut properties = Map::new();
+        if !spec.driver.trim().is_empty() {
+            properties.insert(
+                "driver_class_name".to_string(),
+                Value::String(spec.driver.trim().to_string()),
+            );
+        }
+        let url = build_database_url(spec);
+        if !url.is_empty() {
+            properties.insert("url".to_string(), Value::String(url));
+        }
+        let mut entry = Map::new();
+        entry.insert("defKey".to_string(), Value::String(spec.id.clone()));
+        entry.insert("defName".to_string(), Value::String(spec.name.clone()));
+        entry.insert("type".to_string(), Value::String(type_id));
+        entry.insert("properties".to_string(), Value::Object(properties));
+        entries.push(Value::Object(entry));
+    }
+    root.insert(primary.to_string(), Value::Array(entries));
+    if root.contains_key(secondary) {
+        root.insert(secondary.to_string(), Value::Array(Vec::new()));
+    }
+    Ok(())
+}
+
+fn raw_entity_key(entity: &Map<String, Value>, index: usize) -> String {
+    let def_key = value_str(entity, "defKey").trim();
+    if !def_key.is_empty() {
+        return def_key.to_string();
+    }
+    let id = value_str(entity, "id").trim();
+    if !id.is_empty() {
+        return id.to_string();
+    }
+    format!("table_{}", index + 1)
+}
+
+fn export_added_field(field: &AddedFieldSpec) -> Value {
+    let mut map = Map::new();
+    map.insert("id".to_string(), Value::String(field.id.clone()));
+    map.insert("defKey".to_string(), Value::String(field.key.clone()));
+    map.insert("defName".to_string(), Value::String(field.name.clone()));
+    map.insert("comment".to_string(), Value::String(field.comment.clone()));
+    map.insert("domain".to_string(), Value::String(String::new()));
+    map.insert("type".to_string(), Value::String(field.data_type.clone()));
+    map.insert("len".to_string(), Value::String(field.length.clone()));
+    map.insert("scale".to_string(), Value::String(field.scale.clone()));
+    map.insert("primaryKey".to_string(), Value::Bool(field.primary_key));
+    map.insert("notNull".to_string(), Value::Bool(field.not_null));
+    map.insert(
+        "autoIncrement".to_string(),
+        Value::Bool(field.auto_increment),
+    );
+    map.insert(
+        "defaultValue".to_string(),
+        Value::String(field.default_value.clone()),
+    );
+    map.insert("hideInGraph".to_string(), Value::Bool(false));
+    map.insert("refDict".to_string(), Value::String(String::new()));
+    map.insert("extProps".to_string(), Value::Object(Map::new()));
+    Value::Object(map)
+}
+
+fn apply_field_override_to_value(field: &mut Map<String, Value>, spec: &FieldOverrideSpec) {
+    let key = spec.key.trim();
+    if !key.is_empty() {
+        field.insert("defKey".to_string(), Value::String(key.to_string()));
+    }
+    field.insert(
+        "defName".to_string(),
+        Value::String(spec.name.trim().to_string()),
+    );
+    field.insert(
+        "comment".to_string(),
+        Value::String(spec.comment.trim().to_string()),
+    );
+    field.insert("primaryKey".to_string(), Value::Bool(spec.primary_key));
+    field.insert("notNull".to_string(), Value::Bool(spec.not_null));
+    field.insert(
+        "autoIncrement".to_string(),
+        Value::Bool(spec.auto_increment),
+    );
+    field.insert(
+        "defaultValue".to_string(),
+        Value::String(spec.default_value.trim().to_string()),
+    );
+    if let Some(data_type) = &spec.data_type {
+        field.insert(
+            "type".to_string(),
+            Value::String(data_type.trim().to_string()),
+        );
+    }
+    if let Some(length) = &spec.length {
+        field.insert("len".to_string(), Value::String(length.trim().to_string()));
+    }
+    if let Some(scale) = &spec.scale {
+        field.insert("scale".to_string(), Value::String(scale.trim().to_string()));
+    }
+}
+
+fn export_added_table(spec: &AddedTableSpec) -> Value {
+    let fields: Vec<Value> = spec
+        .fields
+        .iter()
+        .filter(|field| !field.key.trim().is_empty())
+        .map(export_added_field)
+        .collect();
+    let mut map = Map::new();
+    map.insert("id".to_string(), Value::String(spec.id.clone()));
+    map.insert(
+        "defKey".to_string(),
+        Value::String(spec.key.trim().to_string()),
+    );
+    map.insert(
+        "defName".to_string(),
+        Value::String(spec.name.trim().to_string()),
+    );
+    map.insert(
+        "comment".to_string(),
+        Value::String(spec.comment.trim().to_string()),
+    );
+    map.insert("properties".to_string(), Value::Object(Map::new()));
+    map.insert("env".to_string(), Value::Object(Map::new()));
+    map.insert("fields".to_string(), Value::Array(fields));
+    map.insert("indexes".to_string(), Value::Array(Vec::new()));
+    map.insert("correlations".to_string(), Value::Array(Vec::new()));
+    map.insert("notes".to_string(), Value::Object(Map::new()));
+    Value::Object(map)
+}
+
+fn apply_table_override_to_entity(entity: &mut Map<String, Value>, spec: &TableOverrideSpec) {
+    if let Some(key) = spec
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        entity.insert("defKey".to_string(), Value::String(key.to_string()));
+    }
+    if let Some(name) = spec.name.as_deref() {
+        entity.insert(
+            "defName".to_string(),
+            Value::String(name.trim().to_string()),
+        );
+    }
+
+    let deleted_fields: HashSet<&str> = spec
+        .deleted_fields
+        .iter()
+        .map(|key| key.trim())
+        .filter(|key| !key.is_empty())
+        .collect();
+    let fields = ensure_array_mut(entity, "fields");
+    fields.retain(|value| {
+        value
+            .as_object()
+            .map(|obj| !deleted_fields.contains(value_str(obj, "defKey").trim()))
+            .unwrap_or(true)
+    });
+    for field in fields.iter_mut() {
+        let Some(field_obj) = field.as_object() else {
+            continue;
+        };
+        let raw_field_key = value_str(field_obj, "defKey").trim().to_string();
+        if let Some(field_spec) = spec
+            .field_overrides
+            .iter()
+            .find(|item| item.original_key.trim() == raw_field_key)
+        {
+            if let Some(field_obj) = field.as_object_mut() {
+                apply_field_override_to_value(field_obj, field_spec);
+            }
+        }
+    }
+    for added in &spec.added_fields {
+        if !added.key.trim().is_empty() {
+            fields.push(export_added_field(added));
+        }
+    }
+}
+
+fn compute_raw_group_maps(
+    root: &Map<String, Value>,
+) -> (HashMap<String, usize>, HashMap<String, String>) {
+    let entity_ids: HashSet<String> = root
+        .get("entities")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|obj| value_str(obj, "id").trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut used_group_ids = HashSet::new();
+    let mut assigned_entities = HashSet::new();
+    let mut raw_group_by_id = HashMap::new();
+    let mut original_entity_group = HashMap::new();
+    if let Some(groups) = root.get("viewGroups").and_then(Value::as_array) {
+        for (index, group) in groups.iter().enumerate() {
+            let Some(obj) = group.as_object() else {
+                continue;
+            };
+            let mut newly_assigned = Vec::new();
+            if let Some(refs) = obj.get("refEntities").and_then(Value::as_array) {
+                for ref_value in refs {
+                    let Some(id) = ref_value
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    if entity_ids.contains(id) && assigned_entities.insert(id.to_string()) {
+                        newly_assigned.push(id.to_string());
+                    }
+                }
+            }
+            let id = unique_id(
+                value_str(obj, "defKey"),
+                || format!("group-{}", index + 1),
+                &mut used_group_ids,
+            );
+            raw_group_by_id.insert(id.clone(), index);
+            for entity_id in newly_assigned {
+                original_entity_group.insert(entity_id, id.clone());
+            }
+        }
+    }
+    (raw_group_by_id, original_entity_group)
+}
+
+fn apply_group_moves(
+    root: &mut Map<String, Value>,
+    raw_group_by_id: &HashMap<String, usize>,
+    moves: &[(String, String)],
+) {
+    if moves.is_empty() {
+        return;
+    }
+    let moving_ids: HashSet<&str> = moves
+        .iter()
+        .map(|(entity_id, _)| entity_id.as_str())
+        .collect();
+    if let Some(groups) = root.get_mut("viewGroups").and_then(Value::as_array_mut) {
+        for group in groups.iter_mut() {
+            let Some(obj) = group.as_object_mut() else {
+                continue;
+            };
+            if let Some(refs) = obj.get_mut("refEntities").and_then(Value::as_array_mut) {
+                refs.retain(|value| {
+                    value
+                        .as_str()
+                        .map(str::trim)
+                        .map_or(true, |id| !moving_ids.contains(id))
+                });
+            }
+        }
+    }
+    for (entity_id, target_group) in moves {
+        let Some(&index) = raw_group_by_id.get(target_group) else {
+            continue;
+        };
+        let Some(groups) = root.get_mut("viewGroups").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if let Some(group) = groups.get_mut(index).and_then(Value::as_object_mut) {
+            let refs = ensure_array_mut(group, "refEntities");
+            refs.push(Value::String(entity_id.clone()));
+        }
+    }
+}
+
+fn apply_schema_overrides(root: &mut Map<String, Value>, overrides: &SchemaOverrides) {
+    let (mut raw_group_by_id, original_entity_group) = compute_raw_group_maps(root);
+    for added in &overrides.added_groups {
+        let id = added.id.trim();
+        let name = added.name.trim();
+        if id.is_empty() || name.is_empty() || raw_group_by_id.contains_key(id) {
+            continue;
+        }
+        let groups = ensure_array_mut(root, "viewGroups");
+        let index = groups.len();
+        groups.push(json!({
+            "defKey": id,
+            "defName": name,
+            "refEntities": [],
+            "refViews": [],
+            "refDiagrams": [],
+            "refDicts": [],
+            "id": id,
+        }));
+        raw_group_by_id.insert(id.to_string(), index);
+    }
+    let overrides_by_original: HashMap<String, &TableOverrideSpec> = overrides
+        .table_overrides
+        .iter()
+        .filter(|spec| !spec.original_key.trim().is_empty())
+        .map(|spec| (spec.original_key.trim().to_string(), spec))
+        .collect();
+    let deleted_keys: HashSet<String> = overrides
+        .deleted_tables
+        .iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect();
+
+    let entries = std::mem::take(ensure_array_mut(root, "entities"));
+    let mut retained = Vec::with_capacity(entries.len());
+    let mut moves: Vec<(String, String)> = Vec::new();
+    for (index, mut entity_value) in entries.into_iter().enumerate() {
+        let Some(entity_obj) = entity_value.as_object() else {
+            retained.push(entity_value);
+            continue;
+        };
+        let key = raw_entity_key(entity_obj, index);
+        if deleted_keys.contains(&key) {
+            continue;
+        }
+        let Some(spec) = overrides_by_original.get(&key).copied() else {
+            retained.push(entity_value);
+            continue;
+        };
+        let entity_id = value_str(entity_obj, "id").trim().to_string();
+        if let Some(entity_obj) = entity_value.as_object_mut() {
+            apply_table_override_to_entity(entity_obj, spec);
+        }
+        if !entity_id.is_empty() {
+            if let Some(group_id) = spec
+                .group_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|group_id| !group_id.is_empty())
+            {
+                if original_entity_group.get(&entity_id).map(String::as_str) != Some(group_id) {
+                    moves.push((entity_id, group_id.to_string()));
+                }
+            }
+        }
+        retained.push(entity_value);
+    }
+
+    for added in &overrides.added_tables {
+        if added.key.trim().is_empty() {
+            continue;
+        }
+        retained.push(export_added_table(added));
+        let group_id = added.group_id.trim();
+        if !added.id.trim().is_empty()
+            && !group_id.is_empty()
+            && raw_group_by_id.contains_key(group_id)
+        {
+            moves.push((added.id.trim().to_string(), group_id.to_string()));
+        }
+    }
+    *ensure_array_mut(root, "entities") = retained;
+    apply_group_moves(root, &raw_group_by_id, &moves);
+}
+
 /// Derive the initial database list from the raw `dbConn` / `dbConns` entries.
 fn default_database_specs(raw: &RawModel) -> Vec<DatabaseSpec> {
     // PDManer 4.x keeps connections in `dbConn`; a few builds use `dbConns`.
@@ -1254,9 +1835,6 @@ fn build_group_plans(raw: &RawModel) -> Vec<GroupPlan> {
                     indices.push(entity_index);
                 }
             }
-        }
-        if indices.is_empty() {
-            continue;
         }
         let id = unique_id(
             &raw_group.def_key,
@@ -1690,6 +2268,7 @@ fn engine_label(type_key: &str, driver: &str, url: &str) -> (String, String) {
             (label.to_string(), "gbase".to_string())
         }
         "MAXCOMPUTE" => ("MaxCompute".to_string(), "maxcompute".to_string()),
+        "GENERIC" => ("逻辑模型".to_string(), "generic".to_string()),
         "SQLITE" => ("SQLite".to_string(), "sqlite".to_string()),
         "HIVE" => ("Hive".to_string(), "hive".to_string()),
         "DORIS" => ("Apache Doris".to_string(), "doris".to_string()),

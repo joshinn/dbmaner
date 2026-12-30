@@ -69,9 +69,12 @@ const props = defineProps({
         </template>
       </a-breadcrumb>
       <div class="topbar-actions">
-        <a-button size="small" @click="$router.push('/')">
+        <a-button
+          size="small"
+          @click="$router.push(project && db ? projectUrl(project.id) : '/')"
+        >
           <template #icon><ArrowLeftOutlined /></template>
-          项目库
+          {{ project && db ? '返回项目' : '项目库' }}
         </a-button>
       </div>
     </div>
