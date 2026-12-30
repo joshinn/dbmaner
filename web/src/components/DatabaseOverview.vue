@@ -124,7 +124,6 @@ function firstTableKey() {
           <div class="info-row"><span class="info-label">项目名称</span><span class="info-value">{{ project.name }}</span></div>
           <div class="info-row"><span class="info-label">项目描述</span><span class="info-value">{{ project.description || '—' }}</span></div>
           <div class="info-row"><span class="info-label">导入时间</span><span class="info-value mono">{{ formatTimestamp(project.importedAt) }}</span></div>
-          <div class="info-row"><span class="info-label">数据源文件</span><span class="info-value mono">{{ project.sourceFile }}</span></div>
         </div>
       </section>
     </div>

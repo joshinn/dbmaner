@@ -11,6 +11,43 @@ export const ENGINE_OPTIONS = [
   { key: 'generic', label: '逻辑模型（不绑定连接）', driver: '' },
 ];
 
+export const FIELD_DATA_TYPE_OPTIONS = [
+  'VARCHAR',
+  'VARCHAR2',
+  'NVARCHAR',
+  'CHAR',
+  'NCHAR',
+  'TEXT',
+  'LONGTEXT',
+  'MEDIUMTEXT',
+  'CLOB',
+  'INT',
+  'INTEGER',
+  'BIGINT',
+  'SMALLINT',
+  'TINYINT',
+  'DECIMAL',
+  'NUMERIC',
+  'NUMBER',
+  'FLOAT',
+  'DOUBLE',
+  'REAL',
+  'BOOLEAN',
+  'BIT',
+  'DATE',
+  'TIME',
+  'DATETIME',
+  'TIMESTAMP',
+  'BLOB',
+  'BINARY',
+  'VARBINARY',
+  'JSON',
+  'JSONB',
+  'UUID',
+  'XML',
+  'ENUM',
+];
+
 export function engineOption(key, fallbackLabel = '') {
   return (
     ENGINE_OPTIONS.find((option) => option.key === key) || {

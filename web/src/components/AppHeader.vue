@@ -1,6 +1,5 @@
 <script setup>
-import { computed } from 'vue';
-import { DatabaseOutlined, ArrowLeftOutlined, AppstoreOutlined, FileTextOutlined } from '@ant-design/icons-vue';
+import { DatabaseOutlined, ArrowLeftOutlined, AppstoreOutlined } from '@ant-design/icons-vue';
 import { dbUrl, projectUrl } from '../utils';
 
 const props = defineProps({
@@ -12,9 +11,6 @@ const props = defineProps({
   extraCrumb: { type: String, default: '' },
 });
 
-const showSourcePill = computed(
-  () => props.mode === 'detail' && Boolean(props.db && props.project?.sourceFile)
-);
 </script>
 
 <template>
@@ -73,9 +69,6 @@ const showSourcePill = computed(
         </template>
       </a-breadcrumb>
       <div class="topbar-actions">
-        <span v-if="showSourcePill" class="source-pill" :title="`数据源：${project.sourceFile}`">
-          <FileTextOutlined /><span>{{ project.sourceFile }}</span>
-        </span>
         <a-button size="small" @click="$router.push('/')">
           <template #icon><ArrowLeftOutlined /></template>
           项目库

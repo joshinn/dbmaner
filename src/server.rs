@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary};
 use crate::store::{
-    DatabaseEditError, DatabaseInfoUpdate, ProjectStore, ProjectView, TableEditError,
+    DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectStore, ProjectView, TableEditError,
 };
 
 pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
@@ -68,7 +68,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/projects/{id}/tables", post(create_table))
         .route(
             "/api/projects/{id}/tables/{table_key}",
-            axum::routing::delete(delete_table),
+            axum::routing::patch(update_table).delete(delete_table),
+        )
+        .route(
+            "/api/projects/{id}/tables/{table_key}/fields",
+            post(create_field),
+        )
+        .route(
+            "/api/projects/{id}/tables/{table_key}/fields/{field_key}",
+            axum::routing::patch(update_field).delete(delete_field),
         )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .fallback(fallback)
@@ -416,12 +424,44 @@ struct CreateTableRequest {
     group_id: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct FieldRequest {
+    key: String,
+    name: String,
+    comment: String,
+    data_type: String,
+    length: String,
+    scale: String,
+    primary_key: bool,
+    not_null: bool,
+    auto_increment: bool,
+    default_value: String,
+}
+
+impl From<FieldRequest> for FieldEdit {
+    fn from(request: FieldRequest) -> Self {
+        Self {
+            key: request.key,
+            name: request.name,
+            comment: request.comment,
+            data_type: request.data_type,
+            length: request.length,
+            scale: request.scale,
+            primary_key: request.primary_key,
+            not_null: request.not_null,
+            auto_increment: request.auto_increment,
+            default_value: request.default_value,
+        }
+    }
+}
+
 fn table_error_response(error: TableEditError) -> Response {
     let message = error.message();
     match error {
-        TableEditError::ProjectNotFound | TableEditError::TableNotFound => {
-            json_error(StatusCode::NOT_FOUND, message)
-        }
+        TableEditError::ProjectNotFound
+        | TableEditError::TableNotFound
+        | TableEditError::FieldNotFound => json_error(StatusCode::NOT_FOUND, message),
         TableEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
         TableEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -444,11 +484,77 @@ async fn create_table(
     }
 }
 
+async fn update_table(
+    State(state): State<AppState>,
+    Path((project_id, table_key)): Path<(String, String)>,
+    payload: Result<Json<CreateTableRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    match state.store.update_table(
+        &project_id,
+        &table_key,
+        &payload.key,
+        &payload.name,
+        &payload.group_id,
+    ) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
 async fn delete_table(
     State(state): State<AppState>,
     Path((project_id, table_key)): Path<(String, String)>,
 ) -> Response {
     match state.store.remove_table(&project_id, &table_key) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn create_field(
+    State(state): State<AppState>,
+    Path((project_id, table_key)): Path<(String, String)>,
+    payload: Result<Json<FieldRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let update = FieldEdit::from(payload);
+    match state.store.add_field(&project_id, &table_key, &update) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn update_field(
+    State(state): State<AppState>,
+    Path((project_id, table_key, field_key)): Path<(String, String, String)>,
+    payload: Result<Json<FieldRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let update = FieldEdit::from(payload);
+    match state
+        .store
+        .update_field(&project_id, &table_key, &field_key, &update)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_field(
+    State(state): State<AppState>,
+    Path((project_id, table_key, field_key)): Path<(String, String, String)>,
+) -> Response {
+    match state
+        .store
+        .remove_field(&project_id, &table_key, &field_key)
+    {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
         Err(error) => table_error_response(error),
     }

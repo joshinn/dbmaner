@@ -6,16 +6,24 @@ import {
   ArrowUpOutlined,
   ColumnWidthOutlined,
   CopyOutlined,
+  DeleteOutlined,
+  EditOutlined,
   FolderOutlined,
   InfoCircleOutlined,
   KeyOutlined,
   LinkOutlined,
+  PlusOutlined,
   UnorderedListOutlined,
   NodeIndexOutlined,
   SearchOutlined,
   TableOutlined,
 } from '@ant-design/icons-vue';
-import { store } from '../store';
+import {
+  openDeleteFieldModal,
+  openFieldFormModal,
+  openTableEditModal,
+  store,
+} from '../store';
 import { toastError, toastSuccess } from '../toast';
 import {
   copyText,
@@ -51,6 +59,7 @@ const fieldColumns = [
   { title: '约束', key: 'rules', width: 165 },
   { title: '默认值', key: 'defaultValue', width: 140 },
   { title: '备注', key: 'comment' },
+  { title: '操作', key: 'actions', width: 96, fixed: 'right' },
 ];
 
 async function handleCopy(text) {
@@ -87,10 +96,16 @@ function rowClassName(record) {
             <span v-if="table.comment" class="table-comment">{{ table.comment }}</span>
           </div>
         </div>
-        <a-button @click="handleCopy(table.key)">
-          <template #icon><CopyOutlined /></template>
-          复制表名
-        </a-button>
+        <div class="table-title-actions">
+          <a-button @click="openTableEditModal(project.id, db.id, db, table)">
+            <template #icon><EditOutlined /></template>
+            编辑表
+          </a-button>
+          <a-button @click="handleCopy(table.key)">
+            <template #icon><CopyOutlined /></template>
+            复制表名
+          </a-button>
+        </div>
       </div>
       <div class="meta-strip">
         <span class="meta-tag is-group"><FolderOutlined />{{ table.groupName }}</span>
@@ -112,15 +127,21 @@ function rowClassName(record) {
               <h2>字段定义</h2>
               <p>{{ fieldSummary }}</p>
             </div>
-            <a-input
-              v-model:value="store.ui.fieldSearch"
-              allow-clear
-              placeholder="筛选字段、类型或说明…"
-              aria-label="筛选字段"
-              style="max-width: 260px"
-            >
-              <template #prefix><SearchOutlined style="color: var(--muted)" /></template>
-            </a-input>
+            <div class="toolbar-actions">
+              <a-input
+                v-model:value="store.ui.fieldSearch"
+                allow-clear
+                placeholder="筛选字段、类型或说明…"
+                aria-label="筛选字段"
+                style="width: 220px"
+              >
+                <template #prefix><SearchOutlined style="color: var(--muted)" /></template>
+              </a-input>
+              <a-button type="primary" @click="openFieldFormModal(project.id, db.id, table, null)">
+                <template #icon><PlusOutlined /></template>
+                新增字段
+              </a-button>
+            </div>
           </div>
           <a-table
             class="fields-table"
@@ -128,7 +149,7 @@ function rowClassName(record) {
             :data-source="filteredFields"
             :pagination="false"
             :row-class-name="rowClassName"
-            :scroll="{ x: 900 }"
+            :scroll="{ x: 1040 }"
             row-key="key"
           >
             <template #bodyCell="{ column, record, index }">
@@ -177,6 +198,31 @@ function rowClassName(record) {
               <template v-else-if="column.key === 'comment'">
                 <span v-if="record.comment">{{ record.comment }}</span>
                 <span v-else class="dash">—</span>
+              </template>
+              <template v-else-if="column.key === 'actions'">
+                <div class="row-actions">
+                  <a-tooltip title="编辑字段">
+                    <a-button
+                      type="text"
+                      size="small"
+                      :aria-label="`编辑字段 ${record.key}`"
+                      @click="openFieldFormModal(project.id, db.id, table, record)"
+                    >
+                      <template #icon><EditOutlined /></template>
+                    </a-button>
+                  </a-tooltip>
+                  <a-tooltip title="删除字段">
+                    <a-button
+                      type="text"
+                      size="small"
+                      danger
+                      :aria-label="`删除字段 ${record.key}`"
+                      @click="openDeleteFieldModal(project.id, db.id, table.key, record)"
+                    >
+                      <template #icon><DeleteOutlined /></template>
+                    </a-button>
+                  </a-tooltip>
+                </div>
               </template>
             </template>
             <template #emptyText>

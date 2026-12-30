@@ -225,6 +225,8 @@ pub struct SchemaOverrides {
     pub deleted_tables: Vec<String>,
     /// Tables created in DBV.
     pub added_tables: Vec<AddedTableSpec>,
+    /// Edits applied to tables from the original JSON (rename, move, fields).
+    pub table_overrides: Vec<TableOverrideSpec>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -235,11 +237,66 @@ pub struct AddedTableSpec {
     pub name: String,
     pub comment: String,
     pub group_id: String,
+    pub fields: Vec<AddedFieldSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AddedFieldSpec {
+    pub id: String,
+    pub key: String,
+    pub name: String,
+    pub comment: String,
+    pub data_type: String,
+    pub length: String,
+    pub scale: String,
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub auto_increment: bool,
+    pub default_value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FieldOverrideSpec {
+    /// Key of the field in the original JSON.
+    pub original_key: String,
+    pub key: String,
+    pub name: String,
+    pub comment: String,
+    /// Explicit type override; `None` keeps the raw explicit type or the
+    /// data-domain mapping for the current database engine.
+    pub data_type: Option<String>,
+    pub length: Option<String>,
+    pub scale: Option<String>,
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub auto_increment: bool,
+    pub default_value: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TableOverrideSpec {
+    /// Key of the table in the original JSON.
+    pub original_key: String,
+    /// New key when renamed; empty/None keeps `original_key`.
+    pub key: Option<String>,
+    /// New display name when edited; `None` keeps the raw display name.
+    pub name: Option<String>,
+    /// Target group id; `None` keeps the raw group.
+    pub group_id: Option<String>,
+    /// Original field keys hidden from the table.
+    pub deleted_fields: Vec<String>,
+    pub field_overrides: Vec<FieldOverrideSpec>,
+    pub added_fields: Vec<AddedFieldSpec>,
 }
 
 impl SchemaOverrides {
     pub fn is_empty(&self) -> bool {
-        self.deleted_tables.is_empty() && self.added_tables.is_empty()
+        self.deleted_tables.is_empty()
+            && self.added_tables.is_empty()
+            && self.table_overrides.is_empty()
     }
 }
 
@@ -643,8 +700,51 @@ pub fn build_model_with_overrides(
         added_by_group.entry(group_id).or_default().push(table);
     }
 
+    let overrides_by_original: HashMap<String, &TableOverrideSpec> = effective_overrides
+        .table_overrides
+        .iter()
+        .filter(|spec| !spec.original_key.trim().is_empty())
+        .map(|spec| (spec.original_key.trim().to_string(), spec))
+        .collect();
+
+    // Original tables can be moved to another group by an override.  Build
+    // per-group entity lists from the effective group assignment so every raw
+    // entity appears exactly once.
+    let mut original_group_by_index: HashMap<usize, String> = HashMap::new();
+    for group in &group_plans {
+        for &entity_index in &group.entity_indices {
+            original_group_by_index.insert(entity_index, group.id.clone());
+        }
+    }
+    let mut entities_by_group: HashMap<String, Vec<usize>> = HashMap::new();
+    for (entity_index, entity_key_value) in entity_keys.iter().enumerate() {
+        let raw_key = entity_key_value.as_str();
+        let original_group = original_group_by_index
+            .get(&entity_index)
+            .cloned()
+            .unwrap_or_else(|| fallback_group_id.clone());
+        let moved_group = overrides_by_original
+            .get(raw_key)
+            .and_then(|spec| spec.group_id.as_deref())
+            .map(str::trim)
+            .filter(|group_id| valid_group_ids.contains(*group_id))
+            .map(str::to_string);
+        let effective_group = moved_group.unwrap_or(original_group);
+        entities_by_group
+            .entry(effective_group)
+            .or_default()
+            .push(entity_index);
+    }
+
+    let entity_index_by_key: HashMap<&str, usize> = entity_keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.as_str(), index))
+        .collect();
+
     // Keep only relations whose endpoints are still visible original tables.
-    // Custom tables start empty and have no relations of their own.
+    // Custom tables start empty and have no relations of their own.  Renamed
+    // tables and fields are remapped to their effective names.
     let retained_base_keys: HashSet<&str> = raw
         .entities
         .iter()
@@ -657,6 +757,32 @@ pub fn build_model_with_overrides(
         .filter(|relation| {
             retained_base_keys.contains(relation.source_table.as_str())
                 && retained_base_keys.contains(relation.target_table.as_str())
+        })
+        .filter_map(|mut relation| {
+            let source_original = relation.source_table.clone();
+            let target_original = relation.target_table.clone();
+            let source_spec = overrides_by_original.get(&source_original).copied();
+            let target_spec = overrides_by_original.get(&target_original).copied();
+            let source_raw_field = relation.source_field.clone();
+            let target_raw_field = relation.target_field.clone();
+            if field_is_deleted(source_spec, &source_raw_field)
+                || field_is_deleted(target_spec, &target_raw_field)
+            {
+                return None;
+            }
+            relation.source_table = effective_table_key(&source_original, source_spec);
+            relation.target_table = effective_table_key(&target_original, target_spec);
+            if let Some(&index) = entity_index_by_key.get(source_original.as_str()) {
+                relation.source_table_name =
+                    effective_table_name(source_spec, &trimmed(&raw.entities[index].def_name));
+            }
+            if let Some(&index) = entity_index_by_key.get(target_original.as_str()) {
+                relation.target_table_name =
+                    effective_table_name(target_spec, &trimmed(&raw.entities[index].def_name));
+            }
+            relation.source_field = effective_field_key(source_spec, &source_raw_field);
+            relation.target_field = effective_field_key(target_spec, &target_raw_field);
+            Some(relation)
         })
         .collect();
 
@@ -680,27 +806,37 @@ pub fn build_model_with_overrides(
 
         let mut group_details = Vec::with_capacity(group_plans.len());
         for group in &group_plans {
-            let retained_indices = group
-                .entity_indices
-                .iter()
-                .filter(|&&index| !deleted_keys.contains(&entity_keys[index]))
-                .count();
+            let entity_indices = entities_by_group.get(&group.id);
+            let retained_indices = entity_indices
+                .map(|indices| {
+                    indices
+                        .iter()
+                        .filter(|&&index| !deleted_keys.contains(&entity_keys[index]))
+                        .count()
+                })
+                .unwrap_or(0);
             let added_count = added_by_group
                 .get(&group.id)
                 .map(|tables| tables.len())
                 .unwrap_or(0);
             let mut tables = Vec::with_capacity(retained_indices + added_count);
-            for &entity_index in &group.entity_indices {
-                if deleted_keys.contains(&entity_keys[entity_index]) {
-                    continue;
+            if let Some(indices) = entity_indices {
+                for &entity_index in indices {
+                    if deleted_keys.contains(&entity_keys[entity_index]) {
+                        continue;
+                    }
+                    let entity = &raw.entities[entity_index];
+                    let override_spec = overrides_by_original
+                        .get(&entity_keys[entity_index])
+                        .copied();
+                    tables.push(build_table(
+                        entity,
+                        &entity_keys[entity_index],
+                        group,
+                        &type_ctx,
+                        override_spec,
+                    ));
                 }
-                let entity = &raw.entities[entity_index];
-                tables.push(build_table(
-                    entity,
-                    &entity_keys[entity_index],
-                    group,
-                    &type_ctx,
-                ));
             }
             if let Some(extra_tables) = added_by_group.get(&group.id) {
                 for extra in extra_tables {
@@ -763,15 +899,66 @@ pub fn build_model_with_overrides(
         });
     }
 
-    let retained_base_entities: Vec<&RawEntity> = raw
+    let retained_base_entities: Vec<usize> = raw
         .entities
         .iter()
         .enumerate()
         .filter(|(index, _)| !deleted_keys.contains(&entity_keys[*index]))
-        .map(|(_, entity)| entity)
+        .map(|(index, _)| index)
         .collect();
-    let entity_field_total: usize = retained_base_entities.iter().map(|e| e.fields.len()).sum();
-    let entity_index_total: usize = retained_base_entities.iter().map(|e| e.indexes.len()).sum();
+    let (table_total, field_total, index_total, group_total) =
+        if let Some(first) = databases.first() {
+            (
+                first.summary.table_count,
+                first.summary.field_count,
+                first.summary.index_count,
+                first.summary.group_count,
+            )
+        } else {
+            let mut field_total = 0usize;
+            let mut index_total = 0usize;
+            for &index in &retained_base_entities {
+                let entity = &raw.entities[index];
+                let spec = overrides_by_original.get(&entity_keys[index]).copied();
+                let deleted_fields: HashSet<&str> = spec
+                    .map(|spec| {
+                        spec.deleted_fields
+                            .iter()
+                            .map(|key| key.trim())
+                            .filter(|key| !key.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let raw_fields = entity
+                    .fields
+                    .iter()
+                    .filter(|field| !deleted_fields.contains(field.def_key.trim()))
+                    .count();
+                let added_fields = spec
+                    .map(|spec| {
+                        spec.added_fields
+                            .iter()
+                            .filter(|field| !field.key.trim().is_empty())
+                            .count()
+                    })
+                    .unwrap_or(0);
+                field_total += raw_fields + added_fields;
+                index_total += entity.indexes.len();
+            }
+            let mut table_total = retained_base_entities.len();
+            for table in &effective_overrides.added_tables {
+                if table.key.trim().is_empty() {
+                    continue;
+                }
+                table_total += 1;
+                field_total += table
+                    .fields
+                    .iter()
+                    .filter(|field| !field.key.trim().is_empty())
+                    .count();
+            }
+            (table_total, field_total, index_total, group_plans.len())
+        };
     let project = ProjectInfo {
         id: String::new(),
         name: if raw.name.trim().is_empty() {
@@ -789,11 +976,11 @@ pub fn build_model_with_overrides(
             trimmed(source_file)
         },
         imported_at: 0,
-        table_count: retained_base_entities.len() + added_table_count,
-        field_count: entity_field_total,
-        group_count: group_plans.len(),
+        table_count: table_total,
+        field_count: field_total,
+        group_count: group_total,
         domain_count: raw.domains.len(),
-        index_count: entity_index_total,
+        index_count: index_total,
         relation_count: relations.len(),
     };
 
@@ -805,7 +992,104 @@ pub fn build_model_with_overrides(
     })
 }
 
+fn effective_table_key(original_key: &str, spec: Option<&TableOverrideSpec>) -> String {
+    spec.and_then(|spec| spec.key.as_deref())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| original_key.to_string())
+}
+
+fn effective_table_name(spec: Option<&TableOverrideSpec>, original_name: &str) -> String {
+    spec.and_then(|spec| spec.name.as_deref())
+        .map(trimmed)
+        .unwrap_or_else(|| original_name.to_string())
+}
+
+fn field_is_deleted(spec: Option<&TableOverrideSpec>, original_key: &str) -> bool {
+    spec.is_some_and(|spec| {
+        spec.deleted_fields
+            .iter()
+            .any(|key| key.trim() == original_key)
+    })
+}
+
+fn effective_field_key(spec: Option<&TableOverrideSpec>, original_key: &str) -> String {
+    spec.and_then(|spec| {
+        spec.field_overrides
+            .iter()
+            .find(|field| field.original_key.trim() == original_key)
+            .map(|field| field.key.trim())
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+    })
+    .unwrap_or_else(|| original_key.to_string())
+}
+
+fn build_added_field(spec: &AddedFieldSpec) -> Field {
+    let base_type = trimmed(&spec.data_type);
+    let length = trimmed(&spec.length);
+    let scale = trimmed(&spec.scale);
+    Field {
+        id: trimmed(&spec.id),
+        key: trimmed(&spec.key),
+        name: trimmed(&spec.name),
+        comment: trimmed(&spec.comment),
+        display_type: format_data_type(&base_type, &length, &scale),
+        type_origin: if base_type.is_empty() {
+            "unknown".to_string()
+        } else {
+            "explicit".to_string()
+        },
+        base_type,
+        length,
+        scale,
+        domain_key: String::new(),
+        domain_name: String::new(),
+        primary_key: spec.primary_key,
+        not_null: spec.not_null,
+        auto_increment: spec.auto_increment,
+        default_value: trimmed(&spec.default_value),
+    }
+}
+
+fn apply_field_override(field: &mut Field, spec: &FieldOverrideSpec) {
+    let key = spec.key.trim();
+    if !key.is_empty() {
+        field.key = key.to_string();
+    }
+    field.name = trimmed(&spec.name);
+    field.comment = trimmed(&spec.comment);
+    field.primary_key = spec.primary_key;
+    field.not_null = spec.not_null;
+    field.auto_increment = spec.auto_increment;
+    field.default_value = trimmed(&spec.default_value);
+    if let Some(data_type) = &spec.data_type {
+        let base_type = data_type.trim().to_string();
+        field.base_type = base_type.clone();
+        field.type_origin = if base_type.is_empty() {
+            "unknown".to_string()
+        } else {
+            "explicit".to_string()
+        };
+    }
+    if let Some(length) = &spec.length {
+        field.length = length.trim().to_string();
+    }
+    if let Some(scale) = &spec.scale {
+        field.scale = scale.trim().to_string();
+    }
+    field.display_type = format_data_type(&field.base_type, &field.length, &field.scale);
+}
+
 fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
+    let fields: Vec<Field> = spec
+        .fields
+        .iter()
+        .filter(|field| !field.key.trim().is_empty())
+        .map(build_added_field)
+        .collect();
+    let primary_key_count = fields.iter().filter(|field| field.primary_key).count();
     Table {
         id: spec.id.clone(),
         key: trimmed(&spec.key),
@@ -813,10 +1097,10 @@ fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
         comment: trimmed(&spec.comment),
         group_id: group.id.clone(),
         group_name: group.name.clone(),
-        field_count: 0,
-        primary_key_count: 0,
+        field_count: fields.len(),
+        primary_key_count,
         index_count: 0,
-        fields: Vec::new(),
+        fields,
         indexes: Vec::new(),
         properties: Vec::new(),
     }
@@ -1014,15 +1298,55 @@ fn build_group_plans(raw: &RawModel) -> Vec<GroupPlan> {
 
 fn build_table(
     entity: &RawEntity,
-    key: &str,
+    original_key: &str,
     group: &GroupPlan,
     type_ctx: &TypeContext<'_>,
+    override_spec: Option<&TableOverrideSpec>,
 ) -> Table {
-    let fields: Vec<Field> = entity
-        .fields
-        .iter()
-        .map(|field| resolve_field(field, type_ctx))
-        .collect();
+    let deleted_fields: HashSet<&str> = override_spec
+        .map(|spec| {
+            spec.deleted_fields
+                .iter()
+                .map(|key| key.trim())
+                .filter(|key| !key.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let field_override_by_original: HashMap<&str, &FieldOverrideSpec> = override_spec
+        .map(|spec| {
+            spec.field_overrides
+                .iter()
+                .filter(|field| !field.original_key.trim().is_empty())
+                .map(|field| (field.original_key.trim(), field))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut fields = Vec::new();
+    let mut effective_field_keys: HashMap<String, String> = HashMap::new();
+    for raw_field in &entity.fields {
+        let raw_field_key = trimmed(&raw_field.def_key);
+        if deleted_fields.contains(raw_field_key.as_str()) {
+            continue;
+        }
+        let field_override = field_override_by_original
+            .get(raw_field_key.as_str())
+            .copied();
+        let mut field = resolve_field(raw_field, type_ctx);
+        if let Some(spec) = field_override {
+            apply_field_override(&mut field, spec);
+        }
+        effective_field_keys.insert(raw_field_key, field.key.clone());
+        fields.push(field);
+    }
+    if let Some(spec) = override_spec {
+        for added in &spec.added_fields {
+            if added.key.trim().is_empty() {
+                continue;
+            }
+            fields.push(build_added_field(added));
+        }
+    }
     let primary_key_count = fields.iter().filter(|f| f.primary_key).count();
 
     let field_keys: HashMap<&str, &str> = entity
@@ -1048,10 +1372,14 @@ fn build_table(
                 .iter()
                 .map(|raw_field| {
                     let field_id = raw_field.field_def_key.trim();
-                    let field_key = field_keys
+                    let raw_field_key = field_keys
                         .get(field_id)
                         .map(|key| (*key).to_string())
                         .unwrap_or_else(|| field_id.to_string());
+                    let field_key = effective_field_keys
+                        .get(&raw_field_key)
+                        .cloned()
+                        .unwrap_or(raw_field_key);
                     IndexField {
                         key: field_key,
                         order: if raw_field.asc_or_desc.trim().eq_ignore_ascii_case("D") {
@@ -1082,8 +1410,8 @@ fn build_table(
 
     Table {
         id: trimmed(&entity.id),
-        key: key.to_string(),
-        name: trimmed(&entity.def_name),
+        key: effective_table_key(original_key, override_spec),
+        name: effective_table_name(override_spec, &trimmed(&entity.def_name)),
         comment: trimmed(&entity.comment),
         group_id: group.id.clone(),
         group_name: group.name.clone(),

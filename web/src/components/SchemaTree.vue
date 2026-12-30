@@ -220,7 +220,6 @@ function openTable(tableKey) {
         <DatabaseOutlined />
         <strong>{{ project.name }}</strong>
       </div>
-      <div class="sidebar-foot-file" :title="`数据源：${project.sourceFile}`">{{ project.sourceFile }}</div>
     </footer>
   </div>
 </template>

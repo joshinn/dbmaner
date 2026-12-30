@@ -143,7 +143,7 @@ function onFilesChange(event) {
             <div class="project-db-links">
               <template v-if="project.databases?.length">
                 <router-link
-                  v-for="db in project.databases.slice(0, 4)"
+                  v-for="db in project.databases.slice(0, 3)"
                   :key="db.id"
                   class="project-db-chip"
                   :class="`engine--${db.engineKey || 'generic'}`"
@@ -156,8 +156,8 @@ function onFilesChange(event) {
                   <span class="pdb-count">{{ formatCount(db.tableCount) }} 表</span>
                   <ArrowRightOutlined />
                 </router-link>
-                <span v-if="project.databases.length > 4" class="project-db-more">
-                  +{{ project.databases.length - 4 }} 个数据库
+                <span v-if="project.databases.length > 3" class="project-db-more">
+                  +{{ project.databases.length - 3 }} 个数据库
                 </span>
               </template>
               <span v-else class="project-db-empty">暂无数据库</span>
@@ -167,12 +167,14 @@ function onFilesChange(event) {
               <span class="project-file" :title="`数据源：${project.sourceFile}`">
                 <FileTextOutlined /><span>{{ project.sourceFile }}</span>
               </span>
-              <span class="project-imported" title="导入时间">
-                <ClockCircleOutlined />{{ formatTimestamp(project.importedAt) }}
-              </span>
-              <router-link class="project-open" :to="projectUrl(project.id)">
-                查看项目 <ArrowRightOutlined />
-              </router-link>
+              <div class="project-card-foot-row">
+                <span class="project-imported" title="导入时间">
+                  <ClockCircleOutlined />{{ formatTimestamp(project.importedAt) }}
+                </span>
+                <router-link class="project-open" :to="projectUrl(project.id)">
+                  查看项目 <ArrowRightOutlined />
+                </router-link>
+              </div>
             </div>
           </article>
         </div>

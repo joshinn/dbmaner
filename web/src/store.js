@@ -257,6 +257,68 @@ export function openTableFormModal(db, activeTable) {
   };
 }
 
+export function openTableEditModal(projectId, databaseId, db, table) {
+  if (!projectId || !db || !table) return;
+  const groups = db.groups || [];
+  let groupId = table.groupId || '';
+  if (!groups.some((group) => group.id === groupId)) {
+    groupId = groups[0] ? groups[0].id : '';
+  }
+  store.modal = {
+    type: 'table-edit',
+    projectId,
+    databaseId,
+    tableKey: table.key,
+    key: table.key || '',
+    name: table.name || '',
+    groupId,
+    busy: false,
+    error: '',
+  };
+}
+
+export function openFieldFormModal(projectId, databaseId, table, field) {
+  if (!projectId || !table) return;
+  const editing = Boolean(field);
+  store.modal = {
+    type: 'field-form',
+    mode: editing ? 'edit' : 'add',
+    projectId,
+    databaseId,
+    tableKey: table.key,
+    originalFieldKey: editing ? field.key : '',
+    key: editing ? field.key || '' : '',
+    name: editing ? field.name || '' : '',
+    comment: editing ? field.comment || '' : '',
+    dataType: editing ? field.baseType || '' : '',
+    length: editing ? field.length || '' : '',
+    scale: editing ? field.scale || '' : '',
+    primaryKey: editing ? Boolean(field.primaryKey) : false,
+    notNull: editing ? Boolean(field.notNull) : false,
+    autoIncrement: editing ? Boolean(field.autoIncrement) : false,
+    defaultValue: editing ? field.defaultValue || '' : '',
+    typeOrigin: editing ? field.typeOrigin || '' : '',
+    domainKey: editing ? field.domainKey || '' : '',
+    domainName: editing ? field.domainName || '' : '',
+    busy: false,
+    error: '',
+  };
+}
+
+export function openDeleteFieldModal(projectId, databaseId, tableKey, field) {
+  if (!projectId || !tableKey || !field) return;
+  store.modal = {
+    type: 'delete-field',
+    projectId,
+    databaseId,
+    tableKey,
+    fieldKey: field.key,
+    fieldName: field.name || '',
+    busy: false,
+    error: '',
+  };
+}
+
 export function openDeleteTableModal(projectId, databaseId, db, tableKey, tableName, projectName) {
   if (!projectId || !databaseId || !tableKey) return;
   const group = findTableGroup(db, tableKey);
@@ -459,6 +521,151 @@ export async function submitTableForm(onDone) {
       groupId,
       busy: false,
       error: errorMessage(requestError, '创建失败，请稍后重试。'),
+    };
+  }
+}
+
+export async function submitTableEdit(onDone) {
+  const modal = store.modal;
+  if (!modal || modal.type !== 'table-edit' || modal.busy) return;
+  const { projectId, databaseId, tableKey: originalKey } = modal;
+  const key = String(modal.key == null ? '' : modal.key).trim();
+  const name = String(modal.name == null ? '' : modal.name).trim();
+  const db = currentDb(databaseId);
+  const groups = db ? db.groups || [] : [];
+  let groupId = String(modal.groupId || '');
+  if (groups.length && !groups.some((group) => group.id === groupId)) {
+    groupId = groups[0].id;
+  }
+
+  let error = '';
+  if (!key) error = '表名不能为空。';
+  else if (charLength(key) > 64) error = '表名不能超过 64 个字符。';
+  else if (!/^[\p{L}\p{N}_\-$]+$/u.test(key)) {
+    error = '表名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。';
+  } else if (charLength(name) > 80) {
+    error = '显示名称不能超过 80 个字符。';
+  }
+
+  if (error) {
+    store.modal = { ...modal, groupId, error };
+    return;
+  }
+
+  store.modal = { ...modal, groupId, busy: true, error: '' };
+  try {
+    const data = await apiJson(
+      'PATCH',
+      `/api/projects/${encodeURIComponent(projectId)}/tables/${encodeURIComponent(originalKey)}`,
+      { key, name, groupId }
+    );
+    store.modal = null;
+    applyProjectPayload(data);
+    store.ui.search = '';
+    store.ui.searchCollapsedGroups = new Set();
+    store.ui.searchRootCollapsed = false;
+    store.ui.rootCollapsed = false;
+    store.ui.collapsedGroups.delete(groupId);
+    toastSuccess('数据表信息已更新');
+    if (onDone) onDone({ projectId, databaseId, oldKey: originalKey, key, groupId });
+  } catch (requestError) {
+    store.modal = {
+      ...modal,
+      groupId,
+      busy: false,
+      error: errorMessage(requestError, '保存失败，请稍后重试。'),
+    };
+  }
+}
+
+export async function submitFieldForm(onDone) {
+  const modal = store.modal;
+  if (!modal || modal.type !== 'field-form' || modal.busy) return;
+  const { projectId, tableKey, originalFieldKey, mode } = modal;
+  const key = String(modal.key == null ? '' : modal.key).trim();
+  const name = String(modal.name == null ? '' : modal.name).trim();
+  const comment = String(modal.comment == null ? '' : modal.comment).trim();
+  const dataType = String(modal.dataType == null ? '' : modal.dataType).trim();
+  const length = String(modal.length == null ? '' : modal.length).trim();
+  const scale = String(modal.scale == null ? '' : modal.scale).trim();
+  const defaultValue = String(modal.defaultValue == null ? '' : modal.defaultValue).trim();
+
+  let error = '';
+  if (!key) error = '字段名不能为空。';
+  else if (charLength(key) > 64) error = '字段名不能超过 64 个字符。';
+  else if (!/^[\p{L}\p{N}_\-$]+$/u.test(key)) {
+    error = '字段名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。';
+  } else if (charLength(name) > 80) error = '中文名称不能超过 80 个字符。';
+  else if (charLength(dataType) > 64) error = '数据类型不能超过 64 个字符。';
+  else if (charLength(length) > 32) error = '长度不能超过 32 个字符。';
+  else if (charLength(scale) > 32) error = '精度不能超过 32 个字符。';
+  else if (charLength(comment) > 300) error = '备注不能超过 300 个字符。';
+  else if (charLength(defaultValue) > 200) error = '默认值不能超过 200 个字符。';
+
+  if (error) {
+    store.modal = { ...modal, error };
+    return;
+  }
+
+  const baseUrl = `/api/projects/${encodeURIComponent(projectId)}/tables/${encodeURIComponent(
+    tableKey
+  )}/fields`;
+  const url =
+    mode === 'edit'
+      ? `${baseUrl}/${encodeURIComponent(originalFieldKey)}`
+      : baseUrl;
+  const body = {
+    key,
+    name,
+    comment,
+    dataType,
+    length,
+    scale,
+    primaryKey: Boolean(modal.primaryKey),
+    notNull: Boolean(modal.notNull),
+    autoIncrement: Boolean(modal.autoIncrement),
+    defaultValue,
+  };
+
+  store.modal = { ...modal, busy: true, error: '' };
+  try {
+    const data = await apiJson(mode === 'edit' ? 'PATCH' : 'POST', url, body);
+    store.modal = null;
+    applyProjectPayload(data);
+    if (mode !== 'edit') {
+      store.ui.activeTab = 'fields';
+      store.ui.fieldSearch = '';
+    }
+    toastSuccess(mode === 'edit' ? '字段已更新' : `已添加字段「${key}」`);
+    if (onDone) onDone({ projectId, tableKey, key });
+  } catch (requestError) {
+    store.modal = {
+      ...modal,
+      busy: false,
+      error: errorMessage(requestError, '保存失败，请稍后重试。'),
+    };
+  }
+}
+
+export async function confirmDeleteField(onDone) {
+  const modal = store.modal;
+  if (!modal || modal.type !== 'delete-field' || modal.busy) return;
+  store.modal = { ...modal, busy: true, error: '' };
+  try {
+    const data = await apiDelete(
+      `/api/projects/${encodeURIComponent(modal.projectId)}/tables/${encodeURIComponent(
+        modal.tableKey
+      )}/fields/${encodeURIComponent(modal.fieldKey)}`
+    );
+    store.modal = null;
+    applyProjectPayload(data);
+    toastSuccess(`已删除字段「${modal.fieldKey}」`);
+    if (onDone) onDone(modal);
+  } catch (requestError) {
+    store.modal = {
+      ...modal,
+      busy: false,
+      error: errorMessage(requestError, '删除失败，请稍后重试。'),
     };
   }
 }

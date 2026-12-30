@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    build_model, build_model_with_overrides, AddedTableSpec, DatabaseSpec, ModelData,
-    ProjectSummary, SchemaOverrides,
+    build_model, build_model_with_overrides, AddedFieldSpec, AddedTableSpec, DatabaseSpec, Field,
+    FieldOverrideSpec, ModelData, ProjectSummary, SchemaOverrides, TableOverrideSpec,
 };
 
 const INDEX_VERSION: u32 = 1;
@@ -26,6 +26,12 @@ const MAX_PROJECT_DESCRIPTION_CHARS: usize = 300;
 const MAX_DATABASE_NAME_CHARS: usize = 80;
 const MAX_TABLE_KEY_CHARS: usize = 64;
 const MAX_TABLE_NAME_CHARS: usize = 80;
+const MAX_FIELD_KEY_CHARS: usize = 64;
+const MAX_FIELD_NAME_CHARS: usize = 80;
+const MAX_FIELD_TYPE_CHARS: usize = 64;
+const MAX_FIELD_LENGTH_CHARS: usize = 32;
+const MAX_FIELD_COMMENT_CHARS: usize = 300;
+const MAX_FIELD_DEFAULT_CHARS: usize = 200;
 const MAX_HOST_CHARS: usize = 255;
 const MAX_DB_NAME_CHARS: usize = 128;
 const MAX_DRIVER_CHARS: usize = 255;
@@ -45,10 +51,39 @@ pub struct DatabaseInfoUpdate {
     pub driver: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct FieldEdit {
+    pub key: String,
+    pub name: String,
+    pub comment: String,
+    pub data_type: String,
+    pub length: String,
+    pub scale: String,
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub auto_increment: bool,
+    pub default_value: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CleanField {
+    key: String,
+    name: String,
+    comment: String,
+    data_type: String,
+    length: String,
+    scale: String,
+    primary_key: bool,
+    not_null: bool,
+    auto_increment: bool,
+    default_value: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableEditError {
     ProjectNotFound,
     TableNotFound,
+    FieldNotFound,
     Invalid(String),
     Storage(String),
 }
@@ -58,6 +93,7 @@ impl TableEditError {
         match self {
             TableEditError::ProjectNotFound => "项目不存在或已被移除。".to_string(),
             TableEditError::TableNotFound => "数据表不存在或已被移除。".to_string(),
+            TableEditError::FieldNotFound => "字段不存在或已被移除。".to_string(),
             TableEditError::Invalid(message) | TableEditError::Storage(message) => message.clone(),
         }
     }
@@ -776,6 +812,7 @@ impl ProjectStore {
             name: clean_name,
             comment: String::new(),
             group_id: effective_group_id,
+            fields: Vec::new(),
         });
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
@@ -816,14 +853,330 @@ impl ProjectStore {
             .position(|table| table.key == target_key)
         {
             overrides.added_tables.remove(index);
-        } else if !overrides
-            .deleted_tables
-            .iter()
-            .any(|key| key == &target_key)
-        {
-            overrides.deleted_tables.push(target_key);
+        } else {
+            let mut original_key = target_key.clone();
+            if let Some(index) = overrides
+                .table_overrides
+                .iter()
+                .position(|spec| override_table_key(spec) == target_key)
+            {
+                let removed = overrides.table_overrides.remove(index);
+                original_key = removed.original_key.trim().to_string();
+            }
+            if !overrides
+                .deleted_tables
+                .iter()
+                .any(|key| key == &original_key)
+            {
+                overrides.deleted_tables.push(original_key);
+            }
         }
 
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Edit a table's key, display name and group.  Works for both original
+    /// tables (stored as an override) and custom tables.
+    pub fn update_table(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        key: &str,
+        name: &str,
+        group_id: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
+        let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
+        let target_key = table_key.trim().to_string();
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let groups = model_groups(&current.model);
+        let current_table = groups
+            .iter()
+            .flat_map(|(_, _, tables)| tables.iter())
+            .find(|(key, _)| key == &target_key);
+        let Some((_, _)) = current_table else {
+            return Err(TableEditError::TableNotFound);
+        };
+        if let Some((existing_key, _)) = groups
+            .iter()
+            .flat_map(|(_, _, tables)| tables.iter())
+            .find(|(key, _)| key != &target_key && key.eq_ignore_ascii_case(&clean_key))
+        {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名数据表「{existing_key}」，请换一个名称。"
+            )));
+        }
+        let current_group_id = groups
+            .iter()
+            .find(|(_, _, tables)| tables.iter().any(|(key, _)| key == &target_key))
+            .map(|(group_id, _, _)| group_id.clone())
+            .unwrap_or_default();
+        let requested_group = group_id.trim();
+        let effective_group_id = if groups.is_empty() {
+            String::new()
+        } else if requested_group.is_empty() {
+            current_group_id
+        } else if groups.iter().any(|(id, _, _)| id == requested_group) {
+            requested_group.to_string()
+        } else {
+            return Err(TableEditError::Invalid("所属分组不存在。".to_string()));
+        };
+
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(table) = overrides
+            .added_tables
+            .iter_mut()
+            .find(|table| table.key == target_key)
+        {
+            table.key = clean_key;
+            table.name = clean_name;
+            table.group_id = effective_group_id;
+        } else if let Some(index) = find_table_override_index(&overrides, &target_key) {
+            let spec = &mut overrides.table_overrides[index];
+            spec.key = Some(clean_key);
+            spec.name = Some(clean_name);
+            spec.group_id = Some(effective_group_id);
+        } else {
+            overrides.table_overrides.push(TableOverrideSpec {
+                original_key: target_key,
+                key: Some(clean_key),
+                name: Some(clean_name),
+                group_id: Some(effective_group_id),
+                ..Default::default()
+            });
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Add a custom field to an existing table (original or custom).
+    pub fn add_field(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        input: &FieldEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
+        let table_key = table_key.trim().to_string();
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let Some(table) = find_model_table(&current.model, &table_key) else {
+            return Err(TableEditError::TableNotFound);
+        };
+        if let Some(existing) = table
+            .fields
+            .iter()
+            .find(|field| field.key.eq_ignore_ascii_case(&clean.key))
+        {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名字段「{}」，请换一个名称。",
+                existing.key
+            )));
+        }
+        let used_ids = used_field_ids(&current.model);
+        let now_ms = unix_ms();
+        let new_id = loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("fld-{now_ms:x}-{counter:x}");
+            if !used_ids.contains(&candidate) {
+                break candidate;
+            }
+        };
+
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(table_spec) = overrides
+            .added_tables
+            .iter_mut()
+            .find(|table| table.key == table_key)
+        {
+            table_spec.fields.push(clean.into_added(new_id));
+        } else {
+            let index = ensure_table_override_index(&mut overrides, &table_key);
+            overrides.table_overrides[index]
+                .added_fields
+                .push(clean.into_added(new_id));
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Update a field's key, Chinese name, type, constraints, default value and
+    /// comment.
+    pub fn update_field(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        field_key: &str,
+        input: &FieldEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
+        let table_key = table_key.trim().to_string();
+        let field_key = field_key.trim().to_string();
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let Some(table) = find_model_table(&current.model, &table_key) else {
+            return Err(TableEditError::TableNotFound);
+        };
+        let Some(current_field) = table.fields.iter().find(|field| field.key == field_key) else {
+            return Err(TableEditError::FieldNotFound);
+        };
+        if let Some(existing) = table
+            .fields
+            .iter()
+            .find(|field| field.key != field_key && field.key.eq_ignore_ascii_case(&clean.key))
+        {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名字段「{}」，请换一个名称。",
+                existing.key
+            )));
+        }
+
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(table_spec) = overrides
+            .added_tables
+            .iter_mut()
+            .find(|table| table.key == table_key)
+        {
+            let Some(field_spec) = table_spec
+                .fields
+                .iter_mut()
+                .find(|field| field.key == field_key)
+            else {
+                return Err(TableEditError::FieldNotFound);
+            };
+            clean.apply_to_added(field_spec);
+        } else {
+            let index = ensure_table_override_index(&mut overrides, &table_key);
+            let spec = &mut overrides.table_overrides[index];
+            if let Some(field_spec) = spec
+                .added_fields
+                .iter_mut()
+                .find(|field| field.key == field_key)
+            {
+                clean.apply_to_added(field_spec);
+            } else {
+                let existing_index = spec
+                    .field_overrides
+                    .iter()
+                    .position(|field| override_field_key(field) == field_key);
+                let existing = existing_index.map(|i| spec.field_overrides[i].clone());
+                let original_key = existing
+                    .as_ref()
+                    .map(|field| field.original_key.trim().to_string())
+                    .filter(|key| !key.is_empty())
+                    .unwrap_or_else(|| field_key.clone());
+                let next_override =
+                    clean.into_override(original_key, existing.as_ref(), current_field);
+                if let Some(i) = existing_index {
+                    spec.field_overrides[i] = next_override;
+                } else {
+                    spec.field_overrides.push(next_override);
+                }
+            }
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Delete a field from a table.  Original fields are hidden via overrides;
+    /// custom fields are removed from their added list.
+    pub fn remove_field(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        field_key: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let table_key = table_key.trim().to_string();
+        let field_key = field_key.trim().to_string();
+        let projects = self
+            .projects
+            .write()
+            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let Some(table) = find_model_table(&current.model, &table_key) else {
+            return Err(TableEditError::TableNotFound);
+        };
+        if !table.fields.iter().any(|field| field.key == field_key) {
+            return Err(TableEditError::FieldNotFound);
+        }
+
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(table_spec) = overrides
+            .added_tables
+            .iter_mut()
+            .find(|table| table.key == table_key)
+        {
+            let Some(index) = table_spec
+                .fields
+                .iter()
+                .position(|field| field.key == field_key)
+            else {
+                return Err(TableEditError::FieldNotFound);
+            };
+            table_spec.fields.remove(index);
+        } else {
+            let index = ensure_table_override_index(&mut overrides, &table_key);
+            let spec = &mut overrides.table_overrides[index];
+            if let Some(index) = spec
+                .added_fields
+                .iter()
+                .position(|field| field.key == field_key)
+            {
+                spec.added_fields.remove(index);
+            } else {
+                let existing_index = spec
+                    .field_overrides
+                    .iter()
+                    .position(|field| override_field_key(field) == field_key);
+                let original_key = if let Some(index) = existing_index {
+                    spec.field_overrides
+                        .remove(index)
+                        .original_key
+                        .trim()
+                        .to_string()
+                } else {
+                    field_key.clone()
+                };
+                if !spec
+                    .deleted_fields
+                    .iter()
+                    .any(|key| key.trim() == original_key)
+                {
+                    spec.deleted_fields.push(original_key);
+                }
+            }
+        }
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
@@ -927,6 +1280,200 @@ impl ProjectStore {
         *projects = next_projects;
         Ok(true)
     }
+}
+
+impl CleanField {
+    fn into_added(self, id: String) -> AddedFieldSpec {
+        AddedFieldSpec {
+            id,
+            key: self.key,
+            name: self.name,
+            comment: self.comment,
+            data_type: self.data_type,
+            length: self.length,
+            scale: self.scale,
+            primary_key: self.primary_key,
+            not_null: self.not_null,
+            auto_increment: self.auto_increment,
+            default_value: self.default_value,
+        }
+    }
+
+    fn apply_to_added(&self, spec: &mut AddedFieldSpec) {
+        spec.key = self.key.clone();
+        spec.name = self.name.clone();
+        spec.comment = self.comment.clone();
+        spec.data_type = self.data_type.clone();
+        spec.length = self.length.clone();
+        spec.scale = self.scale.clone();
+        spec.primary_key = self.primary_key;
+        spec.not_null = self.not_null;
+        spec.auto_increment = self.auto_increment;
+        spec.default_value = self.default_value.clone();
+    }
+
+    fn into_override(
+        self,
+        original_key: String,
+        existing: Option<&FieldOverrideSpec>,
+        current: &Field,
+    ) -> FieldOverrideSpec {
+        let data_type = if self.data_type != current.base_type {
+            Some(self.data_type)
+        } else {
+            existing.and_then(|field| field.data_type.clone())
+        };
+        let length = if self.length != current.length {
+            Some(self.length)
+        } else {
+            existing.and_then(|field| field.length.clone())
+        };
+        let scale = if self.scale != current.scale {
+            Some(self.scale)
+        } else {
+            existing.and_then(|field| field.scale.clone())
+        };
+        FieldOverrideSpec {
+            original_key,
+            key: self.key,
+            name: self.name,
+            comment: self.comment,
+            data_type,
+            length,
+            scale,
+            primary_key: self.primary_key,
+            not_null: self.not_null,
+            auto_increment: self.auto_increment,
+            default_value: self.default_value,
+        }
+    }
+}
+
+fn override_table_key(spec: &TableOverrideSpec) -> String {
+    spec.key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| spec.original_key.trim().to_string())
+}
+
+fn override_field_key(spec: &FieldOverrideSpec) -> String {
+    let key = spec.key.trim();
+    if key.is_empty() {
+        spec.original_key.trim().to_string()
+    } else {
+        key.to_string()
+    }
+}
+
+fn find_table_override_index(overrides: &SchemaOverrides, table_key: &str) -> Option<usize> {
+    overrides
+        .table_overrides
+        .iter()
+        .position(|spec| override_table_key(spec) == table_key)
+}
+
+fn ensure_table_override_index(overrides: &mut SchemaOverrides, table_key: &str) -> usize {
+    if let Some(index) = find_table_override_index(overrides, table_key) {
+        index
+    } else {
+        overrides.table_overrides.push(TableOverrideSpec {
+            original_key: table_key.to_string(),
+            ..Default::default()
+        });
+        overrides.table_overrides.len() - 1
+    }
+}
+
+fn model_groups(model: &ModelData) -> SchemaGroups {
+    model
+        .databases
+        .first()
+        .map(|db| {
+            db.detail
+                .groups
+                .iter()
+                .map(|group| {
+                    (
+                        group.id.clone(),
+                        group.name.clone(),
+                        group
+                            .tables
+                            .iter()
+                            .map(|table| (table.key.clone(), table.id.clone()))
+                            .collect(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn find_model_table<'a>(model: &'a ModelData, table_key: &str) -> Option<&'a crate::model::Table> {
+    model
+        .databases
+        .first()?
+        .detail
+        .groups
+        .iter()
+        .flat_map(|group| group.tables.iter())
+        .find(|table| table.key == table_key)
+}
+
+fn used_field_ids(model: &ModelData) -> HashSet<String> {
+    model
+        .databases
+        .first()
+        .map(|db| {
+            db.detail
+                .groups
+                .iter()
+                .flat_map(|group| group.tables.iter())
+                .flat_map(|table| table.fields.iter())
+                .map(|field| field.id.clone())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_field_edit(input: &FieldEdit) -> Result<CleanField, String> {
+    Ok(CleanField {
+        key: normalize_field_key(&input.key)?,
+        name: normalize_limited_text(&input.name, "中文名称", MAX_FIELD_NAME_CHARS)?,
+        comment: normalize_limited_text(&input.comment, "备注", MAX_FIELD_COMMENT_CHARS)?,
+        data_type: normalize_limited_text(&input.data_type, "数据类型", MAX_FIELD_TYPE_CHARS)?,
+        length: normalize_limited_text(&input.length, "长度", MAX_FIELD_LENGTH_CHARS)?,
+        scale: normalize_limited_text(&input.scale, "精度", MAX_FIELD_LENGTH_CHARS)?,
+        primary_key: input.primary_key,
+        not_null: input.not_null,
+        auto_increment: input.auto_increment,
+        default_value: normalize_limited_text(
+            &input.default_value,
+            "默认值",
+            MAX_FIELD_DEFAULT_CHARS,
+        )?,
+    })
+}
+
+fn normalize_field_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("字段名不能为空。".to_string());
+    }
+    if key.chars().count() > MAX_FIELD_KEY_CHARS {
+        return Err(format!("字段名不能超过 {MAX_FIELD_KEY_CHARS} 个字符。"));
+    }
+    if !key
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '$')
+    {
+        return Err(
+            "字段名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。".to_string(),
+        );
+    }
+    Ok(key.to_string())
 }
 
 fn rebuild_project_with_databases(
@@ -1934,6 +2481,362 @@ mod tests {
         assert_eq!(after_cleanup.model.project.relation_count, 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edits_table_metadata_and_fields_and_persists() {
+        let dir = temp_store_dir("fields");
+        let source = sample_source();
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.import_str("巡检项目.json", &source).unwrap();
+        let pid = created.view().id.clone();
+
+        let find_table = |view: &ProjectView, key: &str| {
+            view.model.databases[0]
+                .detail
+                .groups
+                .iter()
+                .flat_map(|group| group.tables.iter())
+                .find(|table| table.key == key)
+                .cloned()
+                .unwrap()
+        };
+
+        // Rename an original table, change its display name and move its group.
+        let moved = store
+            .update_table(
+                &pid,
+                "inspection_map_data",
+                "map_data_v2",
+                " 地图数据 ",
+                "slsd",
+            )
+            .unwrap();
+        let map_table = find_table(&moved, "map_data_v2");
+        assert_eq!(map_table.name, "地图数据");
+        assert_eq!(map_table.group_id, "slsd");
+        assert_eq!(map_table.group_name, "水利水电");
+        assert_eq!(map_table.field_count, 8);
+        assert_eq!(moved.model.databases[0].detail.groups[0].table_count, 20);
+        assert_eq!(moved.model.databases[0].detail.groups[1].table_count, 36);
+        assert_eq!(moved.model.project.table_count, 56);
+        assert!(moved.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .all(|table| table.key != "inspection_map_data"));
+        assert!(matches!(
+            store
+                .update_table(&pid, "map_data_v2", "inspection_line", "", "slsd")
+                .unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .update_table(&pid, "map_data_v2", "map_data_v2", "", "missing")
+                .unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert_eq!(
+            store
+                .update_table(&pid, "missing_table", "x", "", "sl")
+                .unwrap_err(),
+            TableEditError::TableNotFound
+        );
+
+        // Add a custom field, update an original field (keeping its domain
+        // type mapping when only the Chinese name changes), and update another.
+        let added = store
+            .add_field(
+                &pid,
+                "map_data_v2",
+                &FieldEdit {
+                    key: " REMARK2 ".into(),
+                    name: " 备注2 ".into(),
+                    comment: " 字段说明 ".into(),
+                    data_type: " VARCHAR ".into(),
+                    length: " 128 ".into(),
+                    scale: String::new(),
+                    primary_key: false,
+                    not_null: true,
+                    auto_increment: false,
+                    default_value: " '' ".into(),
+                },
+            )
+            .unwrap();
+        let map_table = find_table(&added, "map_data_v2");
+        assert_eq!(map_table.field_count, 9);
+        assert_eq!(added.model.project.field_count, 751);
+        let remark = map_table
+            .fields
+            .iter()
+            .find(|f| f.key == "REMARK2")
+            .unwrap();
+        assert_eq!(remark.name, "备注2");
+        assert_eq!(remark.comment, "字段说明");
+        assert_eq!(remark.display_type, "VARCHAR(128)");
+        assert_eq!(remark.type_origin, "explicit");
+        assert!(remark.not_null);
+        assert_eq!(remark.default_value, "''");
+        assert!(remark.id.starts_with("fld-"));
+
+        let renamed_field = store
+            .update_field(
+                &pid,
+                "map_data_v2",
+                "RECORD_ID",
+                &FieldEdit {
+                    key: "RECORD_ID".into(),
+                    name: "巡查记录编号".into(),
+                    comment: "业务编号".into(),
+                    data_type: "VARCHAR".into(),
+                    length: "32".into(),
+                    scale: String::new(),
+                    primary_key: false,
+                    not_null: false,
+                    auto_increment: false,
+                    default_value: String::new(),
+                },
+            )
+            .unwrap();
+        let map_table = find_table(&renamed_field, "map_data_v2");
+        let record = map_table
+            .fields
+            .iter()
+            .find(|f| f.key == "RECORD_ID")
+            .unwrap();
+        assert_eq!(record.name, "巡查记录编号");
+        assert_eq!(record.comment, "业务编号");
+        let map_override = renamed_field
+            .model
+            .schema_overrides
+            .table_overrides
+            .iter()
+            .find(|spec| spec.original_key == "inspection_map_data")
+            .unwrap();
+        let record_override = map_override
+            .field_overrides
+            .iter()
+            .find(|field| field.original_key == "RECORD_ID")
+            .unwrap();
+        assert!(record_override.data_type.is_none());
+        assert!(record_override.length.is_none());
+
+        let typed = store
+            .update_field(
+                &pid,
+                "map_data_v2",
+                "TIME",
+                &FieldEdit {
+                    key: "COLLECT_TIME".into(),
+                    name: "采集时间".into(),
+                    comment: String::new(),
+                    data_type: "TIMESTAMP".into(),
+                    length: "6".into(),
+                    scale: String::new(),
+                    primary_key: false,
+                    not_null: true,
+                    auto_increment: false,
+                    default_value: "CURRENT_TIMESTAMP".into(),
+                },
+            )
+            .unwrap();
+        let map_table = find_table(&typed, "map_data_v2");
+        let collect_time = map_table
+            .fields
+            .iter()
+            .find(|f| f.key == "COLLECT_TIME")
+            .unwrap();
+        assert_eq!(collect_time.display_type, "TIMESTAMP(6)");
+        assert_eq!(collect_time.type_origin, "explicit");
+        assert!(collect_time.not_null);
+        assert_eq!(collect_time.default_value, "CURRENT_TIMESTAMP");
+        assert!(map_table.fields.iter().all(|f| f.key != "TIME"));
+
+        // Duplicate field keys are rejected case-insensitively.
+        assert!(matches!(
+            store
+                .add_field(
+                    &pid,
+                    "map_data_v2",
+                    &FieldEdit {
+                        key: "record_id".into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err(),
+            TableEditError::Invalid(message) if message.contains("已存在同名字段")
+        ));
+
+        // Delete a custom field and an original field.
+        let after_delete_custom = store.remove_field(&pid, "map_data_v2", "REMARK2").unwrap();
+        let after_delete_original = store.remove_field(&pid, "map_data_v2", "LGTD").unwrap();
+        let map_table = find_table(&after_delete_original, "map_data_v2");
+        assert_eq!(map_table.field_count, 7);
+        assert!(map_table.fields.iter().all(|f| f.key != "LGTD"));
+        assert_eq!(after_delete_custom.model.project.field_count, 750);
+        assert_eq!(after_delete_original.model.project.field_count, 749);
+        assert_eq!(
+            store
+                .remove_field(&pid, "map_data_v2", "NO_SUCH_FIELD")
+                .unwrap_err(),
+            TableEditError::FieldNotFound
+        );
+
+        // Renaming a table and field also remaps relations.  Inspection item
+        // participates in the diagram as a source table.
+        let item_group = {
+            let view = store.get(&pid).unwrap();
+            view.model.databases[0]
+                .detail
+                .groups
+                .iter()
+                .find(|group| {
+                    group
+                        .tables
+                        .iter()
+                        .any(|table| table.key == "inspection_item")
+                })
+                .unwrap()
+                .id
+                .clone()
+        };
+        store
+            .update_table(
+                &pid,
+                "inspection_item",
+                "inspection_item_v2",
+                "巡检项V2",
+                &item_group,
+            )
+            .unwrap();
+        let renamed_field = store
+            .update_field(
+                &pid,
+                "inspection_item_v2",
+                "ID",
+                &FieldEdit {
+                    key: "ITEM_PK".into(),
+                    name: "主键".into(),
+                    data_type: "VARCHAR".into(),
+                    length: "32".into(),
+                    primary_key: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let relation = renamed_field.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| relation.source_table == "inspection_item_v2")
+            .expect("renamed table should keep relations");
+        assert_eq!(relation.source_table_name, "巡检项V2");
+        assert_eq!(relation.source_field, "ITEM_PK");
+        assert!(renamed_field.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .all(|relation| relation.source_table != "inspection_item"
+                && relation.target_table != "inspection_item"));
+
+        // Custom tables support the same metadata + field edits.
+        store
+            .add_table(&pid, "audit_log", "审计日志", "sl")
+            .unwrap();
+        store
+            .update_table(&pid, "audit_log", "audit_trail", "审计轨迹", "slsd")
+            .unwrap();
+        store
+            .add_field(
+                &pid,
+                "audit_trail",
+                &FieldEdit {
+                    key: "ACTION".into(),
+                    name: "动作".into(),
+                    data_type: "VARCHAR".into(),
+                    length: "64".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let with_custom = store
+            .update_field(
+                &pid,
+                "audit_trail",
+                "ACTION",
+                &FieldEdit {
+                    key: "ACTION_TYPE".into(),
+                    name: "动作类型".into(),
+                    data_type: "VARCHAR".into(),
+                    length: "128".into(),
+                    primary_key: false,
+                    not_null: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let custom = find_table(&with_custom, "audit_trail");
+        assert_eq!(custom.name, "审计轨迹");
+        assert_eq!(custom.group_id, "slsd");
+        assert_eq!(custom.field_count, 1);
+        assert_eq!(custom.fields[0].key, "ACTION_TYPE");
+        assert_eq!(custom.fields[0].display_type, "VARCHAR(128)");
+        let after_custom_delete = store
+            .remove_field(&pid, "audit_trail", "ACTION_TYPE")
+            .unwrap();
+        assert_eq!(
+            find_table(&after_custom_delete, "audit_trail").field_count,
+            0
+        );
+
+        // Persist across reopen.
+        drop(store);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        let view = reopened.get(&pid).unwrap();
+        let map_table = find_table(&view, "map_data_v2");
+        assert_eq!(map_table.name, "地图数据");
+        assert_eq!(map_table.group_name, "水利水电");
+        assert_eq!(map_table.field_count, 7);
+        assert!(map_table.fields.iter().any(|f| {
+            f.key == "COLLECT_TIME"
+                && f.display_type == "TIMESTAMP(6)"
+                && f.default_value == "CURRENT_TIMESTAMP"
+        }));
+        let item = find_table(&view, "inspection_item_v2");
+        assert_eq!(item.name, "巡检项V2");
+        assert!(item.fields.iter().any(|f| f.key == "ITEM_PK"));
+        assert_eq!(find_table(&view, "audit_trail").field_count, 0);
+        assert!(view.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .any(|relation| relation.source_table == "inspection_item_v2"
+                && relation.source_field == "ITEM_PK"));
+
+        // Deleting a renamed original table hides its raw key, not the new key.
+        let removed = reopened.remove_table(&pid, "inspection_item_v2").unwrap();
+        assert!(removed
+            .model
+            .schema_overrides
+            .deleted_tables
+            .iter()
+            .any(|key| key == "inspection_item"));
+        assert!(find_table_safe(&removed, "inspection_item").is_none());
+        assert!(find_table_safe(&removed, "inspection_item_v2").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn find_table_safe(view: &ProjectView, key: &str) -> Option<crate::model::Table> {
+        view.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .find(|table| table.key == key)
+            .cloned()
     }
 
     #[test]
