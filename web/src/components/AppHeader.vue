@@ -16,10 +16,10 @@ const props = defineProps({
 <template>
   <header v-if="mode === 'site'" class="site-header">
     <div class="container header-inner">
-      <router-link class="brand" to="/" aria-label="DBV 项目库">
+      <router-link class="brand" to="/" aria-label="dbManer 项目库">
         <span class="brand-mark"><DatabaseOutlined /></span>
         <span class="brand-copy">
-          <span class="brand-name">DBV</span>
+          <span class="brand-name">dbManer</span>
           <span class="brand-sub">数据库结构浏览器</span>
         </span>
       </router-link>
@@ -35,10 +35,10 @@ const props = defineProps({
 
   <header v-else class="topbar">
     <div class="topbar-inner">
-      <router-link class="brand" to="/" aria-label="DBV 项目库">
+      <router-link class="brand" to="/" aria-label="dbManer 项目库">
         <span class="brand-mark"><DatabaseOutlined /></span>
         <span class="brand-copy">
-          <span class="brand-name">DBV</span>
+          <span class="brand-name">dbManer</span>
           <span class="brand-sub">数据库结构浏览器</span>
         </span>
       </router-link>

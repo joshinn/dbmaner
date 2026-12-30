@@ -205,7 +205,7 @@ function onFilesChange(event) {
       </section>
 
       <footer class="container home-footer">
-        <span>DBV · 本地运行，导入的项目仅保存在本机</span>
+        <span>dbManer · 本地运行，导入的项目仅保存在本机</span>
         <span>支持导入多个 JSON 项目</span>
       </footer>
     </main>

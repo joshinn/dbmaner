@@ -472,7 +472,7 @@ impl ProjectStore {
         let mut projects = self
             .projects
             .write()
-            .map_err(|_| "项目库状态异常，请重启 DBV 后重试。".to_string())?;
+            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
 
         if let Some(existing) = projects
             .iter()
@@ -510,7 +510,7 @@ impl ProjectStore {
         let mut projects = self
             .projects
             .write()
-            .map_err(|_| "项目库状态异常，请重启 DBV 后重试。".to_string())?;
+            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
         self.persist_new_project(&mut projects, file_name, source, model)
     }
 
@@ -589,7 +589,7 @@ impl ProjectStore {
         let mut projects = self
             .projects
             .write()
-            .map_err(|_| "项目库状态异常，请重启 DBV 后重试。".to_string())?;
+            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
         let Some(position) = projects.iter().position(|project| project.id == id) else {
             return Ok(None);
         };
@@ -701,7 +701,7 @@ impl ProjectStore {
         };
 
         let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
         })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
@@ -761,7 +761,7 @@ impl ProjectStore {
     ) -> Result<ProjectView, DatabaseEditError> {
         let clean_name = normalize_database_name(name).map_err(DatabaseEditError::Invalid)?;
         let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
         })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
@@ -794,7 +794,7 @@ impl ProjectStore {
         let clean_name =
             normalize_database_name(&update.name).map_err(DatabaseEditError::Invalid)?;
         let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
         })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
@@ -918,10 +918,9 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
         let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1009,10 +1008,9 @@ impl ProjectStore {
         table_key: &str,
     ) -> Result<ProjectView, TableEditError> {
         let target_key = table_key.trim().to_string();
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1066,10 +1064,9 @@ impl ProjectStore {
     /// under every database of the project, even when initially empty.
     pub fn add_group(&self, project_id: &str, name: &str) -> Result<ProjectView, TableEditError> {
         let clean_name = normalize_group_name(name).map_err(TableEditError::Invalid)?;
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1137,10 +1134,9 @@ impl ProjectStore {
         let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
         let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
         let target_key = table_key.trim().to_string();
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1227,10 +1223,9 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
         let table_key = table_key.trim().to_string();
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1289,10 +1284,9 @@ impl ProjectStore {
         let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
         let table_key = table_key.trim().to_string();
         let field_key = field_key.trim().to_string();
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1388,10 +1382,9 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let table_key = table_key.trim().to_string();
         let field_key = field_key.trim().to_string();
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1467,10 +1460,9 @@ impl ProjectStore {
         project_id: &str,
         input: &RelationEdit,
     ) -> Result<ProjectView, TableEditError> {
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1508,7 +1500,7 @@ impl ProjectStore {
         let now_ms = unix_ms();
         let new_id = loop {
             let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
-            let candidate = format!("dbv-rel-{now_ms:x}-{counter:x}");
+            let candidate = format!("dbManer-rel-{now_ms:x}-{counter:x}");
             if !used_ids.contains(&candidate) {
                 break candidate;
             }
@@ -1538,10 +1530,9 @@ impl ProjectStore {
         input: &RelationEdit,
     ) -> Result<ProjectView, TableEditError> {
         let target_id = relation_id.trim().to_string();
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1596,10 +1587,9 @@ impl ProjectStore {
         relation_id: &str,
     ) -> Result<ProjectView, TableEditError> {
         let target_id = relation_id.trim().to_string();
-        let projects = self
-            .projects
-            .write()
-            .map_err(|_| TableEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into()))?;
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1624,7 +1614,7 @@ impl ProjectStore {
         } else {
             false
         };
-        if !(removed_override && target_id.starts_with("dbv-rel-"))
+        if !(removed_override && target_id.starts_with("dbManer-rel-"))
             && !overrides
                 .deleted_relations
                 .iter()
@@ -1646,7 +1636,7 @@ impl ProjectStore {
         database_id: &str,
     ) -> Result<ProjectView, DatabaseEditError> {
         let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 DBV 后重试。".into())
+            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
         })?;
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
@@ -1712,7 +1702,7 @@ impl ProjectStore {
         let mut projects = self
             .projects
             .write()
-            .map_err(|_| "项目库状态异常，请重启 DBV 后重试。".to_string())?;
+            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
         let Some(position) = projects.iter().position(|project| project.id == id) else {
             return Ok(false);
         };
@@ -2062,7 +2052,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "dbv".to_string());
+        .unwrap_or_else(|| "dbManer".to_string());
     let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
 
@@ -2267,7 +2257,10 @@ mod tests {
 
     fn temp_store_dir(label: &str) -> PathBuf {
         let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("dbv-store-{label}-{}-{nonce}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "dbManer-store-{label}-{}-{nonce}",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -3916,7 +3909,7 @@ mod tests {
             .clone();
         assert_eq!(added_relation.relation, "1:1");
         assert_eq!(added_relation.diagram, "巡检关系图");
-        assert!(added_relation.id.starts_with("dbv-rel-"));
+        assert!(added_relation.id.starts_with("dbManer-rel-"));
         assert!(!added_relation.source_table_name.is_empty());
         assert!(!added_relation.target_table_name.is_empty());
         let added_id = added_relation.id.clone();

@@ -223,15 +223,15 @@ pub struct DatabaseSpec {
 pub struct SchemaOverrides {
     /// Keys of tables from the original JSON that are hidden.
     pub deleted_tables: Vec<String>,
-    /// Tables created in DBV.
+    /// Tables created in dbManer.
     pub added_tables: Vec<AddedTableSpec>,
     /// Edits applied to tables from the original JSON (rename, move, fields).
     pub table_overrides: Vec<TableOverrideSpec>,
-    /// Groups created in DBV.
+    /// Groups created in dbManer.
     pub added_groups: Vec<AddedGroupSpec>,
-    /// Raw relation ids hidden in DBV.
+    /// Raw relation ids hidden in dbManer.
     pub deleted_relations: Vec<String>,
-    /// Relations edited or created in DBV.
+    /// Relations edited or created in dbManer.
     pub relation_overrides: Vec<RelationSpec>,
 }
 
@@ -808,7 +808,7 @@ pub fn build_model_with_overrides(
 
     // Keep only relations whose endpoints are still visible original tables.
     // Custom tables have no raw relations of their own, but relations edited
-    // or created in DBV are merged afterwards.  Renamed tables and fields are
+    // or created in dbManer are merged afterwards.  Renamed tables and fields are
     // remapped to their effective names.
     let retained_base_keys: HashSet<&str> = raw
         .entities
@@ -1305,7 +1305,7 @@ fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
 }
 
 /// Build a downloadable model document in the same JSON shape as the
-/// originally imported file, with all DBV edits merged in.  JDBC credentials
+/// originally imported file, with all dbManer edits merged in.  JDBC credentials
 /// are intentionally stripped from exported connection properties.
 pub fn export_model_json(
     source: &str,
@@ -1405,7 +1405,7 @@ fn ensure_type_support_id(root: &mut Map<String, Value>, support_key: &str) -> S
         .collect::<String>()
         .to_ascii_lowercase();
     let base = format!(
-        "dbv-type-{}",
+        "dbManer-type-{}",
         if slug.is_empty() {
             "custom".to_string()
         } else {
@@ -1865,7 +1865,7 @@ fn collect_export_table_identities(
         };
         let mut entity_id = value_str(obj, "id").trim().to_string();
         if entity_id.is_empty() {
-            let base = format!("dbv-entity-{}", index + 1);
+            let base = format!("dbManer-entity-{}", index + 1);
             let mut candidate = base.clone();
             let mut suffix = 2;
             while used_entity_ids.contains(&candidate) {
@@ -1891,7 +1891,7 @@ fn collect_export_table_identities(
             let field_key = value_str(field_obj, "defKey").trim().to_string();
             let mut field_id = value_str(field_obj, "id").trim().to_string();
             if field_id.is_empty() {
-                field_id = format!("dbv-field-{}-{}", index + 1, field_index + 1);
+                field_id = format!("dbManer-field-{}-{}", index + 1, field_index + 1);
                 field_obj.insert("id".to_string(), Value::String(field_id.clone()));
             }
             field_entities.insert((table_key.clone(), field_key), field_id);
@@ -1920,16 +1920,16 @@ fn ensure_export_diagram(root: &mut Map<String, Value>, name: &str) -> usize {
     }
     let index = diagrams.len();
     let def_key = if target_name.is_empty() {
-        "dbv-diagrams".to_string()
+        "dbManer-diagrams".to_string()
     } else {
-        format!("dbv-diagram-{}", index + 1)
+        format!("dbManer-diagram-{}", index + 1)
     };
     diagrams.push(json!({
         "defKey": def_key,
         "defName": lookup,
         "relationType": "",
         "canvasData": { "cells": [] },
-        "id": format!("dbv-diagram-id-{}", index + 1),
+        "id": format!("dbManer-diagram-id-{}", index + 1),
         "comment": "",
     }));
     index
@@ -1953,7 +1953,7 @@ fn ensure_export_table_cell(cells: &mut Vec<Value>, entity_id: &str) -> String {
         .map(|obj| value_str(obj, "id").trim().to_string())
         .filter(|id| !id.is_empty())
         .collect();
-    let base = format!("dbv-table-{entity_id}");
+    let base = format!("dbManer-table-{entity_id}");
     let mut candidate = base.clone();
     let mut suffix = 2;
     while existing_ids.contains(&candidate) {

@@ -346,11 +346,11 @@ function submitActive() {
     centered
     @cancel="closeModal"
   >
-    <div v-if="modal" class="dbv-modal">
+    <div v-if="modal" class="dbmaner-modal">
       <!-- Create project -->
       <template v-if="modal.type === 'project-form'">
-        <h2 class="dbv-modal-title">新建项目</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">新建项目</h2>
+        <p class="dbmaner-modal-desc">
           输入项目名称和 describe（项目描述）。创建后可在项目概览中添加数据库和数据表，也可以随时导出为 JSON 文件。
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
@@ -374,8 +374,8 @@ function submitActive() {
             />
             <div class="modal-hint">最多 300 个字符。</div>
           </a-form-item>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">创建项目</a-button>
           </div>
@@ -384,12 +384,12 @@ function submitActive() {
 
       <!-- Remove project -->
       <template v-else-if="modal.type === 'delete-project'">
-        <h2 class="dbv-modal-title">移除项目？</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">移除项目？</h2>
+        <p class="dbmaner-modal-desc">
           确定要从本地项目库移除「<strong>{{ modal.projectName }}</strong>」吗？该项目的模型文件与导入记录将被删除，此操作无法撤销。
         </p>
-        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-        <div class="dbv-modal-actions">
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+        <div class="dbmaner-modal-actions">
           <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
           <a-button danger :loading="modal.busy" @click="onDeleteProject">
             <template #icon><DeleteOutlined /></template>
@@ -400,8 +400,8 @@ function submitActive() {
 
       <!-- Add / edit database name -->
       <template v-else-if="modal.type === 'database-form'">
-        <h2 class="dbv-modal-title">{{ modal.mode === 'edit' ? '编辑数据库名称' : '新增数据库' }}</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑数据库名称' : '新增数据库' }}</h2>
+        <p class="dbmaner-modal-desc">
           {{
             modal.mode === 'edit'
               ? '只能修改数据库名称；该数据库的引擎、连接地址等信息保持不变。'
@@ -419,8 +419,8 @@ function submitActive() {
               @input="clearError"
             />
           </a-form-item>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">
               {{ modal.mode === 'edit' ? '保存' : '添加数据库' }}
@@ -431,12 +431,12 @@ function submitActive() {
 
       <!-- Delete database -->
       <template v-else-if="modal.type === 'delete-database'">
-        <h2 class="dbv-modal-title">删除数据库？</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">删除数据库？</h2>
+        <p class="dbmaner-modal-desc">
           确定要从项目「<strong>{{ modal.projectName }}</strong>」中删除数据库「<strong>{{ modal.databaseName }}</strong>」吗？该项目的全部数据表会保留，原始 JSON 文件不会被修改。
         </p>
-        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-        <div class="dbv-modal-actions">
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+        <div class="dbmaner-modal-actions">
           <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
           <a-button danger :loading="modal.busy" @click="onDeleteDatabase">
             <template #icon><DeleteOutlined /></template>
@@ -447,8 +447,8 @@ function submitActive() {
 
       <!-- Add / edit full database info -->
       <template v-else-if="modal.type === 'database-info'">
-        <h2 class="dbv-modal-title">{{ modal.mode === 'add' ? '新增数据库' : '编辑数据库信息' }}</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'add' ? '新增数据库' : '编辑数据库信息' }}</h2>
+        <p class="dbmaner-modal-desc">
           {{
             modal.mode === 'add'
               ? '填写数据库名称、引擎与连接信息。字段类型会按所选引擎映射；选择「逻辑模型」时不绑定真实连接。'
@@ -516,8 +516,8 @@ function submitActive() {
             <InfoCircleOutlined />
             <span>「逻辑模型」仅用于展示结构，不保存主机地址、端口、数据库名和 JDBC 驱动。</span>
           </div>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">
               {{ modal.mode === 'add' ? '添加数据库' : '保存' }}
@@ -528,8 +528,8 @@ function submitActive() {
 
       <!-- Create table -->
       <template v-else-if="modal.type === 'table-form'">
-        <h2 class="dbv-modal-title">新建表</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">新建表</h2>
+        <p class="dbmaner-modal-desc">
           新表会加入当前项目的所有数据库，创建后表内暂无字段。原始 JSON 文件不会被修改。
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
@@ -560,8 +560,8 @@ function submitActive() {
               :options="tableGroups.map((group) => ({ value: group.id, label: `${group.name}（${group.tableCount} 张表）` }))"
             />
           </a-form-item>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">创建表</a-button>
           </div>
@@ -570,8 +570,8 @@ function submitActive() {
 
       <!-- Edit table -->
       <template v-else-if="modal.type === 'table-edit'">
-        <h2 class="dbv-modal-title">编辑数据表</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">编辑数据表</h2>
+        <p class="dbmaner-modal-desc">
           修改表名、显示名称或所属分组。该表属于项目级结构，修改会同步影响项目下的所有数据库；原始 JSON 文件不会被修改。
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
@@ -602,8 +602,8 @@ function submitActive() {
               :options="tableGroups.map((group) => ({ value: group.id, label: `${group.name}（${group.tableCount} 张表）` }))"
             />
           </a-form-item>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">保存</a-button>
           </div>
@@ -612,8 +612,8 @@ function submitActive() {
 
       <!-- Add / edit field -->
       <template v-else-if="modal.type === 'field-form'">
-        <h2 class="dbv-modal-title">{{ modal.mode === 'edit' ? '编辑字段' : '新增字段' }}</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑字段' : '新增字段' }}</h2>
+        <p class="dbmaner-modal-desc">
           字段属于项目级表结构，修改会同步影响项目下的所有数据库，字段类型按各数据库引擎展示；原始 JSON 文件不会被修改。
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
@@ -699,8 +699,8 @@ function submitActive() {
               该字段当前继承数据域{{ modal.domainName || modal.domainKey ? `「${modal.domainName || modal.domainKey}」` : '' }}；仅修改中文名称、约束、默认值或备注时会继续保持数据域类型映射，修改数据类型后会保存为显式类型。
             </span>
           </div>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">
               {{ modal.mode === 'edit' ? '保存' : '新增字段' }}
@@ -711,8 +711,8 @@ function submitActive() {
 
       <!-- Add / edit relation -->
       <template v-else-if="modal.type === 'relation-form'">
-        <h2 class="dbv-modal-title">{{ modal.mode === 'edit' ? '编辑关联关系' : '新增关联关系' }}</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑关联关系' : '新增关联关系' }}</h2>
+        <p class="dbmaner-modal-desc">
           关联关系属于项目级结构，修改会同步影响项目下的所有数据库；原始 JSON 文件不会被修改。
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
@@ -801,8 +801,8 @@ function submitActive() {
               />
             </a-form-item>
           </div>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">
               {{ modal.mode === 'edit' ? '保存' : '新增关联' }}
@@ -813,13 +813,13 @@ function submitActive() {
 
       <!-- Delete relation -->
       <template v-else-if="modal.type === 'delete-relation'">
-        <h2 class="dbv-modal-title">删除关联关系？</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">删除关联关系？</h2>
+        <p class="dbmaner-modal-desc">
           确定要删除关联关系「<strong>{{ modal.sourceTable }}.{{ modal.sourceField }}</strong>
           → <strong>{{ modal.targetTable }}.{{ modal.targetField }}</strong>」<template v-if="modal.relationType">（{{ modal.relationType }}）</template>吗？该操作会同步影响项目下的所有数据库，原始 JSON 文件不会被修改。
         </p>
-        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-        <div class="dbv-modal-actions">
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+        <div class="dbmaner-modal-actions">
           <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
           <a-button danger :loading="modal.busy" @click="onDeleteRelation">
             <template #icon><DeleteOutlined /></template>
@@ -830,12 +830,12 @@ function submitActive() {
 
       <!-- Delete field -->
       <template v-else-if="modal.type === 'delete-field'">
-        <h2 class="dbv-modal-title">删除字段？</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">删除字段？</h2>
+        <p class="dbmaner-modal-desc">
           确定要从数据表「<strong>{{ modal.tableKey }}</strong>」中删除字段「<strong>{{ modal.fieldKey }}</strong><template v-if="modal.fieldName">（{{ modal.fieldName }}）</template>」吗？该操作会同步影响项目下的所有数据库，原始 JSON 文件不会被修改。
         </p>
-        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-        <div class="dbv-modal-actions">
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+        <div class="dbmaner-modal-actions">
           <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
           <a-button danger :loading="modal.busy" @click="onDeleteField">
             <template #icon><DeleteOutlined /></template>
@@ -846,8 +846,8 @@ function submitActive() {
 
       <!-- Create group -->
       <template v-else-if="modal.type === 'group-form'">
-        <h2 class="dbv-modal-title">新建分组</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">新建分组</h2>
+        <p class="dbmaner-modal-desc">
           新分组会加入当前项目的所有数据库，可在编辑或新建数据表时选择该分组；原始 JSON 文件不会被修改。
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
@@ -862,8 +862,8 @@ function submitActive() {
             />
             <div class="modal-hint">必填，最长 80 个字符，同一项目内分组名称不能重复。</div>
           </a-form-item>
-          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-          <div class="dbv-modal-actions">
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
             <a-button type="primary" :loading="modal.busy" @click="submitActive">创建分组</a-button>
           </div>
@@ -872,12 +872,12 @@ function submitActive() {
 
       <!-- Delete table -->
       <template v-else-if="modal.type === 'delete-table'">
-        <h2 class="dbv-modal-title">删除数据表？</h2>
-        <p class="dbv-modal-desc">
+        <h2 class="dbmaner-modal-title">删除数据表？</h2>
+        <p class="dbmaner-modal-desc">
           确定要从项目「<strong>{{ modal.projectName }}</strong>」中删除数据表「<strong>{{ modal.tableKey }}</strong><template v-if="modal.tableName">（{{ modal.tableName }}）</template>」吗<template v-if="modal.groupName">，所属分组「{{ modal.groupName }}」</template>？该表的字段、索引会一并移除，并同步影响该项目下的所有数据库；原始 JSON 文件不会被修改。
         </p>
-        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbv-modal-alert" />
-        <div class="dbv-modal-actions">
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+        <div class="dbmaner-modal-actions">
           <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
           <a-button danger :loading="modal.busy" @click="onDeleteTable">
             <template #icon><DeleteOutlined /></template>
@@ -890,9 +890,9 @@ function submitActive() {
 </template>
 
 <style scoped>
-.dbv-modal-title { font-size: 20px; font-weight: 650; margin: 4px 0 8px; }
-.dbv-modal-desc { color: var(--muted); font-size: 13px; margin: 0 0 18px; line-height: 1.65; }
-.dbv-modal-alert { margin-bottom: 14px; }
-.dbv-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+.dbmaner-modal-title { font-size: 20px; font-weight: 650; margin: 4px 0 8px; }
+.dbmaner-modal-desc { color: var(--muted); font-size: 13px; margin: 0 0 18px; line-height: 1.65; }
+.dbmaner-modal-alert { margin-bottom: 14px; }
+.dbmaner-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 .field-constraints { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; min-height: 34px; }
 </style>

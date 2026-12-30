@@ -61,10 +61,10 @@ watch(pid, ensureProject);
 watch(
   [project, () => store.project.status],
   () => {
-    if (project.value) document.title = `${project.value.name} · DBV`;
-    else if (store.project.status === 'notFound') document.title = '项目不存在 · DBV';
-    else if (store.project.status === 'error') document.title = '项目加载失败 · DBV';
-    else document.title = '正在加载项目… · DBV';
+    if (project.value) document.title = `${project.value.name} · dbManer`;
+    else if (store.project.status === 'notFound') document.title = '项目不存在 · dbManer';
+    else if (store.project.status === 'error') document.title = '项目加载失败 · dbManer';
+    else document.title = '正在加载项目… · dbManer';
   },
   { immediate: true }
 );

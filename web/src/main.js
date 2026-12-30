@@ -24,7 +24,7 @@ import { router } from './router';
 
 const app = createApp(App);
 
-// Register only the Ant Design Vue components used by DBV so the embedded
+// Register only the Ant Design Vue components used by dbManer so the embedded
 // bundle stays small while templates can keep the conventional `a-` prefix.
 const components = {
   Alert,

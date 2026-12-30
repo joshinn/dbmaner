@@ -72,15 +72,15 @@ watch(tableKey, (key, oldKey) => {
 watch(
   [project, db, table, () => store.project.status],
   () => {
-    if (store.project.status === 'notFound') document.title = '项目不存在 · DBV';
-    else if (store.project.status === 'error') document.title = '项目加载失败 · DBV';
-    else if (!project.value) document.title = '正在加载项目… · DBV';
-    else if (!db.value) document.title = '数据库不存在 · DBV';
-    else if (tableKey.value && !table.value) document.title = '数据表不存在 · DBV';
+    if (store.project.status === 'notFound') document.title = '项目不存在 · dbManer';
+    else if (store.project.status === 'error') document.title = '项目加载失败 · dbManer';
+    else if (!project.value) document.title = '正在加载项目… · dbManer';
+    else if (!db.value) document.title = '数据库不存在 · dbManer';
+    else if (tableKey.value && !table.value) document.title = '数据表不存在 · dbManer';
     else if (table.value) {
-      document.title = `${table.value.name || table.value.key} · ${db.value.name} · ${project.value.name} · DBV`;
+      document.title = `${table.value.name || table.value.key} · ${db.value.name} · ${project.value.name} · dbManer`;
     } else {
-      document.title = `${db.value.name} · ${project.value.name} · DBV`;
+      document.title = `${db.value.name} · ${project.value.name} · dbManer`;
     }
   },
   { immediate: true }

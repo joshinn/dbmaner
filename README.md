@@ -1,4 +1,4 @@
-# DBV · 数据库结构浏览器
+# dbManer · 数据库结构浏览器
 
 一个用 **Rust 服务 + 系统浏览器前端** 实现的本地数据库结构浏览工具，支持导入多个 JSON 模型文件，每个文件作为一个独立项目保存在本机。
 
@@ -51,12 +51,12 @@ cargo run --release
 
 ```bash
 cargo build --release
-./target/release/dbv
+./target/release/dbManer
 ```
 
 默认会在 `0.0.0.0:3860` 启动服务（局域网设备可访问），终端会同时打印本机地址与局域网地址，并自动打开默认浏览器访问项目库首页。如果 `3860` 已被占用，会自动换用一个空闲端口。终端按 `Ctrl+C` 停止服务。
 
-> 局域网访问时，若其他设备打不开，请检查本机防火墙是否放行 `dbv.exe` 或对应端口（Windows 首次启动可能弹出「允许访问网络」提示，需勾选专用网络）。
+> 局域网访问时，若其他设备打不开，请检查本机防火墙是否放行 `dbManer.exe` 或对应端口（Windows 首次启动可能弹出「允许访问网络」提示，需勾选专用网络）。
 
 如需仅限本机访问，启动时加 `--host 127.0.0.1`。
 
@@ -66,7 +66,7 @@ cargo build --release
 
 ```text
 用法:
-  dbv [选项]
+  dbManer [选项]
 
 选项:
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
@@ -82,12 +82,12 @@ cargo build --release
 
 ```bash
 # 使用独立存储目录，启动时导入两个 JSON 项目
-./target/release/dbv --store ./my-dbv-data \
+./target/release/dbManer --store ./my-dbManer-data \
   --data "../../doc/250106 智能巡检12.1.pdma.json" \
   --data "./设备台账.json" --port 8080
 
 # 使用临时存储目录，不自动打开浏览器
-./target/release/dbv --store /tmp/dbv-test --no-open --port 3860
+./target/release/dbManer --store /tmp/dbManer-test --no-open --port 3860
 ```
 
 > 自动打开浏览器：macOS 使用 `open`，Windows 使用 `cmd /C start`，Linux 使用 `xdg-open`。
@@ -97,12 +97,12 @@ cargo build --release
 默认存储目录（优先顺序）：
 
 1. `--store <DIR>` 命令行参数；
-2. 环境变量 `DBV_DATA_DIR`；
+2. 环境变量 `DBMANER_DATA_DIR`；
 3. 系统应用数据目录：
-   - macOS：`~/Library/Application Support/dbv`
-   - Windows：`%APPDATA%\dbv`
-   - Linux：`$XDG_DATA_HOME/dbv` 或 `~/.local/share/dbv`
-4. 以上都不可用时回退到当前目录下的 `.dbv-data`。
+   - macOS：`~/Library/Application Support/dbManer`
+   - Windows：`%APPDATA%\dbManer`
+   - Linux：`$XDG_DATA_HOME/dbManer` 或 `~/.local/share/dbManer`
+4. 以上都不可用时回退到当前目录下的 `.dbManer-data`。
 
 存储结构：
 
@@ -121,7 +121,7 @@ cargo build --release
 - 单个文件最大 **32 MB**。
 - 项目文件和索引通过「临时文件 + 重命名」方式写入；移除项目时同步更新索引并删除对应模型文件。
 - 编辑项目名称、描述、数据库信息或表结构只更新索引中的覆盖字段，不改写已保存的原始 JSON 文件；重启后仍以索引中的内容为准。原始 JSON 中的 `dbConn` 只在首次导入且索引尚未记录数据库列表时用于生成初始数据库列表。
-- 表结构覆盖保存在索引的 `schema` 字段中：`deletedTables` 记录被隐藏的原始表名，`addedTables` 记录在 DBV 中新建的表及其字段，`tableOverrides` 记录对原始表的重命名 / 显示名称 / 分组 / 字段增删改，`addedGroups` 记录在 DBV 中新建的分组，`deletedRelations` / `relationOverrides` 记录关联关系的删除与新增 / 编辑。新建或重命名的表名、字段名只允许字母、数字、下划线、连字符和 `$`，最长 64 个字符。
+- 表结构覆盖保存在索引的 `schema` 字段中：`deletedTables` 记录被隐藏的原始表名，`addedTables` 记录在 dbManer 中新建的表及其字段，`tableOverrides` 记录对原始表的重命名 / 显示名称 / 分组 / 字段增删改，`addedGroups` 记录在 dbManer 中新建的分组，`deletedRelations` / `relationOverrides` 记录关联关系的删除与新增 / 编辑。新建或重命名的表名、字段名只允许字母、数字、下划线、连字符和 `$`，最长 64 个字符。
 - 启动时如果某些模型文件缺失或损坏，会跳过这些条目并在终端给出提示，其余项目照常加载。
 - 项目 ID 由时间戳和计数器生成（如 `p-1a2c09ce09e-0`），所有页面路由都带有项目 ID，因此不同项目中相同的数据库 ID／表名互不干扰。
 
@@ -129,7 +129,7 @@ cargo build --release
 
 解析逻辑位于 `src/model.rs`：
 
-| 模型 JSON 数据 | DBV 中的含义 |
+| 模型 JSON 数据 | dbManer 中的含义 |
 | --- | --- |
 | `dbConn`（兼容 `dbConns`） | 项目下的数据库连接。通过 `profile.dataTypeSupports`、JDBC 驱动和 URL 推断引擎与主机端口。 |
 | `viewGroups[].refEntities` | 左侧树中的业务分组；未归入任何分组的表进入「未分组」，没有分组时归入「全部数据表」。 |
@@ -234,4 +234,4 @@ Rust 单元测试覆盖：模型解析与计数、引擎类型映射、关系解
 
 - Rust 2021（`axum 0.8`、`tokio`、`serde` / `serde_json`）
 - Vue 3 + Ant Design Vue 4 + Vue Router 4 + Vite（构建产物内嵌，运行时无外部依赖）
-- 编译产物：`target/release/dbv`
+- 编译产物：`target/release/dbManer`

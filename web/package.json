@@ -1,9 +1,9 @@
 {
-  "name": "dbv-web",
+  "name": "dbmaner-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "DBV frontend: Vue 3 + Ant Design Vue, embedded into the Rust binary",
+  "description": "dbManer frontend: Vue 3 + Ant Design Vue, embedded into the Rust binary",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

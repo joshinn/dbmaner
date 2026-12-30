@@ -7,7 +7,7 @@ export class ApiError extends Error {
 }
 
 function connectionError() {
-  return new ApiError('无法连接到本地服务，请确认 DBV 仍在运行。', 0);
+  return new ApiError('无法连接到本地服务，请确认 dbManer 仍在运行。', 0);
 }
 
 async function parseBody(response) {

@@ -6,7 +6,7 @@ import AppHeader from '../components/AppHeader.vue';
 
 const router = useRouter();
 onMounted(() => {
-  document.title = '页面未找到 · DBV';
+  document.title = '页面未找到 · dbManer';
 });
 </script>
 

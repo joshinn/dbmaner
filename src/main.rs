@@ -34,10 +34,10 @@ enum Cli {
 
 fn print_help() {
     println!(
-        "DBV · 数据库结构浏览器 v{VERSION}
+        "dbManer · 数据库结构浏览器 v{VERSION}
 
 用法:
-  dbv [选项]
+  dbManer [选项]
 
 选项:
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
@@ -160,7 +160,7 @@ fn resolve_store_dir(option: Option<PathBuf>) -> PathBuf {
     if let Some(path) = option {
         return path;
     }
-    if let Some(value) = env::var_os("DBV_DATA_DIR") {
+    if let Some(value) = env::var_os("DBMANER_DATA_DIR") {
         if !value.is_empty() {
             return PathBuf::from(value);
         }
@@ -170,7 +170,7 @@ fn resolve_store_dir(option: Option<PathBuf>) -> PathBuf {
     {
         if let Some(home) = env::var_os("HOME") {
             if !home.is_empty() {
-                return PathBuf::from(home).join("Library/Application Support/dbv");
+                return PathBuf::from(home).join("Library/Application Support/dbManer");
             }
         }
     }
@@ -179,7 +179,7 @@ fn resolve_store_dir(option: Option<PathBuf>) -> PathBuf {
     {
         if let Some(appdata) = env::var_os("APPDATA") {
             if !appdata.is_empty() {
-                return PathBuf::from(appdata).join("dbv");
+                return PathBuf::from(appdata).join("dbManer");
             }
         }
     }
@@ -188,17 +188,17 @@ fn resolve_store_dir(option: Option<PathBuf>) -> PathBuf {
     {
         if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
             if !xdg.is_empty() {
-                return PathBuf::from(xdg).join("dbv");
+                return PathBuf::from(xdg).join("dbManer");
             }
         }
         if let Some(home) = env::var_os("HOME") {
             if !home.is_empty() {
-                return PathBuf::from(home).join(".local/share/dbv");
+                return PathBuf::from(home).join(".local/share/dbManer");
             }
         }
     }
 
-    PathBuf::from(".dbv-data")
+    PathBuf::from(".dbManer-data")
 }
 
 #[tokio::main]
@@ -213,7 +213,7 @@ async fn main() {
 
     match cli {
         Cli::Help => print_help(),
-        Cli::Version => println!("dbv {VERSION}"),
+        Cli::Version => println!("dbManer {VERSION}"),
         Cli::Run(options) => {
             if let Err(message) = run(options).await {
                 eprintln!("启动失败：{message}");
@@ -295,7 +295,7 @@ async fn run(options: Options) -> Result<(), String> {
 
     // 3. Print a compact banner before opening the browser.
     println!();
-    println!("  DBV · 数据库结构浏览器  v{VERSION}");
+    println!("  dbManer · 数据库结构浏览器  v{VERSION}");
     println!("  ────────────────────────────────────────────────────────");
     println!("  本地地址    {url}");
     if let Some(lan_url) = &lan_url {
@@ -409,7 +409,7 @@ mod tests {
     fn parses_cli_options() {
         let cli = parse_args([
             "--store".to_string(),
-            "/tmp/dbv-store".to_string(),
+            "/tmp/dbManer-store".to_string(),
             "--data".to_string(),
             "my.json".to_string(),
             "--port=9000".to_string(),
@@ -418,7 +418,7 @@ mod tests {
         .unwrap();
         match cli {
             Cli::Run(options) => {
-                assert_eq!(options.store, Some(PathBuf::from("/tmp/dbv-store")));
+                assert_eq!(options.store, Some(PathBuf::from("/tmp/dbManer-store")));
                 assert_eq!(options.data, vec![PathBuf::from("my.json")]);
                 assert_eq!(options.port, Some(9000));
                 assert!(options.no_open);
@@ -429,10 +429,10 @@ mod tests {
 
     #[test]
     fn parses_equals_store_option() {
-        let cli = parse_args(["--store=/tmp/dbv-store".to_string()]).unwrap();
+        let cli = parse_args(["--store=/tmp/dbManer-store".to_string()]).unwrap();
         match cli {
             Cli::Run(options) => {
-                assert_eq!(options.store, Some(PathBuf::from("/tmp/dbv-store")));
+                assert_eq!(options.store, Some(PathBuf::from("/tmp/dbManer-store")));
                 assert!(options.data.is_empty());
             }
             _ => panic!("expected run options"),
