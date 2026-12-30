@@ -18,6 +18,7 @@ import {
   loadProject,
   openDatabaseInfoModal,
   openDeleteTableModal,
+  openGroupEditModal,
   openGroupFormModal,
   openTableFormModal,
   isSearching,
@@ -164,6 +165,10 @@ function handleAddGroup() {
   if (project.value) openGroupFormModal(project.value.id);
 }
 
+function handleEditGroup(group) {
+  if (project.value) openGroupEditModal(project.value.id, group);
+}
+
 function handleDeleteTable(tableItem) {
   if (!project.value || !db.value) return;
   openDeleteTableModal(
@@ -206,6 +211,7 @@ function handleDeleteTable(tableItem) {
           :drawer="store.ui.sidebarOpen"
           @add-table="handleAddTable"
           @add-group="handleAddGroup"
+          @edit-group="handleEditGroup"
           @delete-table="handleDeleteTable"
           @close="closeSidebar"
         />

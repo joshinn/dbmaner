@@ -844,11 +844,15 @@ function submitActive() {
         </div>
       </template>
 
-      <!-- Create group -->
+      <!-- Create / edit group -->
       <template v-else-if="modal.type === 'group-form'">
-        <h2 class="dbmaner-modal-title">新建分组</h2>
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑分组' : '新建分组' }}</h2>
         <p class="dbmaner-modal-desc">
-          新分组会加入当前项目的所有数据库，可在编辑或新建数据表时选择该分组；原始 JSON 文件不会被修改。
+          {{
+            modal.mode === 'edit'
+              ? '修改分组名称会同步影响当前项目的所有数据库；分组 ID 与其中的数据表保持不变，原始 JSON 文件不会被修改。'
+              : '新分组会加入当前项目的所有数据库，可在编辑或新建数据表时选择该分组；原始 JSON 文件不会被修改。'
+          }}
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
           <a-form-item label="分组名称" required>
@@ -865,7 +869,9 @@ function submitActive() {
           <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
           <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
-            <a-button type="primary" :loading="modal.busy" @click="submitActive">创建分组</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'edit' ? '保存' : '创建分组' }}
+            </a-button>
           </div>
         </a-form>
       </template>

@@ -198,8 +198,23 @@ export function openGroupFormModal(projectId) {
   if (!projectId) return;
   store.modal = {
     type: 'group-form',
+    mode: 'add',
     projectId,
+    groupId: null,
     name: '',
+    busy: false,
+    error: '',
+  };
+}
+
+export function openGroupEditModal(projectId, group) {
+  if (!projectId || !group?.id) return;
+  store.modal = {
+    type: 'group-form',
+    mode: 'edit',
+    projectId,
+    groupId: group.id,
+    name: group.name || '',
     busy: false,
     error: '',
   };
@@ -208,7 +223,8 @@ export function openGroupFormModal(projectId) {
 export async function submitGroupForm(onDone) {
   const modal = store.modal;
   if (!modal || modal.type !== 'group-form' || modal.busy) return;
-  const { projectId } = modal;
+  const { projectId, groupId } = modal;
+  const mode = modal.mode === 'edit' ? 'edit' : 'add';
   const name = String(modal.name == null ? '' : modal.name).trim();
   if (!name) {
     store.modal = { ...modal, error: '分组名称不能为空。' };
@@ -224,27 +240,33 @@ export async function submitGroupForm(onDone) {
     for (const group of db.groups || []) existingIds.add(group.id);
   }
 
+  const url =
+    mode === 'edit'
+      ? `/api/projects/${encodeURIComponent(projectId)}/groups/${encodeURIComponent(groupId)}`
+      : `/api/projects/${encodeURIComponent(projectId)}/groups`;
+
   store.modal = { ...modal, busy: true, error: '' };
   try {
-    const data = await apiJson(
-      'POST',
-      `/api/projects/${encodeURIComponent(projectId)}/groups`,
-      { name }
-    );
+    const data = await apiJson(mode === 'edit' ? 'PATCH' : 'POST', url, { name });
     store.modal = null;
     applyProjectPayload(data);
-    for (const db of store.project.data?.databases || []) {
-      for (const group of db.groups || []) {
-        if (!existingIds.has(group.id)) store.ui.collapsedGroups.delete(group.id);
+    if (mode !== 'edit') {
+      for (const db of store.project.data?.databases || []) {
+        for (const group of db.groups || []) {
+          if (!existingIds.has(group.id)) store.ui.collapsedGroups.delete(group.id);
+        }
       }
     }
-    toastSuccess(`已创建分组「${name}」`);
-    if (onDone) onDone({ projectId, name });
+    toastSuccess(mode === 'edit' ? '分组名称已更新' : `已创建分组「${name}」`);
+    if (onDone) onDone({ projectId, groupId, name, mode });
   } catch (error) {
     store.modal = {
       ...modal,
       busy: false,
-      error: errorMessage(error, '创建失败，请稍后重试。'),
+      error: errorMessage(
+        error,
+        mode === 'edit' ? '保存失败，请稍后重试。' : '创建失败，请稍后重试。'
+      ),
     };
   }
 }

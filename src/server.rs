@@ -68,6 +68,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(update_database_info),
         )
         .route("/api/projects/{id}/groups", post(create_group))
+        .route(
+            "/api/projects/{id}/groups/{group_id}",
+            axum::routing::patch(rename_group),
+        )
         .route("/api/projects/{id}/tables", post(create_table))
         .route(
             "/api/projects/{id}/tables/{table_key}",
@@ -545,7 +549,8 @@ fn table_error_response(error: TableEditError) -> Response {
         TableEditError::ProjectNotFound
         | TableEditError::TableNotFound
         | TableEditError::FieldNotFound
-        | TableEditError::RelationNotFound => json_error(StatusCode::NOT_FOUND, message),
+        | TableEditError::RelationNotFound
+        | TableEditError::GroupNotFound => json_error(StatusCode::NOT_FOUND, message),
         TableEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
         TableEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -567,6 +572,23 @@ async fn create_group(
     };
     match state.store.add_group(&project_id, &payload.name) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn rename_group(
+    State(state): State<AppState>,
+    Path((project_id, group_id)): Path<(String, String)>,
+    payload: Result<Json<CreateGroupRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    match state
+        .store
+        .rename_group(&project_id, &group_id, &payload.name)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
         Err(error) => table_error_response(error),
     }
 }

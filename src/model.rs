@@ -229,6 +229,8 @@ pub struct SchemaOverrides {
     pub table_overrides: Vec<TableOverrideSpec>,
     /// Groups created in dbManer.
     pub added_groups: Vec<AddedGroupSpec>,
+    /// Renamed groups keyed by effective group id.
+    pub group_overrides: Vec<GroupOverrideSpec>,
     /// Raw relation ids hidden in dbManer.
     pub deleted_relations: Vec<String>,
     /// Relations edited or created in dbManer.
@@ -238,6 +240,13 @@ pub struct SchemaOverrides {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AddedGroupSpec {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GroupOverrideSpec {
     pub id: String,
     pub name: String,
 }
@@ -323,6 +332,7 @@ impl SchemaOverrides {
             && self.added_tables.is_empty()
             && self.table_overrides.is_empty()
             && self.added_groups.is_empty()
+            && self.group_overrides.is_empty()
             && self.deleted_relations.is_empty()
             && self.relation_overrides.is_empty()
     }
@@ -734,6 +744,16 @@ pub fn build_model_with_overrides(
             name: "全部数据表".to_string(),
             entity_indices: Vec::new(),
         });
+    }
+    for override_spec in &effective_overrides.group_overrides {
+        let id = override_spec.id.trim();
+        let name = trimmed(&override_spec.name);
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        if let Some(group) = group_plans.iter_mut().find(|group| group.id == id) {
+            group.name = name;
+        }
     }
     let valid_group_ids: HashSet<String> =
         group_plans.iter().map(|group| group.id.clone()).collect();
@@ -1780,6 +1800,22 @@ fn apply_schema_overrides(root: &mut Map<String, Value>, overrides: &SchemaOverr
             "id": id,
         }));
         raw_group_by_id.insert(id.to_string(), index);
+    }
+    for spec in &overrides.group_overrides {
+        let id = spec.id.trim();
+        let name = spec.name.trim();
+        if id.is_empty() || name.is_empty() {
+            continue;
+        }
+        let Some(&index) = raw_group_by_id.get(id) else {
+            continue;
+        };
+        if let Some(group) = ensure_array_mut(root, "viewGroups")
+            .get_mut(index)
+            .and_then(Value::as_object_mut)
+        {
+            group.insert("defName".to_string(), Value::String(name.to_string()));
+        }
     }
     let overrides_by_original: HashMap<String, &TableOverrideSpec> = overrides
         .table_overrides

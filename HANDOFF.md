@@ -39,13 +39,13 @@
   - `GET /api/projects`、`POST /api/projects`（首页新建空项目）、`POST /api/projects/import?filename=...`、`GET/PATCH/DELETE /api/projects/{id}`
   - `POST /api/projects/{id}/databases`、`PATCH/DELETE /api/projects/{id}/databases/{dbId}`
   - `PATCH /api/projects/{id}/databases/{dbId}/info`（完整数据库信息）
-  - `POST /api/projects/{id}/groups`（新建项目级分组）
+  - `POST /api/projects/{id}/groups`、`PATCH /api/projects/{id}/groups/{groupId}`（新建 / 重命名项目级分组）
   - `POST /api/projects/{id}/tables`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}`
   - `POST /api/projects/{id}/tables/{tableKey}/fields`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}`
   - `POST /api/projects/{id}/relations`、`PATCH / DELETE /api/projects/{id}/relations/{relationId}`
   - `GET /api/projects/{id}/export`（导出与导入同结构的完整模型 JSON，前端按 `项目名_yyyyMMddHHmmss.json` 下载）
   - `GET /api/health`
-- 当前测试：28 个 Rust 单元测试通过，clippy / fmt 干净，`npm run build` 通过；浏览器端到端脚本在临时目录运行过（未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
+- 当前测试：29 个 Rust 单元测试通过，clippy / fmt 干净，`npm run build` 通过；浏览器端到端脚本在临时目录运行过（未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
 
 ## 4. 已确认结论
 
@@ -61,7 +61,7 @@
 
 ## 5. 待解决的问题 / 已知限制
 
-- 字段、表信息与关联关系均可编辑，支持新建分组，但**仍不支持编辑索引**，也不支持删除 / 重命名分组；新建表仍需先创建再逐个添加字段。
+- 字段、表信息、关联关系与分组名称均可编辑，支持新建分组，但**仍不支持编辑索引**，也不支持删除分组；新建表仍需先创建再逐个添加字段。
 - 表增删是项目级共享的；如果产品后续要求“每个数据库独立表结构”，需要重构覆盖模型与 UI 文案。
 - 如果某个项目的原始数据类型映射缺少所选引擎的映射 ID，数据域继承字段会退回逻辑类型名（显式声明的字段类型不受影响）。
 - 数据库信息编辑只改模型配置，不会连接真实数据库验证主机 / 端口 / 驱动是否可用（产品定位为本地结构浏览器）。

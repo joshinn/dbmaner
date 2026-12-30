@@ -8,6 +8,7 @@ import {
   CloseOutlined,
   DatabaseOutlined,
   DeleteOutlined,
+  EditOutlined,
   FolderAddOutlined,
   FolderOutlined,
   PlusOutlined,
@@ -25,7 +26,7 @@ const props = defineProps({
   drawer: { type: Boolean, default: false },
 });
 
-const emit = defineEmits(['add-table', 'add-group', 'delete-table', 'close']);
+const emit = defineEmits(['add-table', 'add-group', 'edit-group', 'delete-table', 'close']);
 const router = useRouter();
 const searchInput = ref(null);
 
@@ -169,20 +170,32 @@ function openTable(tableKey) {
           <div v-if="!rootCollapsed" class="tree-children">
             <template v-if="groups.length">
               <div v-for="entry in groups" :key="entry.group.id" class="tree-group">
-                <button
-                  type="button"
-                  class="tree-row tree-group-row"
-                  :aria-expanded="isGroupOpen(entry.group.id)"
-                  @click="toggleGroup(entry.group.id)"
-                >
-                  <RightOutlined
-                    class="tree-chevron"
-                    :class="{ 'is-open': isGroupOpen(entry.group.id) }"
-                  />
-                  <FolderOutlined class="tree-folder-icon" />
-                  <span class="tree-group-name">{{ entry.group.name }}</span>
-                  <span class="tree-group-count">{{ entry.tables.length }}</span>
-                </button>
+                <div class="tree-group-item">
+                  <button
+                    type="button"
+                    class="tree-row tree-group-row"
+                    :aria-expanded="isGroupOpen(entry.group.id)"
+                    @click="toggleGroup(entry.group.id)"
+                  >
+                    <RightOutlined
+                      class="tree-chevron"
+                      :class="{ 'is-open': isGroupOpen(entry.group.id) }"
+                    />
+                    <FolderOutlined class="tree-folder-icon" />
+                    <span class="tree-group-name">{{ entry.group.name }}</span>
+                    <span class="tree-group-count">{{ entry.tables.length }}</span>
+                  </button>
+                  <a-tooltip title="编辑分组">
+                    <button
+                      type="button"
+                      class="tree-group-edit"
+                      :aria-label="`编辑分组 ${entry.group.name}`"
+                      @click="emit('edit-group', entry.group)"
+                    >
+                      <EditOutlined />
+                    </button>
+                  </a-tooltip>
+                </div>
                 <div v-if="isGroupOpen(entry.group.id)" class="tree-children tree-tables">
                   <div v-for="{ table, fieldMatch } in entry.tables" :key="table.key" class="tree-table-item">
                     <a

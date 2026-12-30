@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{
     build_model, build_model_with_overrides, export_model_json, AddedFieldSpec, AddedGroupSpec,
-    AddedTableSpec, DatabaseSpec, Field, FieldOverrideSpec, ModelData, ProjectSummary,
-    RelationSpec, SchemaOverrides, TableOverrideSpec,
+    AddedTableSpec, DatabaseSpec, Field, FieldOverrideSpec, GroupOverrideSpec, ModelData,
+    ProjectSummary, RelationSpec, SchemaOverrides, TableOverrideSpec,
 };
 
 const INDEX_VERSION: u32 = 1;
@@ -109,6 +109,7 @@ pub enum TableEditError {
     TableNotFound,
     FieldNotFound,
     RelationNotFound,
+    GroupNotFound,
     Invalid(String),
     Storage(String),
 }
@@ -120,6 +121,7 @@ impl TableEditError {
             TableEditError::TableNotFound => "数据表不存在或已被移除。".to_string(),
             TableEditError::FieldNotFound => "字段不存在或已被移除。".to_string(),
             TableEditError::RelationNotFound => "关联关系不存在或已被移除。".to_string(),
+            TableEditError::GroupNotFound => "分组不存在或已被移除。".to_string(),
             TableEditError::Invalid(message) | TableEditError::Storage(message) => message.clone(),
         }
     }
@@ -1115,6 +1117,67 @@ impl ProjectStore {
             id: new_id,
             name: clean_name,
         });
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        self.commit_table_change(projects, position, rebuilt)
+    }
+
+    /// Rename a group (raw or custom).  Group ids stay unchanged so tables
+    /// and moved-table overrides keep pointing at the same group.
+    pub fn rename_group(
+        &self,
+        project_id: &str,
+        group_id: &str,
+        name: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean_name = normalize_group_name(name).map_err(TableEditError::Invalid)?;
+        let target_id = group_id.trim().to_string();
+        let projects = self.projects.write().map_err(|_| {
+            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
+        })?;
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let groups = model_groups(&current.model);
+        let Some((_, current_name, _)) = groups.iter().find(|(id, _, _)| id == &target_id) else {
+            return Err(TableEditError::GroupNotFound);
+        };
+        if let Some((_, existing_name, _)) = groups
+            .iter()
+            .find(|(id, name, _)| id != &target_id && name.eq_ignore_ascii_case(&clean_name))
+        {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名分组「{existing_name}」，请换一个名称。"
+            )));
+        }
+        if current_name == &clean_name {
+            return Ok(current.clone());
+        }
+
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(group) = overrides
+            .added_groups
+            .iter_mut()
+            .find(|group| group.id.trim() == target_id)
+        {
+            group.name = clean_name;
+            overrides
+                .group_overrides
+                .retain(|group| group.id.trim() != target_id);
+        } else if let Some(spec) = overrides
+            .group_overrides
+            .iter_mut()
+            .find(|group| group.id.trim() == target_id)
+        {
+            spec.name = clean_name;
+        } else {
+            overrides.group_overrides.push(GroupOverrideSpec {
+                id: target_id,
+                name: clean_name,
+            });
+        }
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
@@ -4153,6 +4216,113 @@ mod tests {
                 .relation,
             "n:m"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn renames_groups_and_persists() {
+        let dir = temp_store_dir("rename-groups");
+        let source = sample_source();
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.import_str("巡检项目.json", &source).unwrap();
+        let pid = created.view().id.clone();
+
+        let renamed_raw = store.rename_group(&pid, "sl", "  水利业务  ").unwrap();
+        assert_eq!(renamed_raw.model.project.group_count, 2);
+        for db in &renamed_raw.model.databases {
+            let group = db
+                .detail
+                .groups
+                .iter()
+                .find(|group| group.id == "sl")
+                .unwrap();
+            assert_eq!(group.name, "水利业务");
+        }
+        let map_table = renamed_raw.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .find(|group| group.id == "sl")
+            .unwrap()
+            .tables
+            .iter()
+            .find(|table| table.key == "inspection_map_data")
+            .unwrap();
+        assert_eq!(map_table.group_name, "水利业务");
+
+        let with_added = store.add_group(&pid, "临时分组").unwrap();
+        let added_id = with_added.model.databases[0]
+            .detail
+            .groups
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        let renamed_added = store.rename_group(&pid, &added_id, "新分组").unwrap();
+        assert!(renamed_added.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .any(|group| group.id == added_id && group.name == "新分组"));
+
+        assert!(matches!(
+            store.rename_group(&pid, "sl", "水利水电").unwrap_err(),
+            TableEditError::Invalid(message) if message.contains("已存在同名分组")
+        ));
+        assert!(matches!(
+            store.rename_group(&pid, "sl", "  ").unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert!(matches!(
+            store
+                .rename_group(&pid, "sl", &"组".repeat(MAX_GROUP_NAME_CHARS + 1))
+                .unwrap_err(),
+            TableEditError::Invalid(_)
+        ));
+        assert_eq!(
+            store
+                .rename_group(&pid, "missing-group", "名称")
+                .unwrap_err(),
+            TableEditError::GroupNotFound
+        );
+
+        let exported = store.export_project(&pid).unwrap().unwrap();
+        assert!(exported.contains("水利业务"));
+        assert!(exported.contains("新分组"));
+
+        drop(store);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        let view = reopened.get(&pid).unwrap();
+        assert_eq!(
+            view.model.databases[0]
+                .detail
+                .groups
+                .iter()
+                .find(|group| group.id == "sl")
+                .unwrap()
+                .name,
+            "水利业务"
+        );
+
+        let export_dir = temp_store_dir("rename-groups-export");
+        let export_store = ProjectStore::open(&export_dir).unwrap();
+        let reimported = export_store
+            .import_str("导出的项目.json", &exported)
+            .unwrap();
+        let after = reimported.view();
+        assert_eq!(after.model.project.group_count, 3);
+        assert!(after.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .any(|group| group.name == "水利业务"));
+        assert!(after.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .any(|group| group.name == "新分组"));
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&export_dir);
