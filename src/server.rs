@@ -17,10 +17,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary};
+use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary, ENGINE_DEFINITIONS};
 use crate::store::{
     DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectEditError, ProjectStore, ProjectView,
-    RelationEdit, TableEditError,
+    RelationEdit, TableEditError, MAX_DATABASE_NAME_CHARS, MAX_DB_NAME_CHARS, MAX_DRIVER_CHARS,
+    MAX_FIELD_COMMENT_CHARS, MAX_FIELD_DEFAULT_CHARS, MAX_FIELD_KEY_CHARS, MAX_FIELD_LENGTH_CHARS,
+    MAX_FIELD_NAME_CHARS, MAX_FIELD_TYPE_CHARS, MAX_FILENAME_CHARS, MAX_GROUP_NAME_CHARS,
+    MAX_HOST_CHARS, MAX_PROJECT_DESCRIPTION_CHARS, MAX_PROJECT_NAME_CHARS,
+    MAX_RELATION_DIAGRAM_CHARS, MAX_RELATION_LABEL_CHARS, MAX_TABLE_KEY_CHARS,
+    MAX_TABLE_NAME_CHARS,
 };
 
 pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
@@ -50,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/app.css", get(styles))
         .route("/assets/app.js", get(script))
         .route("/api/health", get(health))
+        .route("/api/meta", get(meta))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/import", post(import_project))
         .route(
@@ -218,6 +224,43 @@ async fn styles() -> Response {
 
 async fn script() -> Response {
     asset_response(APP_JS, "text/javascript; charset=utf-8")
+}
+
+async fn meta() -> Response {
+    let engines: Vec<Value> = ENGINE_DEFINITIONS
+        .iter()
+        .map(|definition| {
+            json!({
+                "key": definition.key,
+                "label": definition.label,
+                "supportKey": definition.support_key,
+                "defaultDriver": definition.default_driver,
+            })
+        })
+        .collect();
+    json_no_store(json!({
+        "engines": engines,
+        "limits": {
+            "filename": MAX_FILENAME_CHARS,
+            "projectName": MAX_PROJECT_NAME_CHARS,
+            "projectDescription": MAX_PROJECT_DESCRIPTION_CHARS,
+            "databaseName": MAX_DATABASE_NAME_CHARS,
+            "tableKey": MAX_TABLE_KEY_CHARS,
+            "tableName": MAX_TABLE_NAME_CHARS,
+            "groupName": MAX_GROUP_NAME_CHARS,
+            "fieldKey": MAX_FIELD_KEY_CHARS,
+            "fieldName": MAX_FIELD_NAME_CHARS,
+            "fieldType": MAX_FIELD_TYPE_CHARS,
+            "fieldLength": MAX_FIELD_LENGTH_CHARS,
+            "fieldComment": MAX_FIELD_COMMENT_CHARS,
+            "fieldDefault": MAX_FIELD_DEFAULT_CHARS,
+            "relationLabel": MAX_RELATION_LABEL_CHARS,
+            "relationDiagram": MAX_RELATION_DIAGRAM_CHARS,
+            "host": MAX_HOST_CHARS,
+            "database": MAX_DB_NAME_CHARS,
+            "driver": MAX_DRIVER_CHARS,
+        }
+    }))
 }
 
 async fn health(State(state): State<AppState>) -> Response {

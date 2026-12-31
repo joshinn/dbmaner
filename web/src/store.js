@@ -1,7 +1,7 @@
 import { reactive } from 'vue';
 import { apiDelete, apiGet, apiJson, apiUploadProject, errorMessage } from './api';
 import { toastError, toastSuccess } from './toast';
-import { charLength, findTableGroup } from './utils';
+import { charLength, findTableGroup, LIMITS } from './utils';
 
 export const store = reactive({
   home: { status: 'idle', projects: [], error: '' },
@@ -230,8 +230,8 @@ export async function submitGroupForm(onDone) {
     store.modal = { ...modal, error: '分组名称不能为空。' };
     return;
   }
-  if (charLength(name) > 80) {
-    store.modal = { ...modal, error: '分组名称不能超过 80 个字符。' };
+  if (charLength(name) > LIMITS.groupName) {
+    store.modal = { ...modal, error: `分组名称不能超过 ${LIMITS.groupName} 个字符。` };
     return;
   }
 
@@ -290,12 +290,12 @@ export async function submitProjectForm(onDone) {
     store.modal = { ...modal, error: '项目名称不能为空。' };
     return;
   }
-  if (charLength(name) > 80) {
-    store.modal = { ...modal, error: '项目名称不能超过 80 个字符。' };
+  if (charLength(name) > LIMITS.projectName) {
+    store.modal = { ...modal, error: `项目名称不能超过 ${LIMITS.projectName} 个字符。` };
     return;
   }
-  if (charLength(description) > 300) {
-    store.modal = { ...modal, error: '项目描述不能超过 300 个字符。' };
+  if (charLength(description) > LIMITS.projectDescription) {
+    store.modal = { ...modal, error: `项目描述不能超过 ${LIMITS.projectDescription} 个字符。` };
     return;
   }
 
@@ -579,8 +579,8 @@ export async function submitDatabaseForm(onDone) {
     store.modal = { ...modal, error: '数据库名称不能为空。' };
     return;
   }
-  if (charLength(name) > 80) {
-    store.modal = { ...modal, error: '数据库名称不能超过 80 个字符。' };
+  if (charLength(name) > LIMITS.databaseName) {
+    store.modal = { ...modal, error: `数据库名称不能超过 ${LIMITS.databaseName} 个字符。` };
     return;
   }
 
@@ -639,7 +639,7 @@ export async function submitDatabaseInfo(onDone) {
 
   let error = '';
   if (!name) error = '数据库名称不能为空。';
-  else if (charLength(name) > 80) error = '数据库名称不能超过 80 个字符。';
+  else if (charLength(name) > LIMITS.databaseName) error = `数据库名称不能超过 ${LIMITS.databaseName} 个字符。`;
   else if (
     !isGeneric &&
     portText &&
@@ -699,11 +699,11 @@ export async function submitTableForm(onDone) {
 
   let error = '';
   if (!key) error = '表名不能为空。';
-  else if (charLength(key) > 64) error = '表名不能超过 64 个字符。';
+  else if (charLength(key) > LIMITS.tableKey) error = `表名不能超过 ${LIMITS.tableKey} 个字符。`;
   else if (!/^[\p{L}\p{N}_\-$]+$/u.test(key)) {
     error = '表名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。';
-  } else if (charLength(name) > 80) {
-    error = '显示名称不能超过 80 个字符。';
+  } else if (charLength(name) > LIMITS.tableName) {
+    error = `显示名称不能超过 ${LIMITS.tableName} 个字符。`;
   }
 
   if (error) {
@@ -752,11 +752,11 @@ export async function submitTableEdit(onDone) {
 
   let error = '';
   if (!key) error = '表名不能为空。';
-  else if (charLength(key) > 64) error = '表名不能超过 64 个字符。';
+  else if (charLength(key) > LIMITS.tableKey) error = `表名不能超过 ${LIMITS.tableKey} 个字符。`;
   else if (!/^[\p{L}\p{N}_\-$]+$/u.test(key)) {
     error = '表名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。';
-  } else if (charLength(name) > 80) {
-    error = '显示名称不能超过 80 个字符。';
+  } else if (charLength(name) > LIMITS.tableName) {
+    error = `显示名称不能超过 ${LIMITS.tableName} 个字符。`;
   }
 
   if (error) {
@@ -804,15 +804,15 @@ export async function submitFieldForm(onDone) {
 
   let error = '';
   if (!key) error = '字段名不能为空。';
-  else if (charLength(key) > 64) error = '字段名不能超过 64 个字符。';
+  else if (charLength(key) > LIMITS.fieldKey) error = `字段名不能超过 ${LIMITS.fieldKey} 个字符。`;
   else if (!/^[\p{L}\p{N}_\-$]+$/u.test(key)) {
     error = '字段名只能包含字母、数字、下划线、连字符或 $（不能包含空格或特殊符号）。';
-  } else if (charLength(name) > 80) error = '中文名称不能超过 80 个字符。';
-  else if (charLength(dataType) > 64) error = '数据类型不能超过 64 个字符。';
-  else if (charLength(length) > 32) error = '长度不能超过 32 个字符。';
-  else if (charLength(scale) > 32) error = '精度不能超过 32 个字符。';
-  else if (charLength(comment) > 300) error = '备注不能超过 300 个字符。';
-  else if (charLength(defaultValue) > 200) error = '默认值不能超过 200 个字符。';
+  } else if (charLength(name) > LIMITS.fieldName) error = `中文名称不能超过 ${LIMITS.fieldName} 个字符。`;
+  else if (charLength(dataType) > LIMITS.fieldType) error = `数据类型不能超过 ${LIMITS.fieldType} 个字符。`;
+  else if (charLength(length) > LIMITS.fieldLength) error = `长度不能超过 ${LIMITS.fieldLength} 个字符。`;
+  else if (charLength(scale) > LIMITS.fieldLength) error = `精度不能超过 ${LIMITS.fieldLength} 个字符。`;
+  else if (charLength(comment) > LIMITS.fieldComment) error = `备注不能超过 ${LIMITS.fieldComment} 个字符。`;
+  else if (charLength(defaultValue) > LIMITS.fieldDefault) error = `默认值不能超过 ${LIMITS.fieldDefault} 个字符。`;
 
   if (error) {
     store.modal = { ...modal, error };
@@ -872,8 +872,8 @@ export async function submitRelationForm(onDone) {
 
   let error = '';
   if (!relation) error = '请选择关联类型。';
-  else if (charLength(relation) > 32) error = '关联类型不能超过 32 个字符。';
-  else if (charLength(diagram) > 80) error = '关系图名称不能超过 80 个字符。';
+  else if (charLength(relation) > LIMITS.relationLabel) error = `关联类型不能超过 ${LIMITS.relationLabel} 个字符。`;
+  else if (charLength(diagram) > LIMITS.relationDiagram) error = `关系图名称不能超过 ${LIMITS.relationDiagram} 个字符。`;
   else if (!sourceTable || !sourceField) error = '请选择源表和源字段。';
   else if (!targetTable || !targetField) error = '请选择目标表和目标字段。';
 
@@ -1013,12 +1013,12 @@ export async function submitRename() {
     store.rename = { ...rename, error: '项目名称不能为空。' };
     return;
   }
-  if (charLength(name) > 80) {
-    store.rename = { ...rename, error: '项目名称不能超过 80 个字符。' };
+  if (charLength(name) > LIMITS.projectName) {
+    store.rename = { ...rename, error: `项目名称不能超过 ${LIMITS.projectName} 个字符。` };
     return;
   }
-  if (charLength(description) > 300) {
-    store.rename = { ...rename, error: '项目描述不能超过 300 个字符。' };
+  if (charLength(description) > LIMITS.projectDescription) {
+    store.rename = { ...rename, error: `项目描述不能超过 ${LIMITS.projectDescription} 个字符。` };
     return;
   }
 

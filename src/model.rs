@@ -1324,6 +1324,125 @@ fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
     }
 }
 
+/// Single source of truth for database engines supported by dbManer.
+/// Both the read path (connection metadata), the edit path and the frontend
+/// metadata endpoint derive from this catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineDefinition {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub support_key: &'static str,
+    pub default_driver: &'static str,
+}
+
+pub const ENGINE_DEFINITIONS: &[EngineDefinition] = &[
+    EngineDefinition {
+        key: "mysql",
+        label: "MySQL",
+        support_key: "MYSQL",
+        default_driver: "com.mysql.cj.jdbc.Driver",
+    },
+    EngineDefinition {
+        key: "gbase",
+        label: "GBase 8s",
+        support_key: "GBase",
+        default_driver: "com.gbasedbt.jdbc.Driver",
+    },
+    EngineDefinition {
+        key: "oracle",
+        label: "Oracle",
+        support_key: "ORACLE",
+        default_driver: "oracle.jdbc.OracleDriver",
+    },
+    EngineDefinition {
+        key: "postgresql",
+        label: "PostgreSQL",
+        support_key: "PostgreSQL",
+        default_driver: "org.postgresql.Driver",
+    },
+    EngineDefinition {
+        key: "sqlserver",
+        label: "SQL Server",
+        support_key: "SQLServer",
+        default_driver: "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+    },
+    EngineDefinition {
+        key: "dm",
+        label: "达梦 DM",
+        support_key: "DM",
+        default_driver: "dm.jdbc.driver.DmDriver",
+    },
+    EngineDefinition {
+        key: "gaussdb",
+        label: "GaussDB",
+        support_key: "GaussDB",
+        default_driver: "com.huawei.gaussdb.jdbc.Driver",
+    },
+    EngineDefinition {
+        key: "kingbase",
+        label: "KingbaseES",
+        support_key: "Kingbase",
+        default_driver: "com.kingbase8.Driver",
+    },
+    EngineDefinition {
+        key: "sqlite",
+        label: "SQLite",
+        support_key: "SQLite",
+        default_driver: "org.sqlite.JDBC",
+    },
+    EngineDefinition {
+        key: "db2",
+        label: "IBM Db2",
+        support_key: "DB2",
+        default_driver: "com.ibm.db2.jcc.DB2Driver",
+    },
+    EngineDefinition {
+        key: "maxcompute",
+        label: "MaxCompute",
+        support_key: "MaxCompute",
+        default_driver: "com.aliyun.odps.jdbc.OdpsDriver",
+    },
+    EngineDefinition {
+        key: "hive",
+        label: "Hive",
+        support_key: "Hive",
+        default_driver: "org.apache.hive.jdbc.HiveDriver",
+    },
+    EngineDefinition {
+        key: "doris",
+        label: "Apache Doris",
+        support_key: "Doris",
+        default_driver: "com.mysql.cj.jdbc.Driver",
+    },
+    EngineDefinition {
+        key: "generic",
+        label: "逻辑模型",
+        support_key: "GENERIC",
+        default_driver: "",
+    },
+];
+
+pub fn engine_definition(key: &str) -> Option<&'static EngineDefinition> {
+    let normalized = key.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return None;
+    }
+    ENGINE_DEFINITIONS
+        .iter()
+        .find(|definition| definition.key == normalized)
+}
+
+fn engine_definition_by_support(support_key: &str) -> Option<&'static EngineDefinition> {
+    let normalized = support_key.trim();
+    if normalized.is_empty() {
+        return None;
+    }
+    ENGINE_DEFINITIONS.iter().find(|definition| {
+        definition.support_key.eq_ignore_ascii_case(normalized)
+            || definition.key.eq_ignore_ascii_case(normalized)
+    })
+}
+
 /// Build a downloadable model document in the same JSON shape as the
 /// originally imported file, with all dbManer edits merged in.  JDBC credentials
 /// are intentionally stripped from exported connection properties.
@@ -1415,25 +1534,13 @@ fn ensure_array_mut<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut V
 }
 
 fn database_support_key(spec: &DatabaseSpec) -> String {
-    let mapped = match spec.engine_key.trim().to_ascii_lowercase().as_str() {
-        "mysql" => "MYSQL",
-        "gbase" => "GBase",
-        "oracle" => "ORACLE",
-        "postgresql" => "PostgreSQL",
-        "sqlserver" => "SQLServer",
-        "dm" => "DM",
-        "gaussdb" => "GaussDB",
-        "kingbase" => "Kingbase",
-        "sqlite" => "SQLite",
-        "generic" => "GENERIC",
-        "db2" | "ibm db2" => "DB2",
-        "maxcompute" => "MaxCompute",
-        "hive" => "Hive",
-        "doris" => "Doris",
-        _ => "",
-    };
-    if !mapped.is_empty() {
-        return mapped.to_string();
+    if let Some(definition) = engine_definition(&spec.engine_key) {
+        return definition.support_key.to_string();
+    }
+    // Legacy/unknown engines: keep the historical "ibm db2" alias working,
+    // otherwise fall back to the model label or engine key.
+    if spec.engine_key.trim().eq_ignore_ascii_case("ibm db2") {
+        return "DB2".to_string();
     }
     let label = spec.engine.trim();
     if !label.is_empty() {
@@ -2712,49 +2819,37 @@ fn engine_label(type_key: &str, driver: &str, url: &str) -> (String, String) {
         }
     }
 
-    match key.as_str() {
-        "MYSQL" => ("MySQL".to_string(), "mysql".to_string()),
-        "ORACLE" => ("Oracle".to_string(), "oracle".to_string()),
-        "SQLSERVER" => ("SQL Server".to_string(), "sqlserver".to_string()),
-        "POSTGRESQL" => ("PostgreSQL".to_string(), "postgresql".to_string()),
-        "DB2" => ("IBM Db2".to_string(), "db2".to_string()),
-        "DM" => ("达梦 DM".to_string(), "dm".to_string()),
-        "GAUSSDB" => ("GaussDB".to_string(), "gaussdb".to_string()),
-        "KINGBASE" => ("KingbaseES".to_string(), "kingbase".to_string()),
-        "GBASE" => {
-            let label = if driver_lower.contains("gbasedbt") || url_lower.contains("gbasedbt") {
-                "GBase 8s"
-            } else {
-                "GBase"
-            };
-            (label.to_string(), "gbase".to_string())
-        }
-        "MAXCOMPUTE" => ("MaxCompute".to_string(), "maxcompute".to_string()),
-        "GENERIC" => ("逻辑模型".to_string(), "generic".to_string()),
-        "SQLITE" => ("SQLite".to_string(), "sqlite".to_string()),
-        "HIVE" => ("Hive".to_string(), "hive".to_string()),
-        "DORIS" => ("Apache Doris".to_string(), "doris".to_string()),
-        "" => ("数据库".to_string(), "generic".to_string()),
-        _ => {
-            if driver_lower.contains("gbasedbt") || url_lower.contains("gbasedbt") {
-                return ("GBase 8s".to_string(), "gbase".to_string());
-            }
-            let label = type_key.trim().to_string();
-            let slug: String = label
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_ascii_lowercase();
-            (
-                label,
-                if slug.is_empty() {
-                    "generic".to_string()
-                } else {
-                    slug
-                },
-            )
-        }
+    if key.is_empty() {
+        return ("数据库".to_string(), "generic".to_string());
     }
+    if key == "GBASE" {
+        let label = if driver_lower.contains("gbasedbt") || url_lower.contains("gbasedbt") {
+            "GBase 8s"
+        } else {
+            "GBase"
+        };
+        return (label.to_string(), "gbase".to_string());
+    }
+    if let Some(definition) = engine_definition_by_support(&key) {
+        return (definition.label.to_string(), definition.key.to_string());
+    }
+    if driver_lower.contains("gbasedbt") || url_lower.contains("gbasedbt") {
+        return ("GBase 8s".to_string(), "gbase".to_string());
+    }
+    let label = type_key.trim().to_string();
+    let slug: String = label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (
+        label,
+        if slug.is_empty() {
+            "generic".to_string()
+        } else {
+            slug
+        },
+    )
 }
 
 struct ParsedJdbc {

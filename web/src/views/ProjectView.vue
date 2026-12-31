@@ -29,7 +29,7 @@ import {
 } from '../store';
 import { apiDownload, errorMessage } from '../api';
 import { toastError, toastSuccess } from '../toast';
-import { dbUrl, formatCount, formatDate, formatTimestamp } from '../utils';
+import { dbUrl, formatCount, formatDate, formatTimestamp, LIMITS } from '../utils';
 
 const route = useRoute();
 const router = useRouter();
@@ -181,7 +181,7 @@ function onDatabaseDeleted(targetPid) {
                       <a-input
                         ref="nameInput"
                         v-model:value="store.rename.value"
-                        maxlength="80"
+                        :maxlength="LIMITS.projectName"
                         placeholder="输入项目名称"
                         :disabled="store.rename.busy"
                         @input="store.rename.error = ''"
@@ -190,14 +190,14 @@ function onDatabaseDeleted(targetPid) {
                     <a-form-item label="项目描述">
                       <a-input
                         v-model:value="store.rename.description"
-                        maxlength="300"
+                        :maxlength="LIMITS.projectDescription"
                         placeholder="可选：简要描述这个项目"
                         :disabled="store.rename.busy"
                         @input="store.rename.error = ''"
                       />
                     </a-form-item>
                     <div class="rename-form-foot">
-                      <div class="rename-hint">名称 1–80 个字符，描述最多 300 个字符 · Enter 保存，Esc 取消</div>
+                      <div class="rename-hint">名称 1–{{ LIMITS.projectName }} 个字符，描述最多 {{ LIMITS.projectDescription }} 个字符 · Enter 保存，Esc 取消</div>
                       <a-space>
                         <a-button type="primary" size="small" html-type="submit" :loading="store.rename.busy">保存</a-button>
                         <a-button size="small" :disabled="store.rename.busy" @click="cancelRename">取消</a-button>

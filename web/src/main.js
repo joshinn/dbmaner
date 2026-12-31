@@ -20,7 +20,9 @@ import {
 import 'ant-design-vue/dist/reset.css';
 import './styles/main.css';
 import App from './App.vue';
+import { apiGet } from './api';
 import { router } from './router';
+import { applyServerMeta } from './utils';
 
 const app = createApp(App);
 
@@ -52,4 +54,11 @@ app.component('a-breadcrumb-item', Breadcrumb.Item);
 app.component('a-form-item', Form.Item);
 app.component('a-tab-pane', Tabs.TabPane);
 
-app.use(router).mount('#app');
+apiGet('/api/meta')
+  .then(applyServerMeta)
+  .catch(() => {
+    // Fallback constants in utils.js keep the UI usable if metadata fails.
+  })
+  .finally(() => {
+    app.use(router).mount('#app');
+  });

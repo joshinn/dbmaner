@@ -24,6 +24,7 @@ import {
   engineOption,
   ENGINE_OPTIONS,
   FIELD_DATA_TYPE_OPTIONS,
+  LIMITS,
   projectUrl,
   tableUrl,
 } from '../utils';
@@ -358,7 +359,7 @@ function submitActive() {
             <a-input
               v-model:value="modal.name"
               autofocus
-              maxlength="80"
+              :maxlength="LIMITS.projectName"
               placeholder="输入项目名称"
               :disabled="modal.busy"
               @input="clearError"
@@ -367,12 +368,12 @@ function submitActive() {
           <a-form-item label="项目描述（describe）">
             <a-input
               v-model:value="modal.description"
-              maxlength="300"
+              :maxlength="LIMITS.projectDescription"
               placeholder="可选：简要描述这个项目"
               :disabled="modal.busy"
               @input="clearError"
             />
-            <div class="modal-hint">最多 300 个字符。</div>
+            <div class="modal-hint">最多 {{ LIMITS.projectDescription }} 个字符。</div>
           </a-form-item>
           <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
           <div class="dbmaner-modal-actions">
@@ -413,7 +414,7 @@ function submitActive() {
             <a-input
               v-model:value="modal.value"
               autofocus
-              maxlength="80"
+              :maxlength="LIMITS.databaseName"
               placeholder="输入数据库名称"
               :disabled="modal.busy"
               @input="clearError"
@@ -461,7 +462,7 @@ function submitActive() {
               <a-input
                 v-model:value="modal.name"
                 autofocus
-                maxlength="80"
+                :maxlength="LIMITS.databaseName"
                 placeholder="输入数据库名称"
                 :disabled="modal.busy"
                 @input="clearError"
@@ -478,7 +479,7 @@ function submitActive() {
             <a-form-item label="主机地址">
               <a-input
                 v-model:value="modal.host"
-                maxlength="255"
+                :maxlength="LIMITS.host"
                 placeholder="例如：127.0.0.1"
                 :disabled="modal.busy || modal.engineKey === 'generic'"
                 @input="clearError"
@@ -496,7 +497,7 @@ function submitActive() {
             <a-form-item label="数据库名">
               <a-input
                 v-model:value="modal.database"
-                maxlength="128"
+                :maxlength="LIMITS.database"
                 placeholder="例如：hpms"
                 :disabled="modal.busy || modal.engineKey === 'generic'"
                 @input="clearError"
@@ -505,7 +506,7 @@ function submitActive() {
             <a-form-item label="JDBC 驱动" class="span-2">
               <a-input
                 v-model:value="modal.driver"
-                maxlength="255"
+                :maxlength="LIMITS.driver"
                 placeholder="例如：com.mysql.cj.jdbc.Driver"
                 :disabled="modal.busy || modal.engineKey === 'generic'"
                 @input="clearError"
@@ -537,17 +538,17 @@ function submitActive() {
             <a-input
               v-model:value="modal.key"
               autofocus
-              maxlength="64"
+              :maxlength="LIMITS.tableKey"
               placeholder="例如：inspection_report"
               :disabled="modal.busy"
               @input="clearError"
             />
-            <div class="modal-hint">必填，最长 64 个字符，只能包含字母、数字、下划线、连字符或 $。</div>
+            <div class="modal-hint">必填，最长 {{ LIMITS.tableKey }} 个字符，只能包含字母、数字、下划线、连字符或 $。</div>
           </a-form-item>
           <a-form-item label="显示名称（可选）">
             <a-input
               v-model:value="modal.name"
-              maxlength="80"
+              :maxlength="LIMITS.tableName"
               placeholder="例如：巡检报表"
               :disabled="modal.busy"
               @input="clearError"
@@ -579,17 +580,17 @@ function submitActive() {
             <a-input
               v-model:value="modal.key"
               autofocus
-              maxlength="64"
+              :maxlength="LIMITS.tableKey"
               placeholder="例如：inspection_report"
               :disabled="modal.busy"
               @input="clearError"
             />
-            <div class="modal-hint">必填，最长 64 个字符，只能包含字母、数字、下划线、连字符或 $。</div>
+            <div class="modal-hint">必填，最长 {{ LIMITS.tableKey }} 个字符，只能包含字母、数字、下划线、连字符或 $。</div>
           </a-form-item>
           <a-form-item label="显示名称（可选）">
             <a-input
               v-model:value="modal.name"
-              maxlength="80"
+              :maxlength="LIMITS.tableName"
               placeholder="例如：巡检报表"
               :disabled="modal.busy"
               @input="clearError"
@@ -622,17 +623,17 @@ function submitActive() {
               <a-input
                 v-model:value="modal.key"
                 autofocus
-                maxlength="64"
+                :maxlength="LIMITS.fieldKey"
                 placeholder="例如：CREATED_TIME"
                 :disabled="modal.busy"
                 @input="clearError"
               />
-              <div class="modal-hint">必填，最长 64 个字符，只能包含字母、数字、下划线、连字符或 $。</div>
+              <div class="modal-hint">必填，最长 {{ LIMITS.fieldKey }} 个字符，只能包含字母、数字、下划线、连字符或 $。</div>
             </a-form-item>
             <a-form-item label="中文名称">
               <a-input
                 v-model:value="modal.name"
-                maxlength="80"
+                :maxlength="LIMITS.fieldName"
                 placeholder="例如：创建时间"
                 :disabled="modal.busy"
                 @input="clearError"
@@ -652,7 +653,7 @@ function submitActive() {
             <a-form-item label="长度">
               <a-input
                 v-model:value="modal.length"
-                maxlength="32"
+                :maxlength="LIMITS.fieldLength"
                 placeholder="例如：32（可留空）"
                 :disabled="modal.busy"
                 @input="clearError"
@@ -661,7 +662,7 @@ function submitActive() {
             <a-form-item label="精度 / 小数位">
               <a-input
                 v-model:value="modal.scale"
-                maxlength="32"
+                :maxlength="LIMITS.fieldLength"
                 placeholder="例如：2（可留空）"
                 :disabled="modal.busy"
                 @input="clearError"
@@ -677,7 +678,7 @@ function submitActive() {
             <a-form-item label="默认值" class="span-2">
               <a-input
                 v-model:value="modal.defaultValue"
-                maxlength="200"
+                :maxlength="LIMITS.fieldDefault"
                 placeholder="可留空"
                 :disabled="modal.busy"
                 @input="clearError"
@@ -686,7 +687,7 @@ function submitActive() {
             <a-form-item label="备注" class="span-2">
               <a-input
                 v-model:value="modal.comment"
-                maxlength="300"
+                :maxlength="LIMITS.fieldComment"
                 placeholder="字段说明（可选）"
                 :disabled="modal.busy"
                 @input="clearError"
@@ -728,7 +729,7 @@ function submitActive() {
             <a-form-item label="关系图名称">
               <a-input
                 v-model:value="modal.diagram"
-                maxlength="80"
+                :maxlength="LIMITS.relationDiagram"
                 placeholder="例如：默认关系图"
                 :disabled="modal.busy"
                 @input="clearError"
@@ -859,12 +860,12 @@ function submitActive() {
             <a-input
               v-model:value="modal.name"
               autofocus
-              maxlength="80"
+              :maxlength="LIMITS.groupName"
               placeholder="例如：巡检业务"
               :disabled="modal.busy"
               @input="clearError"
             />
-            <div class="modal-hint">必填，最长 80 个字符，同一项目内分组名称不能重复。</div>
+            <div class="modal-hint">必填，最长 {{ LIMITS.groupName }} 个字符，同一项目内分组名称不能重复。</div>
           </a-form-item>
           <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
           <div class="dbmaner-modal-actions">

@@ -15,30 +15,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    build_model, build_model_with_overrides, export_model_json, AddedFieldSpec, AddedGroupSpec,
-    AddedTableSpec, DatabaseSpec, Field, FieldOverrideSpec, GroupOverrideSpec, ModelData,
-    ProjectSummary, RelationSpec, SchemaOverrides, TableOverrideSpec,
+    build_model, build_model_with_overrides, engine_definition, export_model_json, AddedFieldSpec,
+    AddedGroupSpec, AddedTableSpec, DatabaseSpec, Field, FieldOverrideSpec, GroupOverrideSpec,
+    ModelData, ProjectSummary, RelationSpec, SchemaOverrides, TableOverrideSpec,
 };
 
 const INDEX_VERSION: u32 = 1;
-const MAX_FILENAME_CHARS: usize = 160;
-const MAX_PROJECT_NAME_CHARS: usize = 80;
-const MAX_PROJECT_DESCRIPTION_CHARS: usize = 300;
-const MAX_DATABASE_NAME_CHARS: usize = 80;
-const MAX_TABLE_KEY_CHARS: usize = 64;
-const MAX_TABLE_NAME_CHARS: usize = 80;
-const MAX_GROUP_NAME_CHARS: usize = 80;
-const MAX_FIELD_KEY_CHARS: usize = 64;
-const MAX_FIELD_NAME_CHARS: usize = 80;
-const MAX_FIELD_TYPE_CHARS: usize = 64;
-const MAX_FIELD_LENGTH_CHARS: usize = 32;
-const MAX_FIELD_COMMENT_CHARS: usize = 300;
-const MAX_FIELD_DEFAULT_CHARS: usize = 200;
-const MAX_RELATION_LABEL_CHARS: usize = 32;
-const MAX_RELATION_DIAGRAM_CHARS: usize = 80;
-const MAX_HOST_CHARS: usize = 255;
-const MAX_DB_NAME_CHARS: usize = 128;
-const MAX_DRIVER_CHARS: usize = 255;
+pub const MAX_FILENAME_CHARS: usize = 160;
+pub const MAX_PROJECT_NAME_CHARS: usize = 80;
+pub const MAX_PROJECT_DESCRIPTION_CHARS: usize = 300;
+pub const MAX_DATABASE_NAME_CHARS: usize = 80;
+pub const MAX_TABLE_KEY_CHARS: usize = 64;
+pub const MAX_TABLE_NAME_CHARS: usize = 80;
+pub const MAX_GROUP_NAME_CHARS: usize = 80;
+pub const MAX_FIELD_KEY_CHARS: usize = 64;
+pub const MAX_FIELD_NAME_CHARS: usize = 80;
+pub const MAX_FIELD_TYPE_CHARS: usize = 64;
+pub const MAX_FIELD_LENGTH_CHARS: usize = 32;
+pub const MAX_FIELD_COMMENT_CHARS: usize = 300;
+pub const MAX_FIELD_DEFAULT_CHARS: usize = 200;
+pub const MAX_RELATION_LABEL_CHARS: usize = 32;
+pub const MAX_RELATION_DIAGRAM_CHARS: usize = 80;
+pub const MAX_HOST_CHARS: usize = 255;
+pub const MAX_DB_NAME_CHARS: usize = 128;
+pub const MAX_DRIVER_CHARS: usize = 255;
 const DEFAULT_FILENAME: &str = "未命名项目.json";
 
 /// (group id, group name, [(table key, table id)])
@@ -147,84 +147,6 @@ impl TableEditError {
             TableEditError::Invalid(message) | TableEditError::Storage(message) => message.clone(),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct EngineDefinition {
-    key: &'static str,
-    label: &'static str,
-    support_key: &'static str,
-    default_driver: &'static str,
-}
-
-const ENGINE_DEFINITIONS: &[EngineDefinition] = &[
-    EngineDefinition {
-        key: "mysql",
-        label: "MySQL",
-        support_key: "MYSQL",
-        default_driver: "com.mysql.cj.jdbc.Driver",
-    },
-    EngineDefinition {
-        key: "gbase",
-        label: "GBase 8s",
-        support_key: "GBase",
-        default_driver: "com.gbasedbt.jdbc.Driver",
-    },
-    EngineDefinition {
-        key: "oracle",
-        label: "Oracle",
-        support_key: "ORACLE",
-        default_driver: "oracle.jdbc.OracleDriver",
-    },
-    EngineDefinition {
-        key: "postgresql",
-        label: "PostgreSQL",
-        support_key: "PostgreSQL",
-        default_driver: "org.postgresql.Driver",
-    },
-    EngineDefinition {
-        key: "sqlserver",
-        label: "SQL Server",
-        support_key: "SQLServer",
-        default_driver: "com.microsoft.sqlserver.jdbc.SQLServerDriver",
-    },
-    EngineDefinition {
-        key: "dm",
-        label: "达梦 DM",
-        support_key: "DM",
-        default_driver: "dm.jdbc.driver.DmDriver",
-    },
-    EngineDefinition {
-        key: "gaussdb",
-        label: "GaussDB",
-        support_key: "GaussDB",
-        default_driver: "com.huawei.gaussdb.jdbc.Driver",
-    },
-    EngineDefinition {
-        key: "kingbase",
-        label: "KingbaseES",
-        support_key: "Kingbase",
-        default_driver: "com.kingbase8.Driver",
-    },
-    EngineDefinition {
-        key: "sqlite",
-        label: "SQLite",
-        support_key: "SQLite",
-        default_driver: "org.sqlite.JDBC",
-    },
-    EngineDefinition {
-        key: "generic",
-        label: "逻辑模型",
-        support_key: "",
-        default_driver: "",
-    },
-];
-
-fn engine_definition(key: &str) -> Option<&'static EngineDefinition> {
-    let normalized = key.trim().to_ascii_lowercase();
-    ENGINE_DEFINITIONS
-        .iter()
-        .find(|definition| definition.key == normalized)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -353,6 +275,15 @@ impl ProjectStore {
             IndexFile::default()
         };
 
+        if index.version != 0 && index.version != INDEX_VERSION {
+            return Err(format!(
+                "项目索引文件 {} 的版本为 {}，当前 dbManer 仅支持索引版本 {}；请使用匹配版本或备份后重建项目库。",
+                index_path.as_path().display(),
+                index.version,
+                INDEX_VERSION
+            ));
+        }
+
         let mut projects = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut dirty = false;
@@ -447,23 +378,34 @@ impl ProjectStore {
         &self.dir
     }
 
+    /// Read access to the in-memory project list.  A poisoned lock means a
+    /// previous writer panicked; writes only swap a fully built snapshot, so
+    /// the last consistent state is still safe to serve.  Log loudly instead
+    /// of silently returning an empty library.
+    fn read_projects(&self) -> std::sync::RwLockReadGuard<'_, Vec<ProjectView>> {
+        self.projects.read().unwrap_or_else(|poisoned| {
+            eprintln!("警告：项目库读锁已中毒（先前写入线程异常退出），继续使用上一次一致的数据。");
+            poisoned.into_inner()
+        })
+    }
+
     pub fn count(&self) -> usize {
-        self.projects.read().map(|items| items.len()).unwrap_or(0)
+        self.read_projects().len()
     }
 
     /// Newest imported project first.
     pub fn list_summaries(&self) -> Vec<ProjectSummary> {
-        match self.projects.read() {
-            Ok(projects) => projects.iter().map(ProjectView::summary).collect(),
-            Err(_) => Vec::new(),
-        }
+        self.read_projects()
+            .iter()
+            .map(ProjectView::summary)
+            .collect()
     }
 
     pub fn get(&self, id: &str) -> Option<ProjectView> {
-        self.projects
-            .read()
-            .ok()
-            .and_then(|projects| projects.iter().find(|project| project.id == id).cloned())
+        self.read_projects()
+            .iter()
+            .find(|project| project.id == id)
+            .cloned()
     }
 
     /// Build a downloadable JSON document for a project with all edits merged
@@ -693,7 +635,13 @@ impl ProjectStore {
             .filter(|key| !key.is_empty());
         let (engine, engine_key, support_key, default_driver, is_generic) =
             match requested_key.as_deref() {
-                None => ("逻辑模型".to_string(), "generic".to_string(), "", "", true),
+                None => (
+                    "逻辑模型".to_string(),
+                    "generic".to_string(),
+                    "GENERIC",
+                    "",
+                    true,
+                ),
                 Some(key) => {
                     let Some(definition) = engine_definition(key) else {
                         return Err(DatabaseEditError::Invalid(format!(
@@ -996,7 +944,7 @@ impl ProjectStore {
         let existing = groups
             .iter()
             .flat_map(|(_, _, tables)| tables.iter())
-            .find(|(table_key, _)| table_key.to_lowercase() == clean_key.to_lowercase());
+            .find(|(table_key, _)| table_keys_match(table_key, &clean_key));
         if let Some((table_key, _)) = existing {
             return Err(TableEditError::Invalid(format!(
                 "已存在同名数据表「{table_key}」，请换一个名称。"
@@ -1048,7 +996,7 @@ impl ProjectStore {
         project_id: &str,
         table_key: &str,
     ) -> Result<ProjectView, TableEditError> {
-        let target_key = table_key.trim().to_string();
+        let requested_key = table_key.trim().to_string();
         let projects = self.projects.write().map_err(|_| {
             TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
         })?;
@@ -1056,21 +1004,14 @@ impl ProjectStore {
             return Err(TableEditError::ProjectNotFound);
         };
         let current = &projects[position];
-        let exists = current.model.databases.first().is_some_and(|db| {
-            db.detail
-                .groups
-                .iter()
-                .any(|group| group.tables.iter().any(|table| table.key == target_key))
-        });
-        if !exists {
-            return Err(TableEditError::TableNotFound);
-        }
+        let target_key = resolve_table_key(&current.model, &requested_key)
+            .ok_or(TableEditError::TableNotFound)?;
 
         let mut overrides = current.model.schema_overrides.clone();
         if let Some(index) = overrides
             .added_tables
             .iter()
-            .position(|table| table.key == target_key)
+            .position(|table| table_keys_match(&table.key, &target_key))
         {
             overrides.added_tables.remove(index);
         } else {
@@ -1078,7 +1019,7 @@ impl ProjectStore {
             if let Some(index) = overrides
                 .table_overrides
                 .iter()
-                .position(|spec| override_table_key(spec) == target_key)
+                .position(|spec| table_keys_match(&override_table_key(spec), &target_key))
             {
                 let removed = overrides.table_overrides.remove(index);
                 original_key = removed.original_key.trim().to_string();
@@ -1092,7 +1033,8 @@ impl ProjectStore {
             }
         }
         overrides.relation_overrides.retain(|relation| {
-            relation.source_table.trim() != target_key && relation.target_table.trim() != target_key
+            !table_keys_match(&relation.source_table, &target_key)
+                && !table_keys_match(&relation.target_table, &target_key)
         });
 
         let specs = current.model.database_specs();
@@ -1235,7 +1177,7 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
         let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
-        let target_key = table_key.trim().to_string();
+        let requested_key = table_key.trim().to_string();
         let projects = self.projects.write().map_err(|_| {
             TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
         })?;
@@ -1243,18 +1185,23 @@ impl ProjectStore {
             return Err(TableEditError::ProjectNotFound);
         };
         let current = &projects[position];
+        let Some(target_key) = resolve_table_key(&current.model, &requested_key) else {
+            return Err(TableEditError::TableNotFound);
+        };
         let groups = model_groups(&current.model);
         let current_table = groups
             .iter()
             .flat_map(|(_, _, tables)| tables.iter())
-            .find(|(key, _)| key == &target_key);
+            .find(|(key, _)| table_keys_match(key, &target_key));
         let Some((_, _)) = current_table else {
             return Err(TableEditError::TableNotFound);
         };
         if let Some((existing_key, _)) = groups
             .iter()
             .flat_map(|(_, _, tables)| tables.iter())
-            .find(|(key, _)| key != &target_key && key.eq_ignore_ascii_case(&clean_key))
+            .find(|(key, _)| {
+                !table_keys_match(key, &target_key) && table_keys_match(key, &clean_key)
+            })
         {
             return Err(TableEditError::Invalid(format!(
                 "已存在同名数据表「{existing_key}」，请换一个名称。"
@@ -1262,7 +1209,11 @@ impl ProjectStore {
         }
         let current_group_id = groups
             .iter()
-            .find(|(_, _, tables)| tables.iter().any(|(key, _)| key == &target_key))
+            .find(|(_, _, tables)| {
+                tables
+                    .iter()
+                    .any(|(key, _)| table_keys_match(key, &target_key))
+            })
             .map(|(group_id, _, _)| group_id.clone())
             .unwrap_or_default();
         let requested_group = group_id.trim();
@@ -1281,7 +1232,7 @@ impl ProjectStore {
         if let Some(table) = overrides
             .added_tables
             .iter_mut()
-            .find(|table| table.key == target_key)
+            .find(|table| table_keys_match(&table.key, &target_key))
         {
             table.key = clean_key;
             table.name = clean_name;
@@ -1302,10 +1253,10 @@ impl ProjectStore {
         }
         if renamed_to != target_key {
             for relation in &mut overrides.relation_overrides {
-                if relation.source_table.trim() == target_key {
+                if table_keys_match(&relation.source_table, &target_key) {
                     relation.source_table = renamed_to.clone();
                 }
-                if relation.target_table.trim() == target_key {
+                if table_keys_match(&relation.target_table, &target_key) {
                     relation.target_table = renamed_to.clone();
                 }
             }
@@ -1324,7 +1275,7 @@ impl ProjectStore {
         input: &FieldEdit,
     ) -> Result<ProjectView, TableEditError> {
         let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
-        let table_key = table_key.trim().to_string();
+        let requested_table_key = table_key.trim().to_string();
         let projects = self.projects.write().map_err(|_| {
             TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
         })?;
@@ -1332,6 +1283,9 @@ impl ProjectStore {
             return Err(TableEditError::ProjectNotFound);
         };
         let current = &projects[position];
+        let Some(table_key) = resolve_table_key(&current.model, &requested_table_key) else {
+            return Err(TableEditError::TableNotFound);
+        };
         let Some(table) = find_model_table(&current.model, &table_key) else {
             return Err(TableEditError::TableNotFound);
         };
@@ -1359,7 +1313,7 @@ impl ProjectStore {
         if let Some(table_spec) = overrides
             .added_tables
             .iter_mut()
-            .find(|table| table.key == table_key)
+            .find(|table| table_keys_match(&table.key, &table_key))
         {
             table_spec.fields.push(clean.into_added(new_id));
         } else {
@@ -1384,7 +1338,7 @@ impl ProjectStore {
         input: &FieldEdit,
     ) -> Result<ProjectView, TableEditError> {
         let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
-        let table_key = table_key.trim().to_string();
+        let requested_table_key = table_key.trim().to_string();
         let field_key = field_key.trim().to_string();
         let projects = self.projects.write().map_err(|_| {
             TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
@@ -1393,6 +1347,9 @@ impl ProjectStore {
             return Err(TableEditError::ProjectNotFound);
         };
         let current = &projects[position];
+        let Some(table_key) = resolve_table_key(&current.model, &requested_table_key) else {
+            return Err(TableEditError::TableNotFound);
+        };
         let Some(table) = find_model_table(&current.model, &table_key) else {
             return Err(TableEditError::TableNotFound);
         };
@@ -1415,7 +1372,7 @@ impl ProjectStore {
         if let Some(table_spec) = overrides
             .added_tables
             .iter_mut()
-            .find(|table| table.key == table_key)
+            .find(|table| table_keys_match(&table.key, &table_key))
         {
             let Some(field_spec) = table_spec
                 .fields
@@ -1456,12 +1413,12 @@ impl ProjectStore {
         }
         if renamed_field_key != field_key {
             for relation in &mut overrides.relation_overrides {
-                if relation.source_table.trim() == table_key
+                if table_keys_match(&relation.source_table, &table_key)
                     && relation.source_field.trim() == field_key
                 {
                     relation.source_field = renamed_field_key.clone();
                 }
-                if relation.target_table.trim() == table_key
+                if table_keys_match(&relation.target_table, &table_key)
                     && relation.target_field.trim() == field_key
                 {
                     relation.target_field = renamed_field_key.clone();
@@ -1482,7 +1439,7 @@ impl ProjectStore {
         table_key: &str,
         field_key: &str,
     ) -> Result<ProjectView, TableEditError> {
-        let table_key = table_key.trim().to_string();
+        let requested_table_key = table_key.trim().to_string();
         let field_key = field_key.trim().to_string();
         let projects = self.projects.write().map_err(|_| {
             TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
@@ -1491,6 +1448,9 @@ impl ProjectStore {
             return Err(TableEditError::ProjectNotFound);
         };
         let current = &projects[position];
+        let Some(table_key) = resolve_table_key(&current.model, &requested_table_key) else {
+            return Err(TableEditError::TableNotFound);
+        };
         let Some(table) = find_model_table(&current.model, &table_key) else {
             return Err(TableEditError::TableNotFound);
         };
@@ -1502,7 +1462,7 @@ impl ProjectStore {
         if let Some(table_spec) = overrides
             .added_tables
             .iter_mut()
-            .find(|table| table.key == table_key)
+            .find(|table| table_keys_match(&table.key, &table_key))
         {
             let Some(index) = table_spec
                 .fields
@@ -1545,9 +1505,9 @@ impl ProjectStore {
             }
         }
         overrides.relation_overrides.retain(|relation| {
-            !((relation.source_table.trim() == table_key
+            !((table_keys_match(&relation.source_table, &table_key)
                 && relation.source_field.trim() == field_key)
-                || (relation.target_table.trim() == table_key
+                || (table_keys_match(&relation.target_table, &table_key)
                     && relation.target_field.trim() == field_key))
         });
         let specs = current.model.database_specs();
@@ -1957,15 +1917,44 @@ fn model_groups(model: &ModelData) -> SchemaGroups {
         .unwrap_or_default()
 }
 
+fn table_keys_match(left: &str, right: &str) -> bool {
+    left.trim().to_lowercase() == right.trim().to_lowercase()
+}
+
+/// Resolve a requested table key to its canonical stored key.  Exact matches
+/// win; otherwise a case-insensitive match is accepted so lookups and the
+/// duplicate check use the same semantics.
+fn resolve_table_key(model: &ModelData, requested: &str) -> Option<String> {
+    let target = requested.trim();
+    let keys: Vec<String> = model_groups(model)
+        .into_iter()
+        .flat_map(|(_, _, tables)| tables.into_iter().map(|(key, _)| key))
+        .collect();
+    if let Some(exact) = keys.iter().find(|key| key.as_str() == target) {
+        return Some(exact.clone());
+    }
+    keys.into_iter().find(|key| table_keys_match(key, target))
+}
+
 fn find_model_table<'a>(model: &'a ModelData, table_key: &str) -> Option<&'a crate::model::Table> {
-    model
+    let requested = table_key.trim();
+    let tables: Vec<&crate::model::Table> = model
         .databases
         .first()?
         .detail
         .groups
         .iter()
         .flat_map(|group| group.tables.iter())
-        .find(|table| table.key == table_key)
+        .collect();
+    tables
+        .iter()
+        .copied()
+        .find(|table| table.key == requested)
+        .or_else(|| {
+            tables
+                .into_iter()
+                .find(|table| table_keys_match(&table.key, requested))
+        })
 }
 
 fn used_field_ids(model: &ModelData) -> HashSet<String> {
@@ -2038,6 +2027,7 @@ fn normalize_relation_edit(
     let Some(source) = find_model_table(model, &source_table) else {
         return Err(format!("源表「{source_table}」不存在。"));
     };
+    let source_table = source.key.clone();
     if !source.fields.iter().any(|field| field.key == source_field) {
         return Err(format!(
             "源字段「{source_field}」在数据表「{source_table}」中不存在。"
@@ -2046,6 +2036,7 @@ fn normalize_relation_edit(
     let Some(target) = find_model_table(model, &target_table) else {
         return Err(format!("目标表「{target_table}」不存在。"));
     };
+    let target_table = target.key.clone();
     if !target.fields.iter().any(|field| field.key == target_field) {
         return Err(format!(
             "目标字段「{target_field}」在数据表「{target_table}」中不存在。"
@@ -4420,6 +4411,94 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_unsupported_index_versions() {
+        let dir = temp_store_dir("bad-index-version");
+        fs::create_dir_all(dir.join("models")).unwrap();
+        fs::write(dir.join("index.json"), r#"{"version": 99, "projects": []}"#).unwrap();
+        let error = match ProjectStore::open(&dir) {
+            Ok(_) => panic!("expected unsupported index version to be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("版本"), "unexpected error: {error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn table_lookup_and_duplicate_checks_share_case_semantics() {
+        let dir = temp_store_dir("table-case");
+        let store = ProjectStore::open(&dir).unwrap();
+        let project = store.create_project("大小写项目", "").unwrap();
+        let pid = project.id.clone();
+        let with_db = store.add_database(&pid, "库").unwrap();
+        let db_id = with_db.model.databases[0].summary.id.clone();
+        let added = store
+            .add_table(
+                &pid,
+                "Foo",
+                "Foo 表",
+                &with_db.model.databases[0].detail.groups[0].id,
+            )
+            .unwrap();
+        assert!(added.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .any(|table| table.key == "Foo"));
+        // Same table in different case is rejected by the duplicate check.
+        let duplicate = store.add_table(&pid, "foo", "小写", "").unwrap_err();
+        assert!(duplicate.message().contains("已存在同名数据表"));
+
+        // Lookup accepts a different case and resolves to the canonical key.
+        let renamed = store
+            .update_table(&pid, "foo", "Foo2", "Foo2 表", "")
+            .unwrap();
+        assert!(renamed.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .any(|table| table.key == "Foo2"));
+        // Case-only rename is allowed and persisted.
+        let cased = store
+            .update_table(&pid, "FOO2", "foo2", "foo2 表", "")
+            .unwrap();
+        assert!(cased.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .any(|table| table.key == "foo2"));
+        let removed = store.remove_table(&pid, "Foo2").unwrap();
+        assert!(!removed.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .any(|table| table.key == "foo2"));
+        let _ = db_id;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_logged_state_after_lock_poisoning() {
+        let dir = temp_store_dir("lock-poison");
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.import_str("poison.json", &sample_source()).unwrap();
+        let id = created.view().id.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = store.projects.write().unwrap();
+            panic!("simulate poisoned writer");
+        }));
+        assert!(result.is_err());
+        assert!(store.projects.is_poisoned());
+        assert_eq!(store.count(), 1);
+        assert_eq!(store.list_summaries().len(), 1);
+        assert!(store.get(&id).is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 

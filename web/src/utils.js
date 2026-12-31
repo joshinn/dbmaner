@@ -1,3 +1,5 @@
+// Fallback values used only if /api/meta cannot be loaded.  The backend is the
+// single source of truth; applyServerMeta replaces these at startup.
 export const ENGINE_OPTIONS = [
   { key: 'mysql', label: 'MySQL', driver: 'com.mysql.cj.jdbc.Driver' },
   { key: 'gbase', label: 'GBase 8s', driver: 'com.gbasedbt.jdbc.Driver' },
@@ -8,8 +10,51 @@ export const ENGINE_OPTIONS = [
   { key: 'gaussdb', label: 'GaussDB', driver: 'com.huawei.gaussdb.jdbc.Driver' },
   { key: 'kingbase', label: 'KingbaseES', driver: 'com.kingbase8.Driver' },
   { key: 'sqlite', label: 'SQLite', driver: 'org.sqlite.JDBC' },
-  { key: 'generic', label: '逻辑模型（不绑定连接）', driver: '' },
+  { key: 'db2', label: 'IBM Db2', driver: 'com.ibm.db2.jcc.DB2Driver' },
+  { key: 'maxcompute', label: 'MaxCompute', driver: 'com.aliyun.odps.jdbc.OdpsDriver' },
+  { key: 'hive', label: 'Hive', driver: 'org.apache.hive.jdbc.HiveDriver' },
+  { key: 'doris', label: 'Apache Doris', driver: 'com.mysql.cj.jdbc.Driver' },
+  { key: 'generic', label: '逻辑模型', driver: '' },
 ];
+
+export const LIMITS = {
+  filename: 160,
+  projectName: 80,
+  projectDescription: 300,
+  databaseName: 80,
+  tableKey: 64,
+  tableName: 80,
+  groupName: 80,
+  fieldKey: 64,
+  fieldName: 80,
+  fieldType: 64,
+  fieldLength: 32,
+  fieldComment: 300,
+  fieldDefault: 200,
+  relationLabel: 32,
+  relationDiagram: 80,
+  host: 255,
+  database: 128,
+  driver: 255,
+};
+
+export function applyServerMeta(meta) {
+  if (!meta) return;
+  if (Array.isArray(meta.engines) && meta.engines.length) {
+    ENGINE_OPTIONS.splice(
+      0,
+      ENGINE_OPTIONS.length,
+      ...meta.engines.map((engine) => ({
+        key: engine.key,
+        label: engine.label,
+        driver: engine.defaultDriver || '',
+      }))
+    );
+  }
+  if (meta.limits && typeof meta.limits === 'object') {
+    Object.assign(LIMITS, meta.limits);
+  }
+}
 
 export const FIELD_DATA_TYPE_OPTIONS = [
   'VARCHAR',
