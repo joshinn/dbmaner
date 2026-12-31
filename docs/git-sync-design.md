@@ -330,6 +330,6 @@ Thumbs.db
   - `POST /api/projects/{id}/conflict/resolve` → `{ resolved: true }` 或错误（远端已变化时刷新冲突快照并提示重新处理）。
   - 项目列表 `/api/projects` 每项附加 `syncState`（`conflict` / `synced`）与冲突时的 `syncConflict`；项目详情 `/api/projects/{id}` 顶层附加同样的字段。
 - **多仓库归属**：项目自定义仓库生效时，拉取/上传后会自动在 `config.json` 的 `projects` 中记录 `{ mode: "custom", repo }`，保证后续同步仍走该仓库。
-- **冲突处理**：冲突弹窗提供整项目二选一（保留本地版本 / 采用远端版本）；处理前会重新 `fetch` 校验远端是否仍等于冲突快照，若已变化则刷新快照并要求重新处理。选择「保留本地」会先提交本地该项目文件并推送，推送被拒时重新校验并更新冲突信息。
+- **冲突处理**：冲突弹窗提供整项目二选一（保留本地版本 / 采用远端版本）以及「自定义」逐项合并（进入 `/projects/:pid/conflict` 页面，按冲突项选择本地或远端并自动回写 Git；对比通过 `GET /api/projects/{id}/conflict/compare` 获得，合并通过 `resolve` 的 `choice: "custom"` + `selections` 完成）；处理前会重新 `fetch` 校验远端是否仍等于冲突快照，若已变化则刷新快照并要求重新处理。选择「保留本地」会先提交本地该项目文件并推送，推送被拒时重新校验并更新冲突信息。
 - **设置持久化**：同步设置已从浏览器 localStorage 迁移到后端 `.dbmaner/sync/config.json`，前端设置弹窗通过 `/api/sync/settings` 读写。
 - **已验证**：本地裸仓库三客户端端到端（28 项断言，覆盖远端新增/更新/勾选拉取/双方冲突/保留本地自动推送/采用远端/远端删除/自定义仓库）；真实仓库 `git@github.com:joshinn/dbvData.git` 推送、拉取、删除回写验证（8 项断言，测试项目已从远端清理）；浏览器端 UI 端到端（首页同步弹窗、冲突行警示、卡片冲突徽标、进入项目自动弹冲突弹窗并保留本地后自动推送、设置读写）。

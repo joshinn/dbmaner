@@ -175,9 +175,14 @@ function formatConflictTime(value) {
 
 async function resolveConflict() {
   if (!syncConflict.value || conflictBusy.value) return;
+  const choice = conflictChoice.value;
+  if (choice === 'custom') {
+    conflictModalOpen.value = false;
+    router.push(`/projects/${encodeURIComponent(pid.value)}/conflict`);
+    return;
+  }
   conflictBusy.value = true;
   conflictError.value = '';
-  const choice = conflictChoice.value;
   try {
     await apiJson(
       'POST',
@@ -477,8 +482,15 @@ function onDatabaseDeleted(targetPid) {
         >
           <a-radio value="local">保留本地版本（覆盖 Git 仓库中的该项目）</a-radio>
           <a-radio value="remote">采用远端版本（覆盖本地项目内容）</a-radio>
+          <a-radio value="custom">自定义（逐项选择使用本地还是远端）</a-radio>
         </a-radio-group>
-        <div class="sync-settings-hint">处理完成后会自动提交并同步到 Git 仓库。</div>
+        <div class="sync-settings-hint">
+          {{
+            conflictChoice === 'custom'
+              ? '点击确定后进入自定义解决冲突页面，逐项选择每个冲突使用本地或远端，确认后自动同步到 Git 仓库。'
+              : '处理完成后会自动提交并同步到 Git 仓库。'
+          }}
+        </div>
         <div v-if="conflictError" class="sync-settings-error">{{ conflictError }}</div>
         <div class="sync-settings-actions">
           <a-button :disabled="conflictBusy" @click="conflictModalOpen = false">稍后处理</a-button>

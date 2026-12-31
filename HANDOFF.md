@@ -56,9 +56,9 @@
   - `POST /api/projects/{id}/tables`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}`
   - `POST /api/projects/{id}/tables/{tableKey}/fields`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}`
   - `POST /api/projects/{id}/relations`、`PATCH / DELETE /api/projects/{id}/relations/{relationId}`
-  - `POST /api/projects/{id}/conflict/resolve`（`{ choice: "local" | "remote" }`，解决同步冲突并自动回写 Git）
+  - `GET /api/projects/{id}/conflict/compare`（列出本地与远端逐项冲突对比）、`POST /api/projects/{id}/conflict/resolve`（`{ choice: "local" | "remote" | "custom", selections?: [{ key, choice }] }`，解决同步冲突并自动回写 Git；`custom` 按逐项选择合并）
   - `GET /api/sync/status`、`POST /api/sync/compare`（fetch + 三路对比，返回远端差异 `remoteChanges` 与本地待上传 `localChanges`，不改本地数据）、`POST /api/sync/apply`（`{ sync, uploads }` 选择性拉取/标记冲突/上传）、`GET / PUT /api/sync/settings`（全局仓库与项目级全局/自定义设置，落 `.dbmaner/sync/config.json`）
-- 当前测试：44 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试与 sync 分类/规范化测试），clippy / fmt 干净，`npm run build` 与 `npm test` 通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
+- 当前测试：45 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试与 sync 分类/规范化测试），clippy / fmt 干净，`npm run build` 与 `npm test` 通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
 
 ## 4. 已确认结论
 

@@ -20,7 +20,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::store::{atomic_write, ProjectStore};
 
@@ -133,7 +133,7 @@ pub struct StatusResult {
 // Internal data types
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct ProjectFiles {
     state: Vec<u8>,
     model: Vec<u8>,
@@ -1516,10 +1516,946 @@ pub fn apply(store: &ProjectStore, request: &ApplyRequest) -> Result<ApplyResult
 }
 
 // ---------------------------------------------------------------------------
+// Conflict comparison & custom merge
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ConflictSelection {
+    pub key: String,
+    pub choice: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictItem {
+    pub key: String,
+    pub group: String,
+    pub label: String,
+    pub local_exists: bool,
+    pub remote_exists: bool,
+    pub local_text: String,
+    pub remote_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictCompareResult {
+    pub project_id: String,
+    pub name: String,
+    pub kind: String,
+    pub remote_author: String,
+    pub remote_time: String,
+    pub remote_message: String,
+    pub local_exists: bool,
+    pub remote_exists: bool,
+    pub items: Vec<ConflictItem>,
+}
+
+/// (field name, identity field, selection-key prefix) for keyed collections.
+const KEYED_COLLECTIONS: [(&str, &str, &str); 6] = [
+    ("databases", "id", "db:"),
+    ("addedTables", "id", "schema:addedTables:"),
+    ("tableOverrides", "originalKey", "schema:tableOverrides:"),
+    ("addedGroups", "id", "schema:addedGroups:"),
+    ("groupOverrides", "id", "schema:groupOverrides:"),
+    ("relationOverrides", "id", "schema:relationOverrides:"),
+];
+
+const PLAIN_SCHEMA_FIELDS: [&str; 2] = ["deletedTables", "deletedRelations"];
+const ENTRY_SCALAR_FIELDS: [&str; 4] = ["name", "description", "fileName", "importedAtMs"];
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
+fn value_text(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => "（无）".to_string(),
+        Some(Value::String(text)) => {
+            if text.is_empty() {
+                "（空）".to_string()
+            } else {
+                truncate_chars(text, 500)
+            }
+        }
+        Some(Value::Bool(flag)) => {
+            if *flag {
+                "是".to_string()
+            } else {
+                "否".to_string()
+            }
+        }
+        Some(Value::Number(number)) => number.to_string(),
+        Some(other) => truncate_chars(&serde_json::to_string(other).unwrap_or_default(), 500),
+    }
+}
+
+fn field_str<'a>(value: &'a Value, key: &str) -> &'a str {
+    value.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn element_id(value: &Value, id_field: &str) -> String {
+    if let Some(id) = value.get(id_field).and_then(Value::as_str) {
+        if !id.is_empty() {
+            return id.to_string();
+        }
+    }
+    for fallback in ["id", "originalKey", "key", "name"] {
+        if let Some(id) = value.get(fallback).and_then(Value::as_str) {
+            if !id.is_empty() {
+                return id.to_string();
+            }
+        }
+    }
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+fn db_label(value: &Value) -> String {
+    let name = field_str(value, "name");
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    let id = field_str(value, "id");
+    if !id.is_empty() {
+        return id.to_string();
+    }
+    "未命名数据库".to_string()
+}
+
+fn db_summary(value: &Value) -> String {
+    let mut parts = Vec::new();
+    let name = field_str(value, "name");
+    if !name.is_empty() {
+        parts.push(format!("名称：{name}"));
+    }
+    let engine = field_str(value, "engine");
+    if !engine.is_empty() {
+        parts.push(format!("引擎：{engine}"));
+    }
+    let host = field_str(value, "host");
+    if !host.is_empty() {
+        let port = value
+            .get("port")
+            .and_then(Value::as_u64)
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        parts.push(format!("主机：{host}{port}"));
+    }
+    let database = field_str(value, "database");
+    if !database.is_empty() {
+        parts.push(format!("数据库：{database}"));
+    }
+    let driver = field_str(value, "driver");
+    if !driver.is_empty() {
+        parts.push(format!("驱动：{driver}"));
+    }
+    if parts.is_empty() {
+        value_text(Some(value))
+    } else {
+        parts.join("；")
+    }
+}
+
+fn added_table_name(value: &Value) -> String {
+    let key = field_str(value, "key");
+    if !key.is_empty() {
+        return key.to_string();
+    }
+    field_str(value, "name").to_string()
+}
+
+fn added_table_summary(value: &Value) -> String {
+    let mut parts = Vec::new();
+    let key = field_str(value, "key");
+    if !key.is_empty() {
+        parts.push(format!("表名：{key}"));
+    }
+    let name = field_str(value, "name");
+    if !name.is_empty() {
+        parts.push(format!("显示名称：{name}"));
+    }
+    if let Some(fields) = value.get("fields").and_then(Value::as_array) {
+        parts.push(format!("字段：{} 个", fields.len()));
+    }
+    if parts.is_empty() {
+        value_text(Some(value))
+    } else {
+        parts.join("；")
+    }
+}
+
+fn table_override_name(value: &Value) -> String {
+    let original = field_str(value, "originalKey");
+    if original.is_empty() {
+        "未命名表".to_string()
+    } else {
+        original.to_string()
+    }
+}
+
+fn table_override_summary(value: &Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(key) = value.get("key").and_then(Value::as_str) {
+        if !key.is_empty() && key != field_str(value, "originalKey") {
+            parts.push(format!("重命名为：{key}"));
+        }
+    }
+    if let Some(name) = value.get("name").and_then(Value::as_str) {
+        if !name.is_empty() {
+            parts.push(format!("显示名称：{name}"));
+        }
+    }
+    if let Some(group) = value.get("groupId").and_then(Value::as_str) {
+        if !group.is_empty() {
+            parts.push(format!("所属分组：{group}"));
+        }
+    }
+    if let Some(fields) = value.get("deletedFields").and_then(Value::as_array) {
+        if !fields.is_empty() {
+            parts.push(format!("删除字段：{} 个", fields.len()));
+        }
+    }
+    if let Some(fields) = value.get("fieldOverrides").and_then(Value::as_array) {
+        if !fields.is_empty() {
+            parts.push(format!("字段修改：{} 个", fields.len()));
+        }
+    }
+    if let Some(fields) = value.get("addedFields").and_then(Value::as_array) {
+        if !fields.is_empty() {
+            parts.push(format!("新增字段：{} 个", fields.len()));
+        }
+    }
+    if parts.is_empty() {
+        value_text(Some(value))
+    } else {
+        parts.join("；")
+    }
+}
+
+fn group_name(value: &Value) -> String {
+    let name = field_str(value, "name");
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    field_str(value, "id").to_string()
+}
+
+fn group_summary(value: &Value) -> String {
+    let id = field_str(value, "id");
+    let name = field_str(value, "name");
+    if id.is_empty() {
+        format!("名称：{name}")
+    } else {
+        format!("ID：{id}；名称：{name}")
+    }
+}
+
+fn relation_name(value: &Value) -> String {
+    let relation = field_str(value, "relation");
+    if !relation.is_empty() {
+        return relation.to_string();
+    }
+    let id = field_str(value, "id");
+    if !id.is_empty() {
+        return id.to_string();
+    }
+    "关联关系".to_string()
+}
+
+fn relation_summary(value: &Value) -> String {
+    let mut parts = Vec::new();
+    let relation = field_str(value, "relation");
+    if !relation.is_empty() {
+        parts.push(format!("类型：{relation}"));
+    }
+    let source_table = field_str(value, "sourceTable");
+    let source_field = field_str(value, "sourceField");
+    let target_table = field_str(value, "targetTable");
+    let target_field = field_str(value, "targetField");
+    if !source_table.is_empty() || !target_table.is_empty() {
+        parts.push(format!(
+            "关联：{source_table}.{source_field} → {target_table}.{target_field}"
+        ));
+    }
+    let diagram = field_str(value, "diagram");
+    if !diagram.is_empty() {
+        parts.push(format!("关系图：{diagram}"));
+    }
+    if parts.is_empty() {
+        value_text(Some(value))
+    } else {
+        parts.join("；")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_keyed_items(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    id_field: &str,
+    prefix: &str,
+    group: &str,
+    label_prefix: &str,
+    name_fn: fn(&Value) -> String,
+    text_fn: fn(&Value) -> String,
+    items: &mut Vec<ConflictItem>,
+) {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut ids: Vec<String> = Vec::new();
+    for arr in [local_arr, remote_arr].into_iter().flatten() {
+        for element in arr {
+            let id = element_id(element, id_field);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    for id in ids {
+        let local_element =
+            local_arr.and_then(|arr| arr.iter().find(|el| element_id(el, id_field) == id));
+        let remote_element =
+            remote_arr.and_then(|arr| arr.iter().find(|el| element_id(el, id_field) == id));
+        if local_element == remote_element {
+            continue;
+        }
+        let focus = local_element.or(remote_element);
+        let display_name = focus.map(name_fn).unwrap_or_default();
+        items.push(ConflictItem {
+            key: format!("{prefix}{id}"),
+            group: group.to_string(),
+            label: format!("{label_prefix}「{display_name}」"),
+            local_exists: local_element.is_some(),
+            remote_exists: remote_element.is_some(),
+            local_text: local_element
+                .map(text_fn)
+                .unwrap_or_else(|| "不存在".to_string()),
+            remote_text: remote_element
+                .map(text_fn)
+                .unwrap_or_else(|| "不存在".to_string()),
+        });
+    }
+}
+
+fn collect_scalar_item(
+    local_obj: Option<&Map<String, Value>>,
+    remote_obj: Option<&Map<String, Value>>,
+    field: &str,
+    key: String,
+    group: &str,
+    label: &str,
+    items: &mut Vec<ConflictItem>,
+) {
+    let local_value = local_obj.and_then(|obj| obj.get(field));
+    let remote_value = remote_obj.and_then(|obj| obj.get(field));
+    if local_value == remote_value {
+        return;
+    }
+    items.push(ConflictItem {
+        key,
+        group: group.to_string(),
+        label: label.to_string(),
+        local_exists: local_value.is_some(),
+        remote_exists: remote_value.is_some(),
+        local_text: value_text(local_value),
+        remote_text: value_text(remote_value),
+    });
+}
+
+fn whole_project_item(local: bool, remote: bool) -> ConflictItem {
+    ConflictItem {
+        key: "project".to_string(),
+        group: "项目".to_string(),
+        label: "项目整体内容".to_string(),
+        local_exists: local,
+        remote_exists: remote,
+        local_text: if local {
+            "使用本地项目内容（状态与模型）".to_string()
+        } else {
+            "已删除".to_string()
+        },
+        remote_text: if remote {
+            "使用远端项目内容（状态与模型）".to_string()
+        } else {
+            "已删除".to_string()
+        },
+    }
+}
+
+fn build_conflict_items(
+    local: Option<&ProjectFiles>,
+    remote: Option<&ProjectFiles>,
+) -> Vec<ConflictItem> {
+    match (local, remote) {
+        (None, None) => Vec::new(),
+        (None, Some(_)) => vec![whole_project_item(false, true)],
+        (Some(_), None) => vec![whole_project_item(true, false)],
+        (Some(local_files), Some(remote_files)) => {
+            let local_state = serde_json::from_slice::<Value>(&local_files.state).ok();
+            let remote_state = serde_json::from_slice::<Value>(&remote_files.state).ok();
+            let mut items = Vec::new();
+            if let (Some(local_state), Some(remote_state)) = (&local_state, &remote_state) {
+                let local_entry = local_state.get("entry").and_then(Value::as_object);
+                let remote_entry = remote_state.get("entry").and_then(Value::as_object);
+                if let (Some(local_entry), Some(remote_entry)) = (local_entry, remote_entry) {
+                    for (field, label) in [
+                        ("name", "项目名称"),
+                        ("description", "项目描述"),
+                        ("fileName", "来源文件名"),
+                        ("importedAtMs", "导入时间"),
+                    ] {
+                        collect_scalar_item(
+                            Some(local_entry),
+                            Some(remote_entry),
+                            field,
+                            format!("state:{field}"),
+                            "项目信息",
+                            label,
+                            &mut items,
+                        );
+                    }
+                    collect_keyed_items(
+                        local_entry.get("databases"),
+                        remote_entry.get("databases"),
+                        "id",
+                        "db:",
+                        "数据库",
+                        "数据库",
+                        db_label,
+                        db_summary,
+                        &mut items,
+                    );
+                    let local_schema = local_entry.get("schema").and_then(Value::as_object);
+                    let remote_schema = remote_entry.get("schema").and_then(Value::as_object);
+                    collect_keyed_items(
+                        local_schema.and_then(|obj| obj.get("addedTables")),
+                        remote_schema.and_then(|obj| obj.get("addedTables")),
+                        "id",
+                        "schema:addedTables:",
+                        "数据表",
+                        "新增数据表",
+                        added_table_name,
+                        added_table_summary,
+                        &mut items,
+                    );
+                    collect_keyed_items(
+                        local_schema.and_then(|obj| obj.get("tableOverrides")),
+                        remote_schema.and_then(|obj| obj.get("tableOverrides")),
+                        "originalKey",
+                        "schema:tableOverrides:",
+                        "数据表",
+                        "数据表修改",
+                        table_override_name,
+                        table_override_summary,
+                        &mut items,
+                    );
+                    collect_keyed_items(
+                        local_schema.and_then(|obj| obj.get("addedGroups")),
+                        remote_schema.and_then(|obj| obj.get("addedGroups")),
+                        "id",
+                        "schema:addedGroups:",
+                        "分组",
+                        "新增分组",
+                        group_name,
+                        group_summary,
+                        &mut items,
+                    );
+                    collect_keyed_items(
+                        local_schema.and_then(|obj| obj.get("groupOverrides")),
+                        remote_schema.and_then(|obj| obj.get("groupOverrides")),
+                        "id",
+                        "schema:groupOverrides:",
+                        "分组",
+                        "分组修改",
+                        group_name,
+                        group_summary,
+                        &mut items,
+                    );
+                    collect_keyed_items(
+                        local_schema.and_then(|obj| obj.get("relationOverrides")),
+                        remote_schema.and_then(|obj| obj.get("relationOverrides")),
+                        "id",
+                        "schema:relationOverrides:",
+                        "关联关系",
+                        "关联关系",
+                        relation_name,
+                        relation_summary,
+                        &mut items,
+                    );
+                    for (field, label, group) in [
+                        ("deletedTables", "已删除的数据表", "数据表"),
+                        ("deletedRelations", "已删除的关联关系", "关联关系"),
+                    ] {
+                        let local_value = local_schema.and_then(|obj| obj.get(field));
+                        let remote_value = remote_schema.and_then(|obj| obj.get(field));
+                        let local_normalized = local_value
+                            .cloned()
+                            .unwrap_or_else(|| Value::Array(Vec::new()));
+                        let remote_normalized = remote_value
+                            .cloned()
+                            .unwrap_or_else(|| Value::Array(Vec::new()));
+                        if local_normalized == remote_normalized {
+                            continue;
+                        }
+                        let render = |value: &Value| -> String {
+                            let names: Vec<String> = value
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter().map(|entry| value_text(Some(entry))).collect()
+                                })
+                                .unwrap_or_default();
+                            if names.is_empty() {
+                                "（无）".to_string()
+                            } else {
+                                format!("{} 项：{}", names.len(), names.join("、"))
+                            }
+                        };
+                        items.push(ConflictItem {
+                            key: format!("schema:{field}"),
+                            group: group.to_string(),
+                            label: label.to_string(),
+                            local_exists: true,
+                            remote_exists: true,
+                            local_text: render(&local_normalized),
+                            remote_text: render(&remote_normalized),
+                        });
+                    }
+                    // Unknown keys inside entry / schema: show as generic JSON conflicts.
+                    let mut extra_entry_keys: Vec<String> = Vec::new();
+                    for key in local_entry.keys().chain(remote_entry.keys()) {
+                        if !ENTRY_SCALAR_FIELDS.contains(&key.as_str())
+                            && key != "databases"
+                            && key != "schema"
+                            && !extra_entry_keys.contains(key)
+                        {
+                            extra_entry_keys.push(key.clone());
+                        }
+                    }
+                    for key in extra_entry_keys {
+                        collect_scalar_item(
+                            Some(local_entry),
+                            Some(remote_entry),
+                            &key,
+                            format!("entry:{key}"),
+                            "其他",
+                            &key,
+                            &mut items,
+                        );
+                    }
+                    let mut extra_schema_keys: Vec<String> = Vec::new();
+                    for key in local_schema
+                        .into_iter()
+                        .flat_map(|obj| obj.keys())
+                        .chain(remote_schema.into_iter().flat_map(|obj| obj.keys()))
+                    {
+                        let known = KEYED_COLLECTIONS.iter().any(|(field, _, _)| field == key)
+                            || PLAIN_SCHEMA_FIELDS.contains(&key.as_str());
+                        if !known && !extra_schema_keys.contains(key) {
+                            extra_schema_keys.push(key.clone());
+                        }
+                    }
+                    for key in extra_schema_keys {
+                        let local_value = local_schema.and_then(|obj| obj.get(&key));
+                        let remote_value = remote_schema.and_then(|obj| obj.get(&key));
+                        if local_value == remote_value {
+                            continue;
+                        }
+                        items.push(ConflictItem {
+                            key: format!("schema:{key}"),
+                            group: "其他".to_string(),
+                            label: format!("表结构配置（{key}）"),
+                            local_exists: local_value.is_some(),
+                            remote_exists: remote_value.is_some(),
+                            local_text: value_text(local_value),
+                            remote_text: value_text(remote_value),
+                        });
+                    }
+                } else {
+                    items.push(whole_project_item(true, true));
+                }
+            } else {
+                items.push(whole_project_item(true, true));
+            }
+            if canonical(&local_files.model) != canonical(&remote_files.model) {
+                items.push(ConflictItem {
+                    key: "model".to_string(),
+                    group: "模型文件".to_string(),
+                    label: "原始模型文件".to_string(),
+                    local_exists: true,
+                    remote_exists: true,
+                    local_text: format!("本地模型文件（{} 字节）", local_files.model.len()),
+                    remote_text: format!("远端模型文件（{} 字节）", remote_files.model.len()),
+                });
+            }
+            if items.is_empty() {
+                items.push(whole_project_item(true, true));
+            }
+            items
+        }
+    }
+}
+
+pub fn compare_conflict(store: &ProjectStore, id: &str) -> Result<ConflictCompareResult, String> {
+    let root = sync_root(store.dir());
+    let (meta, remote_snapshot) =
+        read_conflict(&root, id).ok_or_else(|| "该项目没有待处理的同步冲突。".to_string())?;
+    let local = read_local_files(store.dir(), id);
+    let items = build_conflict_items(local.as_ref(), remote_snapshot.as_ref());
+    Ok(ConflictCompareResult {
+        project_id: meta.project_id,
+        name: meta.name,
+        kind: meta.kind,
+        remote_author: meta.remote_author,
+        remote_time: meta.remote_time,
+        remote_message: meta.remote_message,
+        local_exists: local.is_some(),
+        remote_exists: remote_snapshot.is_some(),
+        items,
+    })
+}
+
+fn merge_keyed_array(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    id_field: &str,
+    prefix: &str,
+    choices: &HashMap<String, String>,
+) -> Value {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut out: Vec<Value> = Vec::new();
+    let mut emitted: HashSet<String> = HashSet::new();
+    if let Some(arr) = local_arr {
+        for element in arr {
+            let id = element_id(element, id_field);
+            if emitted.contains(&id) {
+                continue;
+            }
+            let choice = choices
+                .get(&format!("{prefix}{id}"))
+                .map(String::as_str)
+                .unwrap_or("local");
+            if choice == "remote" {
+                if let Some(remote_element) =
+                    remote_arr.and_then(|arr| arr.iter().find(|el| element_id(el, id_field) == id))
+                {
+                    out.push(remote_element.clone());
+                    emitted.insert(id);
+                }
+            } else {
+                out.push(element.clone());
+                emitted.insert(id);
+            }
+        }
+    }
+    if let Some(arr) = remote_arr {
+        for element in arr {
+            let id = element_id(element, id_field);
+            if emitted.contains(&id) {
+                continue;
+            }
+            let choice = choices
+                .get(&format!("{prefix}{id}"))
+                .map(String::as_str)
+                .unwrap_or("local");
+            if choice == "remote" {
+                out.push(element.clone());
+                emitted.insert(id);
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+fn merge_keyed_object_field(
+    merged: &mut Map<String, Value>,
+    local: Option<&Map<String, Value>>,
+    remote: Option<&Map<String, Value>>,
+    field: &str,
+    id_field: &str,
+    prefix: &str,
+    choices: &HashMap<String, String>,
+) {
+    let local_value = local.and_then(|obj| obj.get(field));
+    let remote_value = remote.and_then(|obj| obj.get(field));
+    if local_value == remote_value {
+        return;
+    }
+    let merged_value = merge_keyed_array(local_value, remote_value, id_field, prefix, choices);
+    merged.insert(field.to_string(), merged_value);
+}
+
+fn merge_plain_field(
+    merged: &mut Map<String, Value>,
+    local: Option<&Map<String, Value>>,
+    remote: Option<&Map<String, Value>>,
+    field: &str,
+    key: &str,
+    choices: &HashMap<String, String>,
+) {
+    let local_value = local.and_then(|obj| obj.get(field));
+    let remote_value = remote.and_then(|obj| obj.get(field));
+    if local_value == remote_value {
+        return;
+    }
+    let Some(choice) = choices.get(key).map(String::as_str) else {
+        return;
+    };
+    let chosen = if choice == "remote" {
+        remote_value
+    } else {
+        local_value
+    };
+    match chosen {
+        Some(value) => {
+            merged.insert(field.to_string(), value.clone());
+        }
+        None => {
+            merged.remove(field);
+        }
+    }
+}
+
+fn merge_state_values(
+    merged: &mut Value,
+    local_state: &Value,
+    remote_state: &Value,
+    choices: &HashMap<String, String>,
+) {
+    let (Some(merged_root), Some(local_root), Some(remote_root)) = (
+        merged.as_object_mut(),
+        local_state.as_object(),
+        remote_state.as_object(),
+    ) else {
+        return;
+    };
+    let (Some(merged_entry), Some(local_entry), Some(remote_entry)) = (
+        merged_root.get_mut("entry").and_then(Value::as_object_mut),
+        local_root.get("entry").and_then(Value::as_object),
+        remote_root.get("entry").and_then(Value::as_object),
+    ) else {
+        return;
+    };
+
+    for field in ENTRY_SCALAR_FIELDS {
+        let key = format!("state:{field}");
+        let Some(choice) = choices.get(&key).map(String::as_str) else {
+            continue;
+        };
+        let chosen = if choice == "remote" {
+            remote_entry.get(field)
+        } else {
+            local_entry.get(field)
+        };
+        match chosen {
+            Some(value) => {
+                merged_entry.insert(field.to_string(), value.clone());
+            }
+            None => {
+                merged_entry.remove(field);
+            }
+        }
+    }
+    for (field, id_field, prefix) in KEYED_COLLECTIONS {
+        if field == "databases" {
+            merge_keyed_object_field(
+                merged_entry,
+                Some(local_entry),
+                Some(remote_entry),
+                field,
+                id_field,
+                prefix,
+                choices,
+            );
+        }
+    }
+    // Unknown entry keys (checked first so schema object below is replaced as a whole).
+    let mut extra_entry_keys: Vec<String> = Vec::new();
+    for key in local_entry.keys().chain(remote_entry.keys()) {
+        if !ENTRY_SCALAR_FIELDS.contains(&key.as_str())
+            && key != "databases"
+            && key != "schema"
+            && !extra_entry_keys.contains(key)
+        {
+            extra_entry_keys.push(key.clone());
+        }
+    }
+    for key in extra_entry_keys {
+        merge_plain_field(
+            merged_entry,
+            Some(local_entry),
+            Some(remote_entry),
+            &key,
+            &format!("entry:{key}"),
+            choices,
+        );
+    }
+
+    let local_schema = local_entry.get("schema").and_then(Value::as_object);
+    let remote_schema = remote_entry.get("schema").and_then(Value::as_object);
+    let mut merged_schema = local_schema.cloned().unwrap_or_default();
+    for (field, id_field, prefix) in KEYED_COLLECTIONS {
+        if field != "databases" {
+            merge_keyed_object_field(
+                &mut merged_schema,
+                local_schema,
+                remote_schema,
+                field,
+                id_field,
+                prefix,
+                choices,
+            );
+        }
+    }
+    for field in PLAIN_SCHEMA_FIELDS {
+        merge_plain_field(
+            &mut merged_schema,
+            local_schema,
+            remote_schema,
+            field,
+            &format!("schema:{field}"),
+            choices,
+        );
+    }
+    let mut extra_schema_keys: Vec<String> = Vec::new();
+    for key in local_schema
+        .into_iter()
+        .flat_map(|obj| obj.keys())
+        .chain(remote_schema.into_iter().flat_map(|obj| obj.keys()))
+    {
+        let known = KEYED_COLLECTIONS.iter().any(|(field, _, _)| field == key)
+            || PLAIN_SCHEMA_FIELDS.contains(&key.as_str());
+        if !known && !extra_schema_keys.contains(key) {
+            extra_schema_keys.push(key.clone());
+        }
+    }
+    for key in extra_schema_keys {
+        merge_plain_field(
+            &mut merged_schema,
+            local_schema,
+            remote_schema,
+            &key,
+            &format!("schema:{key}"),
+            choices,
+        );
+    }
+    if merged_schema.is_empty() {
+        merged_entry.remove("schema");
+    } else {
+        merged_entry.insert("schema".to_string(), Value::Object(merged_schema));
+    }
+}
+
+fn merge_conflict_files(
+    local: Option<&ProjectFiles>,
+    remote: Option<&ProjectFiles>,
+    choices: &HashMap<String, String>,
+) -> Result<Option<ProjectFiles>, String> {
+    let items = build_conflict_items(local, remote);
+    for item in &items {
+        let Some(choice) = choices.get(&item.key) else {
+            return Err(format!(
+                "请为冲突项「{}」选择使用本地还是远端。",
+                item.label
+            ));
+        };
+        if choice != "local" && choice != "remote" {
+            return Err(format!("冲突项「{}」的处理方式无效。", item.label));
+        }
+    }
+    match (local, remote) {
+        (None, Some(remote_files)) => {
+            let choice = choices
+                .get("project")
+                .map(String::as_str)
+                .unwrap_or("local");
+            Ok(if choice == "remote" {
+                Some(remote_files.clone())
+            } else {
+                None
+            })
+        }
+        (Some(local_files), None) => {
+            let choice = choices
+                .get("project")
+                .map(String::as_str)
+                .unwrap_or("local");
+            Ok(if choice == "remote" {
+                None
+            } else {
+                Some(local_files.clone())
+            })
+        }
+        (Some(local_files), Some(remote_files)) => {
+            if items.len() == 1 && items[0].key == "project" {
+                let choice = choices
+                    .get("project")
+                    .map(String::as_str)
+                    .unwrap_or("local");
+                return Ok(Some(if choice == "remote" {
+                    remote_files.clone()
+                } else {
+                    local_files.clone()
+                }));
+            }
+            let Ok(local_state) = serde_json::from_slice::<Value>(&local_files.state) else {
+                let choice = choices
+                    .get("project")
+                    .map(String::as_str)
+                    .unwrap_or("local");
+                return Ok(Some(if choice == "remote" {
+                    remote_files.clone()
+                } else {
+                    local_files.clone()
+                }));
+            };
+            let Ok(remote_state) = serde_json::from_slice::<Value>(&remote_files.state) else {
+                let choice = choices
+                    .get("project")
+                    .map(String::as_str)
+                    .unwrap_or("local");
+                return Ok(Some(if choice == "remote" {
+                    remote_files.clone()
+                } else {
+                    local_files.clone()
+                }));
+            };
+            let model_choice = choices.get("model").map(String::as_str).unwrap_or("local");
+            let model = if model_choice == "remote" {
+                remote_files.model.clone()
+            } else {
+                local_files.model.clone()
+            };
+            let mut merged_value = local_state.clone();
+            merge_state_values(&mut merged_value, &local_state, &remote_state, choices);
+            let mut state_bytes =
+                serde_json::to_vec_pretty(&merged_value).map_err(|err| err.to_string())?;
+            state_bytes.push(b'\n');
+            Ok(Some(ProjectFiles {
+                state: state_bytes,
+                model,
+            }))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Conflict resolution
 // ---------------------------------------------------------------------------
 
-pub fn resolve_conflict(store: &ProjectStore, id: &str, choice: &str) -> Result<(), String> {
+pub fn resolve_conflict(
+    store: &ProjectStore,
+    id: &str,
+    choice: &str,
+    selections: &[ConflictSelection],
+) -> Result<(), String> {
     let dir = store.dir().to_path_buf();
     let root = sync_root(&dir);
     let (meta, remote_snapshot) =
@@ -1617,6 +2553,79 @@ pub fn resolve_conflict(store: &ProjectStore, id: &str, choice: &str) -> Result<
                 }
             }
         }
+        "custom" => {
+            let local = read_local_files(&dir, id);
+            let choices: HashMap<String, String> = selections
+                .iter()
+                .map(|item| (item.key.clone(), item.choice.trim().to_string()))
+                .collect();
+            let merged = merge_conflict_files(local.as_ref(), remote_snapshot.as_ref(), &choices)?;
+            let matches_remote = opt_files_equal(merged.as_ref(), current_remote.as_ref());
+            if matches_remote {
+                match &current_remote {
+                    Some(files) => {
+                        store.write_project_files_raw(id, &files.state, &files.model)?;
+                        write_baseline(&root, id, &repo, files)?;
+                    }
+                    None => {
+                        store.delete_project_files_raw(id)?;
+                        clear_baseline(&root, id);
+                    }
+                }
+                clear_conflict(&root, id);
+                store.reload_from_disk()?;
+                return Ok(());
+            }
+            let matches_local = opt_files_equal(merged.as_ref(), local.as_ref());
+            let expected = if snapshot_has_remote {
+                remote_snapshot.as_ref()
+            } else {
+                None
+            };
+            let message = if matches_local {
+                format!("dbManer: 解决冲突，保留本地版本 {} ({id})", meta.name)
+            } else {
+                format!("dbManer: 解决冲突（自定义合并） {} ({id})", meta.name)
+            };
+            let outcome =
+                push_project_change(&cache, &repo, id, merged.as_ref(), expected, &message)?;
+            match outcome {
+                PushOutcome::Pushed | PushOutcome::Unchanged { .. } => {
+                    match &merged {
+                        Some(files) => {
+                            store.write_project_files_raw(id, &files.state, &files.model)?;
+                            write_baseline(&root, id, &repo, files)?;
+                        }
+                        None => {
+                            store.delete_project_files_raw(id)?;
+                            clear_baseline(&root, id);
+                        }
+                    }
+                    clear_conflict(&root, id);
+                    store.reload_from_disk()?;
+                    Ok(())
+                }
+                PushOutcome::Conflict { remote } => {
+                    let kind = conflict_kind(local.as_ref(), remote.as_ref());
+                    let commit = if remote.is_some() {
+                        commit_info(&cache, id)
+                    } else {
+                        None
+                    };
+                    write_conflict(
+                        &root,
+                        id,
+                        &meta.name,
+                        &repo,
+                        kind,
+                        local.as_ref(),
+                        remote.as_ref(),
+                        commit.as_ref(),
+                    )?;
+                    Err("远端内容已更新，冲突信息已刷新，请重新处理。".to_string())
+                }
+            }
+        }
         _ => Err("无效的冲突处理方式。".to_string()),
     }
 }
@@ -1686,6 +2695,52 @@ mod tests {
             Classification::Conflict(kind) => assert_eq!(kind, "no-base"),
             _ => panic!("expected no-base conflict"),
         }
+    }
+
+    #[test]
+    fn custom_merge_applies_per_item_choices() {
+        let local = files(
+            r#"{"version":1,"entry":{"id":"p-1","fileName":"a.json","importedAtMs":1,"name":"本地名称","description":"本地描述","databases":[{"id":"d1","name":"本地库","engine":"MySQL","engineKey":"mysql","driver":"","host":"h1","port":3306,"database":"db","endpoint":"","dbTypeId":""}],"schema":{"addedTables":[{"id":"t1","key":"local_table","name":"本地表","comment":"","groupId":"","fields":[]}]}}}"#,
+            r#"{"name":"orig"}"#,
+        );
+        let remote = files(
+            r#"{"version":1,"entry":{"id":"p-1","fileName":"a.json","importedAtMs":1,"name":"远端名称","description":"原始描述","databases":[{"id":"d1","name":"远端库","engine":"MySQL","engineKey":"mysql","driver":"","host":"h2","port":3306,"database":"db","endpoint":"","dbTypeId":""}],"schema":{"addedTables":[{"id":"t2","key":"remote_table","name":"远端表","comment":"","groupId":"","fields":[]}]}}}"#,
+            r#"{"name":"orig"}"#,
+        );
+        let items = build_conflict_items(Some(&local), Some(&remote));
+        let keys: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
+        assert!(keys.contains(&"state:name"));
+        assert!(keys.contains(&"state:description"));
+        assert!(keys.contains(&"db:d1"));
+        assert!(keys.contains(&"schema:addedTables:t1"));
+        assert!(keys.contains(&"schema:addedTables:t2"));
+        let choices: HashMap<String, String> = [
+            ("state:name", "remote"),
+            ("state:description", "local"),
+            ("db:d1", "remote"),
+            ("schema:addedTables:t1", "local"),
+            ("schema:addedTables:t2", "remote"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let merged = merge_conflict_files(Some(&local), Some(&remote), &choices)
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&merged.state).unwrap();
+        assert_eq!(value["entry"]["name"], "远端名称");
+        assert_eq!(value["entry"]["description"], "本地描述");
+        assert_eq!(value["entry"]["databases"][0]["name"], "远端库");
+        let tables = value["entry"]["schema"]["addedTables"].as_array().unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0]["id"], "t1");
+        assert_eq!(tables[1]["id"], "t2");
+        assert_eq!(
+            String::from_utf8(merged.model).unwrap(),
+            r#"{"name":"orig"}"#
+        );
+        let error = merge_conflict_files(Some(&local), Some(&remote), &HashMap::new()).unwrap_err();
+        assert!(error.contains("请为冲突项"));
     }
 
     #[test]

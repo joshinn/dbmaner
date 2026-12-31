@@ -27,7 +27,7 @@ use crate::store::{
     MAX_RELATION_DIAGRAM_CHARS, MAX_RELATION_LABEL_CHARS, MAX_TABLE_KEY_CHARS,
     MAX_TABLE_NAME_CHARS,
 };
-use crate::sync::{self, ApplyRequest, SettingsUpdate};
+use crate::sync::{self, ApplyRequest, ConflictSelection, SettingsUpdate};
 
 pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
 pub const STYLES_CSS: &str = include_str!("../web/dist/assets/app.css");
@@ -106,6 +106,7 @@ pub fn router(state: AppState) -> Router {
             "/api/projects/{id}/relations/{relation_id}",
             axum::routing::patch(update_relation).delete(delete_relation),
         )
+        .route("/api/projects/{id}/conflict/compare", get(compare_conflict))
         .route(
             "/api/projects/{id}/conflict/resolve",
             post(resolve_conflict),
@@ -983,10 +984,19 @@ async fn update_sync_settings(
     }
 }
 
+async fn compare_conflict(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let _guard = state.lock_sync();
+    match sync::compare_conflict(&state.store, &id) {
+        Ok(result) => json_no_store(result),
+        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct ResolveConflictRequest {
-    #[serde(default)]
     choice: String,
+    selections: Vec<ConflictSelection>,
 }
 
 async fn resolve_conflict(
@@ -998,7 +1008,12 @@ async fn resolve_conflict(
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
     let _guard = state.lock_sync();
-    match sync::resolve_conflict(&state.store, &id, payload.choice.trim()) {
+    match sync::resolve_conflict(
+        &state.store,
+        &id,
+        payload.choice.trim(),
+        &payload.selections,
+    ) {
         Ok(()) => json_no_store(json!({ "resolved": true, "id": id })),
         Err(message) => json_error(StatusCode::BAD_REQUEST, message),
     }
