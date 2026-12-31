@@ -2,8 +2,7 @@
 //!
 //! Every imported JSON file becomes one project.  The original file text is
 //! stored under `<store>/models/<id>.json`, while each project's metadata and
-//! overrides live in its own `<store>/projects/<id>/state.json` shard.  The
-//! legacy monolithic `<store>/index.json` layout is migrated on first open.
+//! overrides live in its own `<store>/projects/<id>/state.json` shard.
 
 use std::collections::HashSet;
 use std::fs;
@@ -204,15 +203,6 @@ impl ImportOutcome {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct IndexFile {
-    #[serde(default)]
-    version: u32,
-    #[serde(default)]
-    projects: Vec<IndexEntry>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ProjectStateFile {
@@ -291,100 +281,57 @@ impl ProjectStore {
             .collect();
         project_dirs.sort();
 
-        if project_dirs.is_empty() {
-            // One-time migration from the legacy monolithic index.json layout.
-            let index_path = dir.join("index.json");
-            if index_path.exists() {
-                let text = fs::read_to_string(&index_path).map_err(|err| {
-                    format!("无法读取项目索引 {}：{err}", index_path.as_path().display())
-                })?;
-                let index = if text.trim().is_empty() {
-                    IndexFile::default()
-                } else {
-                    serde_json::from_str::<IndexFile>(&text).map_err(|err| {
-                        format!(
-                            "项目索引文件 {} 已损坏：{err}。请修复或删除该文件后重试。",
-                            index_path.as_path().display()
-                        )
-                    })?
-                };
-                validate_index_version(&index_path, index.version)?;
-                let mut migrated_all = true;
-                for entry in index.projects {
-                    let Some(view) = load_project_from_entry(&models_dir, entry) else {
-                        continue;
-                    };
-                    if let Err(err) = write_project_state(&projects_dir, &view) {
-                        eprintln!(
-                            "提示：无法迁移项目「{}」到分片状态（{err}），保留旧索引以避免数据丢失。",
-                            view.id
-                        );
-                        migrated_all = false;
-                        break;
-                    }
-                    projects.push(view);
-                }
-                if migrated_all {
-                    let migrated_path = dir.join("index.json.migrated");
-                    if let Err(err) = fs::rename(&index_path, &migrated_path) {
-                        eprintln!("提示：旧项目索引迁移成功，但重命名旧文件失败（{err}）。");
-                    }
-                }
+        for project_dir in project_dirs {
+            let Some(dir_name) = project_dir.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !is_safe_id(dir_name) {
+                eprintln!(
+                    "提示：跳过非法项目状态目录 {}。",
+                    project_dir.as_path().display()
+                );
+                continue;
             }
-        } else {
-            for project_dir in project_dirs {
-                let Some(dir_name) = project_dir.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if !is_safe_id(dir_name) {
+            let state_path = project_dir.join("state.json");
+            let text = match fs::read_to_string(&state_path) {
+                Ok(text) => text,
+                Err(err) => {
                     eprintln!(
-                        "提示：跳过非法项目状态目录 {}。",
-                        project_dir.as_path().display()
-                    );
-                    continue;
-                }
-                let state_path = project_dir.join("state.json");
-                let text = match fs::read_to_string(&state_path) {
-                    Ok(text) => text,
-                    Err(err) => {
-                        eprintln!(
-                            "提示：跳过无法读取的项目状态文件 {}（{err}）。",
-                            state_path.as_path().display()
-                        );
-                        continue;
-                    }
-                };
-                let state = match serde_json::from_str::<ProjectStateFile>(&text) {
-                    Ok(state) => state,
-                    Err(err) => {
-                        eprintln!(
-                            "提示：跳过已损坏的项目状态文件 {}（{err}）。",
-                            state_path.as_path().display()
-                        );
-                        continue;
-                    }
-                };
-                if state.version != 0 && state.version != INDEX_VERSION {
-                    eprintln!(
-                        "提示：跳过不受支持的项目状态版本 {}（{}）。",
-                        state.version,
+                        "提示：跳过无法读取的项目状态文件 {}（{err}）。",
                         state_path.as_path().display()
                     );
                     continue;
                 }
-                if state.entry.id != dir_name {
+            };
+            let state = match serde_json::from_str::<ProjectStateFile>(&text) {
+                Ok(state) => state,
+                Err(err) => {
                     eprintln!(
-                        "提示：跳过项目状态目录 {}（内部 ID 不匹配）。",
-                        project_dir.as_path().display()
+                        "提示：跳过已损坏的项目状态文件 {}（{err}）。",
+                        state_path.as_path().display()
                     );
                     continue;
                 }
-                if let Some(view) = load_project_from_entry(&models_dir, state.entry) {
-                    projects.push(view);
-                }
+            };
+            if state.version != 0 && state.version != INDEX_VERSION {
+                eprintln!(
+                    "提示：跳过不受支持的项目状态版本 {}（{}）。",
+                    state.version,
+                    state_path.as_path().display()
+                );
+                continue;
+            }
+            if state.entry.id != dir_name {
+                eprintln!(
+                    "提示：跳过项目状态目录 {}（内部 ID 不匹配）。",
+                    project_dir.as_path().display()
+                );
+                continue;
+            }
+            if let Some(view) = load_project_from_entry(&models_dir, state.entry) {
+                projects.push(view);
             }
         }
-
         sort_newest_first(&mut projects);
 
         Ok(Self {
@@ -2169,18 +2116,6 @@ fn write_project_state(projects_dir: &Path, project: &ProjectView) -> Result<(),
     };
     let bytes = serde_json::to_vec_pretty(&state).map_err(|err| err.to_string())?;
     atomic_write(&dir.join("state.json"), &bytes).map_err(|err| err.to_string())
-}
-
-fn validate_index_version(index_path: &Path, version: u32) -> Result<(), String> {
-    if version != 0 && version != INDEX_VERSION {
-        return Err(format!(
-            "项目索引文件 {} 的版本为 {}，当前 dbManer 仅支持索引版本 {}；请使用匹配版本或备份后重建项目库。",
-            index_path.display(),
-            version,
-            INDEX_VERSION
-        ));
-    }
-    Ok(())
 }
 
 fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<ProjectView> {

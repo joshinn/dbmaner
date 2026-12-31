@@ -2070,15 +2070,18 @@ fn export_strips_unknown_credential_fields_and_protects_raw_files() {
 }
 
 #[test]
-fn rejects_unsupported_index_versions() {
-    let dir = temp_store_dir("bad-index-version");
-    fs::create_dir_all(dir.join("models")).unwrap();
-    fs::write(dir.join("index.json"), r#"{"version": 99, "projects": []}"#).unwrap();
-    let error = match ProjectStore::open(&dir) {
-        Ok(_) => panic!("expected unsupported index version to be rejected"),
-        Err(error) => error,
-    };
-    assert!(error.contains("版本"), "unexpected error: {error}");
+fn skips_unsupported_state_versions() {
+    let dir = temp_store_dir("bad-state-version");
+    let state_dir = dir.join("projects").join("p-v99");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(
+        state_dir.join("state.json"),
+        r#"{"version": 99, "entry": {"id": "p-v99", "fileName": "old.json", "importedAtMs": 1}}"#,
+    )
+    .unwrap();
+    let store = ProjectStore::open(&dir).unwrap();
+    assert_eq!(store.count(), 0);
+    drop(store);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2283,50 +2286,5 @@ fn skips_corrupt_entries_on_open_without_affecting_others() {
         .join(&kept.id)
         .join("state.json")
         .exists());
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn migrates_legacy_index_json_layout() {
-    let dir = temp_store_dir("legacy-index");
-    fs::create_dir_all(dir.join("models")).unwrap();
-    let legacy_id = "p-legacy1";
-    let mut root: serde_json::Value = serde_json::from_str(&sample_source()).unwrap();
-    root["name"] = serde_json::Value::String("旧项目".to_string());
-    let source = serde_json::to_string(&root).unwrap();
-    fs::write(
-        dir.join("models").join(format!("{legacy_id}.json")),
-        &source,
-    )
-    .unwrap();
-    let legacy_index = format!(
-        r#"{{
-              "version": 1,
-              "projects": [
-                {{"id": "{legacy_id}", "fileName": "legacy.json", "importedAtMs": 1}}
-              ]
-            }}"#
-    );
-    fs::write(dir.join("index.json"), legacy_index).unwrap();
-
-    let store = ProjectStore::open(&dir).unwrap();
-    assert_eq!(store.count(), 1);
-    let restored = store.get(legacy_id).unwrap();
-    assert_eq!(restored.model.project.name, "旧项目");
-    assert!(dir
-        .join("projects")
-        .join(legacy_id)
-        .join("state.json")
-        .exists());
-    assert!(!dir.join("index.json").exists());
-    assert!(dir.join("index.json.migrated").exists());
-    drop(store);
-
-    let reopened = ProjectStore::open(&dir).unwrap();
-    assert_eq!(reopened.count(), 1);
-    assert_eq!(
-        reopened.get(legacy_id).unwrap().model.project.name,
-        "旧项目"
-    );
     let _ = fs::remove_dir_all(&dir);
 }
