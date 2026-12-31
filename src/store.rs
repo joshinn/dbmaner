@@ -1,15 +1,15 @@
 //! Local, persistent project library.
 //!
 //! Every imported JSON file becomes one project.  The original file text is
-//! stored under `<store>/models/<id>.json`, while `<store>/index.json` keeps
-//! the ordered list of imported files.  On startup the index is read and each
-//! model is parsed again into the normalized structure used by the API.
+//! stored under `<store>/models/<id>.json`, while each project's metadata and
+//! overrides live in its own `<store>/projects/<id>/state.json` shard.  The
+//! legacy monolithic `<store>/index.json` layout is migrated on first open.
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -215,6 +215,14 @@ struct IndexFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ProjectStateFile {
+    #[serde(default)]
+    version: u32,
+    entry: IndexEntry,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct IndexEntry {
     id: String,
     file_name: String,
@@ -238,9 +246,14 @@ struct IndexEntry {
 pub struct ProjectStore {
     dir: PathBuf,
     models_dir: PathBuf,
-    index_path: PathBuf,
+    projects_dir: PathBuf,
     projects: RwLock<Vec<ProjectView>>,
+    /// Serializes writers without blocking readers; disk I/O happens outside
+    /// the `projects` lock.
+    mutation_lock: Mutex<()>,
     id_counter: AtomicU64,
+    /// Cross-process single-instance lock; released automatically on drop.
+    _lock: fs::File,
 }
 
 impl ProjectStore {
@@ -248,129 +261,154 @@ impl ProjectStore {
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, String> {
         let dir = dir.into();
         let models_dir = dir.join("models");
-        let index_path = dir.join("index.json");
+        let projects_dir = dir.join("projects");
 
         fs::create_dir_all(&models_dir).map_err(|err| {
             format!(
-                "无法创建项目存储目录 {}：{err}",
+                "无法创建项目文件目录 {}：{err}",
                 models_dir.as_path().display()
             )
         })?;
-
-        let index = if index_path.exists() {
-            let text = fs::read_to_string(&index_path).map_err(|err| {
-                format!("无法读取项目索引 {}：{err}", index_path.as_path().display())
-            })?;
-            if text.trim().is_empty() {
-                IndexFile::default()
-            } else {
-                serde_json::from_str::<IndexFile>(&text).map_err(|err| {
-                    format!(
-                        "项目索引文件 {} 已损坏：{err}。请修复或删除该文件后重试。",
-                        index_path.as_path().display()
-                    )
-                })?
-            }
-        } else {
-            IndexFile::default()
-        };
-
-        if index.version != 0 && index.version != INDEX_VERSION {
-            return Err(format!(
-                "项目索引文件 {} 的版本为 {}，当前 dbManer 仅支持索引版本 {}；请使用匹配版本或备份后重建项目库。",
-                index_path.as_path().display(),
-                index.version,
-                INDEX_VERSION
-            ));
-        }
+        fs::create_dir_all(&projects_dir).map_err(|err| {
+            format!(
+                "无法创建项目状态目录 {}：{err}",
+                projects_dir.as_path().display()
+            )
+        })?;
+        let lock = acquire_store_lock(&dir)?;
 
         let mut projects = Vec::new();
-        let mut seen_ids = HashSet::new();
-        let mut dirty = false;
+        let mut project_dirs: Vec<PathBuf> = fs::read_dir(&projects_dir)
+            .map_err(|err| {
+                format!(
+                    "无法读取项目状态目录 {}：{err}",
+                    projects_dir.as_path().display()
+                )
+            })?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        project_dirs.sort();
 
-        for entry in index.projects {
-            if !is_safe_id(&entry.id) || !seen_ids.insert(entry.id.clone()) {
-                dirty = true;
-                continue;
+        if project_dirs.is_empty() {
+            // One-time migration from the legacy monolithic index.json layout.
+            let index_path = dir.join("index.json");
+            if index_path.exists() {
+                let text = fs::read_to_string(&index_path).map_err(|err| {
+                    format!("无法读取项目索引 {}：{err}", index_path.as_path().display())
+                })?;
+                let index = if text.trim().is_empty() {
+                    IndexFile::default()
+                } else {
+                    serde_json::from_str::<IndexFile>(&text).map_err(|err| {
+                        format!(
+                            "项目索引文件 {} 已损坏：{err}。请修复或删除该文件后重试。",
+                            index_path.as_path().display()
+                        )
+                    })?
+                };
+                validate_index_version(&index_path, index.version)?;
+                let mut migrated_all = true;
+                for entry in index.projects {
+                    let Some(view) = load_project_from_entry(&models_dir, entry) else {
+                        continue;
+                    };
+                    if let Err(err) = write_project_state(&projects_dir, &view) {
+                        eprintln!(
+                            "提示：无法迁移项目「{}」到分片状态（{err}），保留旧索引以避免数据丢失。",
+                            view.id
+                        );
+                        migrated_all = false;
+                        break;
+                    }
+                    projects.push(view);
+                }
+                if migrated_all {
+                    let migrated_path = dir.join("index.json.migrated");
+                    if let Err(err) = fs::rename(&index_path, &migrated_path) {
+                        eprintln!("提示：旧项目索引迁移成功，但重命名旧文件失败（{err}）。");
+                    }
+                }
             }
-            let path = models_dir.join(format!("{}.json", entry.id));
-            let source = match fs::read_to_string(&path) {
-                Ok(source) => source,
-                Err(err) => {
+        } else {
+            for project_dir in project_dirs {
+                let Some(dir_name) = project_dir.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !is_safe_id(dir_name) {
                     eprintln!(
-                        "提示：跳过无法读取的项目文件 {}（{err}）。",
-                        path.as_path().display()
+                        "提示：跳过非法项目状态目录 {}。",
+                        project_dir.as_path().display()
                     );
-                    dirty = true;
                     continue;
                 }
-            };
-            let file_name = sanitize_filename(&entry.file_name);
-            let saved_databases = entry.databases.clone();
-            let saved_schema = entry.schema.clone();
-            let mut model = match build_model_with_overrides(
-                &source,
-                &file_name,
-                saved_databases.as_deref(),
-                saved_schema.as_ref(),
-            ) {
-                Ok(model) => model,
-                Err(err) => {
+                let state_path = project_dir.join("state.json");
+                let text = match fs::read_to_string(&state_path) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        eprintln!(
+                            "提示：跳过无法读取的项目状态文件 {}（{err}）。",
+                            state_path.as_path().display()
+                        );
+                        continue;
+                    }
+                };
+                let state = match serde_json::from_str::<ProjectStateFile>(&text) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        eprintln!(
+                            "提示：跳过已损坏的项目状态文件 {}（{err}）。",
+                            state_path.as_path().display()
+                        );
+                        continue;
+                    }
+                };
+                if state.version != 0 && state.version != INDEX_VERSION {
                     eprintln!(
-                        "提示：跳过无法解析的项目文件 {}（{err}）。",
-                        path.as_path().display()
+                        "提示：跳过不受支持的项目状态版本 {}（{}）。",
+                        state.version,
+                        state_path.as_path().display()
                     );
-                    dirty = true;
                     continue;
                 }
-            };
-            if let Some(saved_name) = entry.name.as_deref() {
-                if let Ok(valid_name) = normalize_project_name(saved_name) {
-                    model.project.name = valid_name;
+                if state.entry.id != dir_name {
+                    eprintln!(
+                        "提示：跳过项目状态目录 {}（内部 ID 不匹配）。",
+                        project_dir.as_path().display()
+                    );
+                    continue;
+                }
+                if let Some(view) = load_project_from_entry(&models_dir, state.entry) {
+                    projects.push(view);
                 }
             }
-            if let Some(saved_description) = entry.description.as_deref() {
-                if let Ok(valid_description) = normalize_project_description(saved_description) {
-                    model.project.description = valid_description;
-                }
-            }
-            model.assign_identity(&entry.id, entry.imported_at_ms);
-            projects.push(ProjectView {
-                id: entry.id,
-                source_file: file_name,
-                imported_at_ms: entry.imported_at_ms,
-                source: Arc::new(source),
-                model: Arc::new(model),
-            });
         }
 
         sort_newest_first(&mut projects);
 
-        if dirty {
-            // Drop stale entries that point at missing or unreadable files.
-            let entries: Vec<IndexEntry> = projects
-                .iter()
-                .map(|project| IndexEntry {
-                    id: project.id.clone(),
-                    file_name: project.source_file.clone(),
-                    imported_at_ms: project.imported_at_ms,
-                    name: Some(project.model.project.name.clone()),
-                    description: Some(project.model.project.description.clone()),
-                    databases: Some(project.model.database_specs()),
-                    schema: schema_for_index(project),
-                })
-                .collect();
-            if let Err(err) = write_index(&index_path, entries) {
-                eprintln!("提示：无法更新项目索引：{err}");
-            }
-        }
-
         Ok(Self {
             dir,
             models_dir,
-            index_path,
+            projects_dir,
             projects: RwLock::new(projects),
+            mutation_lock: Mutex::new(()),
             id_counter: AtomicU64::new(0),
+            _lock: lock,
+        })
+    }
+
+    fn lock_mutations(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.mutation_lock.lock().map_err(|_| {
+            eprintln!("错误：项目库写入锁已中毒（先前线程异常退出），请重启 dbManer。");
+            "项目库状态异常，请重启 dbManer 后重试。".to_string()
+        })
+    }
+
+    fn write_projects(&self) -> Result<std::sync::RwLockWriteGuard<'_, Vec<ProjectView>>, String> {
+        self.projects.write().map_err(|_| {
+            eprintln!("错误：项目库写锁已中毒（先前线程异常退出），请重启 dbManer。");
+            "项目库状态异常，请重启 dbManer 后重试。".to_string()
         })
     }
 
@@ -441,18 +479,16 @@ impl ProjectStore {
         let file_name = sanitize_filename(filename);
         let model = build_model(source, &file_name).map_err(ProjectEditError::Invalid)?;
 
-        let mut projects = self.projects.write().map_err(|_| {
-            ProjectEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".to_string())
-        })?;
-
-        if let Some(existing) = projects
+        let _mutation = self.lock_mutations().map_err(ProjectEditError::Storage)?;
+        if let Some(existing) = self
+            .read_projects()
             .iter()
             .find(|project| project.source.as_str() == source)
         {
             return Ok(ImportOutcome::Duplicate(existing.clone()));
         }
 
-        let view = self.persist_new_project(&mut projects, file_name, source.to_string(), model)?;
+        let view = self.persist_new_project(file_name, source.to_string(), model)?;
         Ok(ImportOutcome::Created(view))
     }
 
@@ -483,21 +519,20 @@ impl ProjectStore {
         }))
         .map_err(|err| ProjectEditError::Storage(format!("无法生成项目模型：{err}")))?;
         let model = build_model(&source, &file_name).map_err(ProjectEditError::Invalid)?;
-        let mut projects = self.projects.write().map_err(|_| {
-            ProjectEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".to_string())
-        })?;
-        self.persist_new_project(&mut projects, file_name, source, model)
+        let _mutation = self.lock_mutations().map_err(ProjectEditError::Storage)?;
+        self.persist_new_project(file_name, source, model)
     }
 
+    /// Caller must hold `mutation_lock`.
     fn persist_new_project(
         &self,
-        projects: &mut Vec<ProjectView>,
         file_name: String,
         source: String,
         mut model: ModelData,
     ) -> Result<ProjectView, ProjectEditError> {
         let now_ms = unix_ms();
-        let mut used_ids: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
+        let mut used_ids: HashSet<String> =
+            self.read_projects().iter().map(|p| p.id.clone()).collect();
         let mut id = String::new();
         for attempt in 0..10_000u64 {
             let counter = self.id_counter.fetch_add(1, Ordering::Relaxed) + attempt;
@@ -534,27 +569,24 @@ impl ProjectStore {
             model: Arc::new(model),
         };
 
-        let mut next_projects = projects.clone();
-        next_projects.push(view.clone());
-        sort_newest_first(&mut next_projects);
-
-        let entries = entries_for(&next_projects);
-        if let Err(err) = write_index(&self.index_path, entries) {
+        if let Err(err) = write_project_state(&self.projects_dir, &view) {
             let _ = fs::remove_file(&model_path);
             return Err(ProjectEditError::Storage(format!(
-                "无法更新项目索引：{err}"
+                "无法更新项目状态：{err}"
             )));
         }
 
-        *projects = next_projects;
+        let mut projects = self.write_projects().map_err(ProjectEditError::Storage)?;
+        projects.push(view.clone());
+        sort_newest_first(&mut projects);
         Ok(view)
     }
 
     /// Update the display name and (optionally) description of a stored
     /// project.  The raw model file is left untouched; edited values are
-    /// persisted in the index and win over the original JSON.  Passing `None`
-    /// for `description` keeps the current description.  Returns `Ok(None)`
-    /// when the id does not exist.
+    /// persisted in the project state and win over the original JSON.  Passing
+    /// `None` for `description` keeps the current description.  Returns
+    /// `Ok(None)` when the id does not exist.
     pub fn update_details(
         &self,
         id: &str,
@@ -569,33 +601,37 @@ impl ProjectStore {
             None => None,
         };
 
-        let mut projects = self.projects.write().map_err(|_| {
-            ProjectEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".to_string())
-        })?;
-        let Some(position) = projects.iter().position(|project| project.id == id) else {
-            return Ok(None);
+        let _mutation = self.lock_mutations().map_err(ProjectEditError::Storage)?;
+        let updated = {
+            let projects = self.read_projects();
+            let Some(position) = projects.iter().position(|project| project.id == id) else {
+                return Ok(None);
+            };
+            let current = &projects[position];
+            let next_description =
+                requested_description.unwrap_or_else(|| current.model.project.description.clone());
+            if current.model.project.name == new_name
+                && current.model.project.description == next_description
+            {
+                return Ok(Some(current.clone()));
+            }
+            let mut model = (*current.model).clone();
+            model.project.name = new_name;
+            model.project.description = next_description;
+            ProjectView {
+                id: current.id.clone(),
+                source_file: current.source_file.clone(),
+                imported_at_ms: current.imported_at_ms,
+                source: current.source.clone(),
+                model: Arc::new(model),
+            }
         };
-
-        let next_description = requested_description
-            .unwrap_or_else(|| projects[position].model.project.description.clone());
-        if projects[position].model.project.name == new_name
-            && projects[position].model.project.description == next_description
-        {
-            return Ok(Some(projects[position].clone()));
+        write_project_state(&self.projects_dir, &updated)
+            .map_err(|err| ProjectEditError::Storage(format!("无法更新项目状态：{err}")))?;
+        let mut projects = self.write_projects().map_err(ProjectEditError::Storage)?;
+        if let Some(position) = projects.iter().position(|project| project.id == updated.id) {
+            projects[position] = updated.clone();
         }
-
-        let mut next_projects = projects.clone();
-        let mut model = (*next_projects[position].model).clone();
-        model.project.name = new_name;
-        model.project.description = next_description;
-        next_projects[position].model = Arc::new(model);
-
-        let entries = entries_for(&next_projects);
-        write_index(&self.index_path, entries)
-            .map_err(|err| ProjectEditError::Storage(format!("无法更新项目索引：{err}")))?;
-
-        let updated = next_projects[position].clone();
-        *projects = next_projects;
         Ok(Some(updated))
     }
 
@@ -689,9 +725,8 @@ impl ProjectStore {
             }
         };
 
-        let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(DatabaseEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
         };
@@ -738,7 +773,8 @@ impl ProjectStore {
             });
         }
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)?;
-        self.commit_database_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_database_change(rebuilt)
     }
 
     /// Rename an existing database (the only editable database attribute).
@@ -749,9 +785,8 @@ impl ProjectStore {
         name: &str,
     ) -> Result<ProjectView, DatabaseEditError> {
         let clean_name = normalize_database_name(name).map_err(DatabaseEditError::Invalid)?;
-        let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(DatabaseEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
         };
@@ -769,7 +804,8 @@ impl ProjectStore {
 
         specs[index].name = clean_name;
         let rebuilt = rebuild_project_with_databases(current, &specs)?;
-        self.commit_database_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_database_change(rebuilt)
     }
 
     /// Update full database information from the database overview page:
@@ -782,9 +818,8 @@ impl ProjectStore {
     ) -> Result<ProjectView, DatabaseEditError> {
         let clean_name =
             normalize_database_name(&update.name).map_err(DatabaseEditError::Invalid)?;
-        let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(DatabaseEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
         };
@@ -894,7 +929,8 @@ impl ProjectStore {
 
         specs[index] = next_spec;
         let rebuilt = rebuild_project_with_databases(current, &specs)?;
-        self.commit_database_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_database_change(rebuilt)
     }
 
     /// Add a custom (initially empty) table to the project schema.
@@ -907,9 +943,8 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
         let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -986,7 +1021,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Delete a table from the project schema.  Original tables are hidden via
@@ -997,9 +1033,8 @@ impl ProjectStore {
         table_key: &str,
     ) -> Result<ProjectView, TableEditError> {
         let requested_key = table_key.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1040,16 +1075,16 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Add a group to the project schema.  Groups are project-level and appear
     /// under every database of the project, even when initially empty.
     pub fn add_group(&self, project_id: &str, name: &str) -> Result<ProjectView, TableEditError> {
         let clean_name = normalize_group_name(name).map_err(TableEditError::Invalid)?;
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1101,7 +1136,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Rename a group (raw or custom).  Group ids stay unchanged so tables
@@ -1114,9 +1150,8 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let clean_name = normalize_group_name(name).map_err(TableEditError::Invalid)?;
         let target_id = group_id.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1162,7 +1197,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Edit a table's key, display name and group.  Works for both original
@@ -1178,9 +1214,8 @@ impl ProjectStore {
         let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
         let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
         let requested_key = table_key.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1264,7 +1299,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Add a custom field to an existing table (original or custom).
@@ -1276,9 +1312,8 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
         let requested_table_key = table_key.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1325,7 +1360,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Update a field's key, Chinese name, type, constraints, default value and
@@ -1340,9 +1376,8 @@ impl ProjectStore {
         let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
         let requested_table_key = table_key.trim().to_string();
         let field_key = field_key.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1428,7 +1463,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Delete a field from a table.  Original fields are hidden via overrides;
@@ -1441,9 +1477,8 @@ impl ProjectStore {
     ) -> Result<ProjectView, TableEditError> {
         let requested_table_key = table_key.trim().to_string();
         let field_key = field_key.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1513,7 +1548,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Add a relation between two tables/fields in the project schema.
@@ -1522,9 +1558,8 @@ impl ProjectStore {
         project_id: &str,
         input: &RelationEdit,
     ) -> Result<ProjectView, TableEditError> {
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1581,7 +1616,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Edit an existing relation (raw or custom).
@@ -1592,9 +1628,8 @@ impl ProjectStore {
         input: &RelationEdit,
     ) -> Result<ProjectView, TableEditError> {
         let target_id = relation_id.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1639,7 +1674,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Delete a relation from the project schema.
@@ -1649,9 +1685,8 @@ impl ProjectStore {
         relation_id: &str,
     ) -> Result<ProjectView, TableEditError> {
         let target_id = relation_id.trim().to_string();
-        let projects = self.projects.write().map_err(|_| {
-            TableEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(TableEditError::ProjectNotFound);
         };
@@ -1687,7 +1722,8 @@ impl ProjectStore {
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
-        self.commit_table_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_table_change(rebuilt)
     }
 
     /// Remove a database from a project.  The tables belong to the project and
@@ -1697,9 +1733,8 @@ impl ProjectStore {
         project_id: &str,
         database_id: &str,
     ) -> Result<ProjectView, DatabaseEditError> {
-        let projects = self.projects.write().map_err(|_| {
-            DatabaseEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".into())
-        })?;
+        let _mutation = self.lock_mutations().map_err(DatabaseEditError::Storage)?;
+        let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
             return Err(DatabaseEditError::ProjectNotFound);
         };
@@ -1712,7 +1747,8 @@ impl ProjectStore {
         specs.remove(index);
 
         let rebuilt = rebuild_project_with_databases(current, &specs)?;
-        self.commit_database_change(projects, position, rebuilt)
+        drop(projects);
+        self.commit_database_change(rebuilt)
     }
 
     fn generate_database_id(&self, specs: &[DatabaseSpec], now_ms: u64) -> String {
@@ -1728,51 +1764,39 @@ impl ProjectStore {
 
     fn commit_database_change(
         &self,
-        mut projects: std::sync::RwLockWriteGuard<'_, Vec<ProjectView>>,
-        position: usize,
         rebuilt: ProjectView,
     ) -> Result<ProjectView, DatabaseEditError> {
-        let mut next_projects = projects.clone();
-        next_projects[position] = rebuilt;
-        let entries = entries_for(&next_projects);
-        write_index(&self.index_path, entries)
-            .map_err(|err| DatabaseEditError::Storage(format!("无法更新项目索引：{err}")))?;
-        let saved = next_projects[position].clone();
-        *projects = next_projects;
-        Ok(saved)
+        write_project_state(&self.projects_dir, &rebuilt)
+            .map_err(|err| DatabaseEditError::Storage(format!("无法更新项目状态：{err}")))?;
+        let mut projects = self.write_projects().map_err(DatabaseEditError::Storage)?;
+        let Some(position) = projects.iter().position(|project| project.id == rebuilt.id) else {
+            return Err(DatabaseEditError::ProjectNotFound);
+        };
+        projects[position] = rebuilt.clone();
+        Ok(rebuilt)
     }
 
-    fn commit_table_change(
-        &self,
-        mut projects: std::sync::RwLockWriteGuard<'_, Vec<ProjectView>>,
-        position: usize,
-        rebuilt: ProjectView,
-    ) -> Result<ProjectView, TableEditError> {
-        let mut next_projects = projects.clone();
-        next_projects[position] = rebuilt;
-        let entries = entries_for(&next_projects);
-        write_index(&self.index_path, entries)
-            .map_err(|err| TableEditError::Storage(format!("无法更新项目索引：{err}")))?;
-        let saved = next_projects[position].clone();
-        *projects = next_projects;
-        Ok(saved)
+    fn commit_table_change(&self, rebuilt: ProjectView) -> Result<ProjectView, TableEditError> {
+        write_project_state(&self.projects_dir, &rebuilt)
+            .map_err(|err| TableEditError::Storage(format!("无法更新项目状态：{err}")))?;
+        let mut projects = self.write_projects().map_err(TableEditError::Storage)?;
+        let Some(position) = projects.iter().position(|project| project.id == rebuilt.id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        projects[position] = rebuilt.clone();
+        Ok(rebuilt)
     }
 
-    /// Remove a project from the index and delete its stored model file.
+    /// Remove a project's state shard and stored model file.
     /// Returns `Ok(false)` when the id does not exist.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        let mut projects = self
-            .projects
-            .write()
-            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
-        let Some(position) = projects.iter().position(|project| project.id == id) else {
+        let _mutation = self.lock_mutations()?;
+        if !self.read_projects().iter().any(|project| project.id == id) {
             return Ok(false);
-        };
-
-        let mut next_projects = projects.clone();
-        next_projects.remove(position);
-        let entries = entries_for(&next_projects);
-        write_index(&self.index_path, entries).map_err(|err| format!("无法更新项目索引：{err}"))?;
+        }
+        if !is_safe_id(id) {
+            return Err("项目 ID 不合法。".to_string());
+        }
 
         let model_path = self.models_dir.join(format!("{id}.json"));
         if let Err(err) = fs::remove_file(&model_path) {
@@ -1783,8 +1807,18 @@ impl ProjectStore {
                 );
             }
         }
+        let project_dir = self.projects_dir.join(id);
+        if let Err(err) = fs::remove_dir_all(&project_dir) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "提示：项目已移除，但状态目录 {} 删除失败（{err}）。",
+                    project_dir.as_path().display()
+                );
+            }
+        }
 
-        *projects = next_projects;
+        let mut projects = self.write_projects()?;
+        projects.retain(|project| project.id != id);
         Ok(true)
     }
 }
@@ -2105,19 +2139,16 @@ fn rebuild_project_with_schema(
     })
 }
 
-fn entries_for(projects: &[ProjectView]) -> Vec<IndexEntry> {
-    projects
-        .iter()
-        .map(|project| IndexEntry {
-            id: project.id.clone(),
-            file_name: project.source_file.clone(),
-            imported_at_ms: project.imported_at_ms,
-            name: Some(project.model.project.name.clone()),
-            description: Some(project.model.project.description.clone()),
-            databases: Some(project.model.database_specs()),
-            schema: schema_for_index(project),
-        })
-        .collect()
+fn index_entry_for(project: &ProjectView) -> IndexEntry {
+    IndexEntry {
+        id: project.id.clone(),
+        file_name: project.source_file.clone(),
+        imported_at_ms: project.imported_at_ms,
+        name: Some(project.model.project.name.clone()),
+        description: Some(project.model.project.description.clone()),
+        databases: Some(project.model.database_specs()),
+        schema: schema_for_index(project),
+    }
 }
 
 fn schema_for_index(project: &ProjectView) -> Option<SchemaOverrides> {
@@ -2128,13 +2159,120 @@ fn schema_for_index(project: &ProjectView) -> Option<SchemaOverrides> {
     }
 }
 
-fn write_index(path: &Path, projects: Vec<IndexEntry>) -> Result<(), String> {
-    let index = IndexFile {
+fn write_project_state(projects_dir: &Path, project: &ProjectView) -> Result<(), String> {
+    let dir = projects_dir.join(&project.id);
+    fs::create_dir_all(&dir)
+        .map_err(|err| format!("无法创建项目状态目录 {}：{err}", dir.as_path().display()))?;
+    let state = ProjectStateFile {
         version: INDEX_VERSION,
-        projects,
+        entry: index_entry_for(project),
     };
-    let bytes = serde_json::to_vec_pretty(&index).map_err(|err| err.to_string())?;
-    atomic_write(path, &bytes).map_err(|err| err.to_string())
+    let bytes = serde_json::to_vec_pretty(&state).map_err(|err| err.to_string())?;
+    atomic_write(&dir.join("state.json"), &bytes).map_err(|err| err.to_string())
+}
+
+fn validate_index_version(index_path: &Path, version: u32) -> Result<(), String> {
+    if version != 0 && version != INDEX_VERSION {
+        return Err(format!(
+            "项目索引文件 {} 的版本为 {}，当前 dbManer 仅支持索引版本 {}；请使用匹配版本或备份后重建项目库。",
+            index_path.display(),
+            version,
+            INDEX_VERSION
+        ));
+    }
+    Ok(())
+}
+
+fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<ProjectView> {
+    if !is_safe_id(&entry.id) {
+        eprintln!("提示：跳过非法项目 ID「{}」。", entry.id);
+        return None;
+    }
+    let path = models_dir.join(format!("{}.json", entry.id));
+    let source = match fs::read_to_string(&path) {
+        Ok(source) => source,
+        Err(err) => {
+            eprintln!(
+                "提示：跳过无法读取的项目文件 {}（{err}）。",
+                path.as_path().display()
+            );
+            return None;
+        }
+    };
+    let file_name = sanitize_filename(&entry.file_name);
+    let mut model = match build_model_with_overrides(
+        &source,
+        &file_name,
+        entry.databases.as_deref(),
+        entry.schema.as_ref(),
+    ) {
+        Ok(model) => model,
+        Err(err) => {
+            eprintln!(
+                "提示：跳过无法解析的项目文件 {}（{err}）。",
+                path.as_path().display()
+            );
+            return None;
+        }
+    };
+    if let Some(saved_name) = entry.name.as_deref() {
+        if let Ok(valid_name) = normalize_project_name(saved_name) {
+            model.project.name = valid_name;
+        }
+    }
+    if let Some(saved_description) = entry.description.as_deref() {
+        if let Ok(valid_description) = normalize_project_description(saved_description) {
+            model.project.description = valid_description;
+        }
+    }
+    model.assign_identity(&entry.id, entry.imported_at_ms);
+    Some(ProjectView {
+        id: entry.id,
+        source_file: file_name,
+        imported_at_ms: entry.imported_at_ms,
+        source: Arc::new(source),
+        model: Arc::new(model),
+    })
+}
+
+fn acquire_store_lock(dir: &Path) -> Result<fs::File, String> {
+    let path = dir.join(".dbmaner.lock");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Windows share_mode(0) denies other processes opening the lock file.
+        options.share_mode(0);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|err| format!("无法打开项目库锁文件 {}：{err}", path.as_path().display()))?;
+    #[cfg(unix)]
+    try_lock_exclusive(&file).map_err(|_| {
+        format!(
+            "存储目录 {} 已被另一个 dbManer 进程占用；请先关闭其他实例。",
+            dir.display()
+        )
+    })?;
+    let _ = file.set_len(0);
+    let _ = std::io::Write::write_all(&mut &file, format!("{}\n", std::process::id()).as_bytes());
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // LOCK_EX (2) | LOCK_NB (4): exclusive, non-blocking advisory lock.
+    let rc = unsafe { flock(file.as_raw_fd(), 2 | 4) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -2149,7 +2287,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
 
-    fs::write(&tmp, bytes)?;
+    {
+        use std::io::Write;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2157,12 +2300,17 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         // readable only by the current user.
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
-    if fs::rename(&tmp, path).is_err() {
-        // Windows does not replace an existing destination with rename.
-        let _ = fs::remove_file(path);
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
+    if let Err(err) = fs::rename(&tmp, path) {
+        // Keep the previous file intact instead of deleting it first; callers
+        // see the error and can retry without a data-loss window.
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        // Best-effort directory fsync so the rename itself is durable.
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
         }
     }
     Ok(())
@@ -2458,8 +2606,13 @@ mod tests {
         assert!(bad.message().contains("JSON"));
         assert_eq!(store.count(), 2);
 
-        // Files are really on disk.
-        assert!(dir.join("index.json").exists());
+        // Files are really on disk: raw model plus per-project state shard.
+        assert!(!dir.join("index.json").exists());
+        assert!(dir
+            .join("projects")
+            .join(&first.id)
+            .join("state.json")
+            .exists());
         assert!(dir
             .join("models")
             .join(format!("{}.json", first.id))
@@ -4485,6 +4638,82 @@ mod tests {
     }
 
     #[test]
+    fn exported_logical_and_new_engines_roundtrip() {
+        let dir = temp_store_dir("engine-roundtrip");
+        let export_dir = temp_store_dir("engine-roundtrip-import");
+        let store = ProjectStore::open(&dir).unwrap();
+        let created = store.create_project("引擎往返", "").unwrap();
+        let pid = created.id.clone();
+        let with_db = store.add_database(&pid, "逻辑库").unwrap();
+        let db_id = with_db.model.databases[0].summary.id.clone();
+        let logical = store
+            .update_database_info(
+                &pid,
+                &db_id,
+                &DatabaseInfoUpdate {
+                    name: "逻辑库".to_string(),
+                    engine_key: Some("generic".to_string()),
+                    host: Some("ignored.example".to_string()),
+                    port: Some(Some(3306)),
+                    database: Some("ignored".to_string()),
+                    driver: Some("ignored.Driver".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(logical.model.databases[0].summary.engine_key, "generic");
+        assert!(logical.model.databases[0].summary.host.is_empty());
+
+        let doris = store
+            .update_database_info(
+                &pid,
+                &db_id,
+                &DatabaseInfoUpdate {
+                    name: "分析库".to_string(),
+                    engine_key: Some("doris".to_string()),
+                    host: Some("10.0.0.8".to_string()),
+                    port: Some(Some(9030)),
+                    database: Some("analytics".to_string()),
+                    driver: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(doris.model.databases[0].summary.engine_key, "doris");
+        assert_eq!(doris.model.databases[0].summary.engine, "Apache Doris");
+        assert_eq!(
+            doris.model.databases[0].summary.driver,
+            "com.mysql.cj.jdbc.Driver"
+        );
+
+        let exported = store.export_project(&pid).unwrap().unwrap();
+        drop(store);
+        let imported_store = ProjectStore::open(&export_dir).unwrap();
+        let reimported = imported_store
+            .import_str("引擎往返.json", &exported)
+            .unwrap();
+        let db = &reimported.view().model.databases[0];
+        assert_eq!(db.summary.engine_key, "doris");
+        assert_eq!(db.summary.engine, "Apache Doris");
+        assert_eq!(db.summary.host, "10.0.0.8");
+        assert_eq!(db.summary.port, Some(9030));
+        assert_eq!(db.summary.database, "analytics");
+        drop(imported_store);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn rejects_second_process_opening_same_store() {
+        let dir = temp_store_dir("single-instance");
+        let first = ProjectStore::open(&dir).unwrap();
+        let second = ProjectStore::open(&dir);
+        assert!(second.is_err(), "second store instance must be rejected");
+        drop(first);
+        let reopened = ProjectStore::open(&dir).unwrap();
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recovers_logged_state_after_lock_poisoning() {
         let dir = temp_store_dir("lock-poison");
         let store = ProjectStore::open(&dir).unwrap();
@@ -4510,33 +4739,93 @@ mod tests {
     }
 
     #[test]
-    fn skips_corrupt_entries_on_open() {
+    fn skips_corrupt_entries_on_open_without_affecting_others() {
         let dir = temp_store_dir("corrupt");
         let source = sample_source();
         let store = ProjectStore::open(&dir).unwrap();
         let created = store.import_str("ok.json", &source).unwrap();
-        let id = created.view().id.clone();
+        let broken_id = created.view().id.clone();
+        let kept = store.create_project("保留项目", "仍然可读").unwrap();
         drop(store);
 
-        // Corrupt the stored model, then register it together with a missing
-        // entry and an unsafe id in the index.
-        fs::write(dir.join("models").join(format!("{id}.json")), "{ broken").unwrap();
-        let broken_index = format!(
+        // Corrupt one project's raw model and register two more broken shards:
+        // a missing model file and a state whose internal id does not match.
+        fs::write(
+            dir.join("models").join(format!("{broken_id}.json")),
+            "{ broken",
+        )
+        .unwrap();
+        let stale_dir = dir.join("projects").join("p-stale");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(
+            stale_dir.join("state.json"),
+            r#"{"version":1,"entry":{"id":"p-stale","fileName":"stale.json","importedAtMs":1}}"#,
+        )
+        .unwrap();
+        let mismatch_dir = dir.join("projects").join("p-mismatch");
+        fs::create_dir_all(&mismatch_dir).unwrap();
+        fs::write(
+            mismatch_dir.join("state.json"),
+            r#"{"version":1,"entry":{"id":"p-other","fileName":"other.json","importedAtMs":2}}"#,
+        )
+        .unwrap();
+
+        let reopened = ProjectStore::open(&dir).unwrap();
+        assert_eq!(reopened.count(), 1);
+        assert!(reopened.get(&kept.id).is_some());
+        assert!(reopened.get(&broken_id).is_none());
+        assert!(reopened.get("p-stale").is_none());
+        // The healthy shard is still on disk and untouched.
+        assert!(dir
+            .join("projects")
+            .join(&kept.id)
+            .join("state.json")
+            .exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_index_json_layout() {
+        let dir = temp_store_dir("legacy-index");
+        fs::create_dir_all(dir.join("models")).unwrap();
+        let legacy_id = "p-legacy1";
+        let mut root: serde_json::Value = serde_json::from_str(&sample_source()).unwrap();
+        root["name"] = serde_json::Value::String("旧项目".to_string());
+        let source = serde_json::to_string(&root).unwrap();
+        fs::write(
+            dir.join("models").join(format!("{legacy_id}.json")),
+            &source,
+        )
+        .unwrap();
+        let legacy_index = format!(
             r#"{{
               "version": 1,
               "projects": [
-                {{"id": "{id}", "fileName": "ok.json", "importedAtMs": 3}},
-                {{"id": "p-stale", "fileName": "stale.json", "importedAtMs": 1}},
-                {{"id": "../escape", "fileName": "evil.json", "importedAtMs": 2}}
+                {{"id": "{legacy_id}", "fileName": "legacy.json", "importedAtMs": 1}}
               ]
             }}"#
         );
-        fs::write(dir.join("index.json"), broken_index).unwrap();
+        fs::write(dir.join("index.json"), legacy_index).unwrap();
+
+        let store = ProjectStore::open(&dir).unwrap();
+        assert_eq!(store.count(), 1);
+        let restored = store.get(legacy_id).unwrap();
+        assert_eq!(restored.model.project.name, "旧项目");
+        assert!(dir
+            .join("projects")
+            .join(legacy_id)
+            .join("state.json")
+            .exists());
+        assert!(!dir.join("index.json").exists());
+        assert!(dir.join("index.json.migrated").exists());
+        drop(store);
 
         let reopened = ProjectStore::open(&dir).unwrap();
-        assert_eq!(reopened.count(), 0);
-        let index_text = fs::read_to_string(dir.join("index.json")).unwrap();
-        assert!(index_text.contains("\"projects\": []"));
+        assert_eq!(reopened.count(), 1);
+        assert_eq!(
+            reopened.get(legacy_id).unwrap().model.project.name,
+            "旧项目"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

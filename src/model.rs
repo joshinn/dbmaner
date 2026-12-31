@@ -896,15 +896,10 @@ pub fn build_model_with_overrides(
         if !source_exists || !target_exists {
             continue;
         }
-        let diagram = trimmed(&spec.diagram);
         let relation = Relation {
             id: id.to_string(),
             relation: trimmed(&spec.relation),
-            diagram: if diagram.is_empty() {
-                "默认关系图".to_string()
-            } else {
-                diagram
-            },
+            diagram: default_diagram_name(&spec.diagram),
             source_table: source_table.to_string(),
             source_table_name: effective_table_names
                 .get(source_table)
@@ -1154,16 +1149,31 @@ fn field_is_deleted(spec: Option<&TableOverrideSpec>, original_key: &str) -> boo
     })
 }
 
+fn field_override_for<'a>(
+    spec: Option<&'a TableOverrideSpec>,
+    original_key: &str,
+) -> Option<&'a FieldOverrideSpec> {
+    spec?
+        .field_overrides
+        .iter()
+        .find(|field| field.original_key.trim() == original_key)
+}
+
 fn effective_field_key(spec: Option<&TableOverrideSpec>, original_key: &str) -> String {
-    spec.and_then(|spec| {
-        spec.field_overrides
-            .iter()
-            .find(|field| field.original_key.trim() == original_key)
-            .map(|field| field.key.trim())
-            .filter(|key| !key.is_empty())
-            .map(str::to_string)
-    })
-    .unwrap_or_else(|| original_key.to_string())
+    field_override_for(spec, original_key)
+        .map(|field| field.key.trim())
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| original_key.to_string())
+}
+
+fn default_diagram_name(raw: &str) -> String {
+    let name = raw.trim();
+    if name.is_empty() {
+        "默认关系图".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 fn build_effective_table_maps(
@@ -1186,37 +1196,13 @@ fn build_effective_table_maps(
             table_key.clone(),
             effective_table_name(spec, &trimmed(&entity.def_name)),
         );
-        let deleted_fields: HashSet<&str> = spec
-            .map(|spec| {
-                spec.deleted_fields
-                    .iter()
-                    .map(|key| key.trim())
-                    .filter(|key| !key.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let field_overrides: HashMap<&str, &FieldOverrideSpec> = spec
-            .map(|spec| {
-                spec.field_overrides
-                    .iter()
-                    .filter(|field| !field.original_key.trim().is_empty())
-                    .map(|field| (field.original_key.trim(), field))
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut fields = HashSet::new();
         for raw_field in &entity.fields {
             let raw_field_key = trimmed(&raw_field.def_key);
-            if deleted_fields.contains(raw_field_key.as_str()) {
+            if field_is_deleted(spec, &raw_field_key) {
                 continue;
             }
-            let field_key = field_overrides
-                .get(raw_field_key.as_str())
-                .map(|field| field.key.trim())
-                .filter(|key| !key.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| raw_field_key.clone());
-            fields.insert(field_key);
+            fields.insert(effective_field_key(spec, &raw_field_key));
         }
         if let Some(spec) = spec {
             for added in &spec.added_fields {
@@ -1807,17 +1793,11 @@ fn apply_table_override_to_entity(entity: &mut Map<String, Value>, spec: &TableO
         );
     }
 
-    let deleted_fields: HashSet<&str> = spec
-        .deleted_fields
-        .iter()
-        .map(|key| key.trim())
-        .filter(|key| !key.is_empty())
-        .collect();
     let fields = ensure_array_mut(entity, "fields");
     fields.retain(|value| {
         value
             .as_object()
-            .map(|obj| !deleted_fields.contains(value_str(obj, "defKey").trim()))
+            .map(|obj| !field_is_deleted(Some(spec), value_str(obj, "defKey").trim()))
             .unwrap_or(true)
     });
     for field in fields.iter_mut() {
@@ -1825,11 +1805,7 @@ fn apply_table_override_to_entity(entity: &mut Map<String, Value>, spec: &TableO
             continue;
         };
         let raw_field_key = value_str(field_obj, "defKey").trim().to_string();
-        if let Some(field_spec) = spec
-            .field_overrides
-            .iter()
-            .find(|item| item.original_key.trim() == raw_field_key)
-        {
+        if let Some(field_spec) = field_override_for(Some(spec), &raw_field_key) {
             if let Some(field_obj) = field.as_object_mut() {
                 apply_field_override_to_value(field_obj, field_spec);
             }
@@ -2098,11 +2074,8 @@ fn ensure_export_diagram(root: &mut Map<String, Value>, name: &str) -> usize {
     if target_name.is_empty() && !diagrams.is_empty() {
         return 0;
     }
-    let lookup = if target_name.is_empty() {
-        "默认关系图"
-    } else {
-        target_name
-    };
+    let lookup = default_diagram_name(name);
+    let lookup = lookup.as_str();
     if let Some(index) = diagrams.iter().position(|diagram| {
         diagram.as_object().is_some_and(|obj| {
             value_str(obj, "defName").trim() == lookup || value_str(obj, "defKey").trim() == lookup
@@ -2450,35 +2423,14 @@ fn build_table(
     type_ctx: &TypeContext<'_>,
     override_spec: Option<&TableOverrideSpec>,
 ) -> Table {
-    let deleted_fields: HashSet<&str> = override_spec
-        .map(|spec| {
-            spec.deleted_fields
-                .iter()
-                .map(|key| key.trim())
-                .filter(|key| !key.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    let field_override_by_original: HashMap<&str, &FieldOverrideSpec> = override_spec
-        .map(|spec| {
-            spec.field_overrides
-                .iter()
-                .filter(|field| !field.original_key.trim().is_empty())
-                .map(|field| (field.original_key.trim(), field))
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut fields = Vec::new();
     let mut effective_field_keys: HashMap<String, String> = HashMap::new();
     for raw_field in &entity.fields {
         let raw_field_key = trimmed(&raw_field.def_key);
-        if deleted_fields.contains(raw_field_key.as_str()) {
+        if field_is_deleted(override_spec, &raw_field_key) {
             continue;
         }
-        let field_override = field_override_by_original
-            .get(raw_field_key.as_str())
-            .copied();
+        let field_override = field_override_for(override_spec, &raw_field_key);
         let mut field = resolve_field(raw_field, type_ctx);
         if let Some(spec) = field_override {
             apply_field_override(&mut field, spec);
