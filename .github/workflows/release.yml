@@ -22,28 +22,34 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            ext: ''
+            platform: linux
+            arch: x86_64
+            asset: linux-x86_64.tar.gz
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-            ext: ''
+            platform: linux
+            arch: arm64
+            asset: linux-arm64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
-            ext: '.exe'
+            platform: windows
+            arch: x86_64
+            asset: windows-x86_64.exe
           - os: windows-latest
             target: aarch64-pc-windows-msvc
-            archive: zip
-            ext: '.exe'
+            platform: windows
+            arch: arm64
+            asset: windows-arm64.exe
           - os: macos-latest
             target: x86_64-apple-darwin
-            archive: tar.gz
-            ext: ''
+            platform: macos
+            arch: x86_64
+            asset: macos-x86_64.dmg
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
-            ext: ''
+            platform: macos
+            arch: arm64
+            asset: macos-arm64.dmg
 
     steps:
       - name: Checkout
@@ -82,29 +88,47 @@ jobs:
           DBMANER_BUILD_VERSION: ${{ github.ref_name }}
         run: cargo build --release --locked --bin dbManer --target ${{ matrix.target }}
 
-      - name: Package (Unix)
-        if: matrix.archive == 'tar.gz'
+      - name: Package (Linux)
+        if: matrix.platform == 'linux'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/dbManer" "dist/dbManer"
           chmod +x dist/dbManer
-          tar -C dist -czf "dbManer-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" dbManer
+          tar -C dist -czf "dist/dbManer-${{ github.ref_name }}-${{ matrix.asset }}" dbManer
 
-      - name: Package (Windows)
-        if: matrix.archive == 'zip'
+      - name: Package (Windows .exe)
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/dbManer${{ matrix.ext }}" "dist/dbManer${{ matrix.ext }}"
-          Compress-Archive -Path "dist/dbManer${{ matrix.ext }}" -DestinationPath "dbManer-${{ github.ref_name }}-${{ matrix.target }}.zip" -Force
+          Copy-Item "target/${{ matrix.target }}/release/dbManer.exe" "dist/dbManer-${{ github.ref_name }}-${{ matrix.asset }}"
+
+      - name: Package (macOS .dmg)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VERSION="${GITHUB_REF_NAME#v}"
+          APP_DIR="dist/dbManer.app"
+          DMG_ROOT="dist/dmg-root"
+          rm -rf "$APP_DIR" "$DMG_ROOT"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/dbManer" "$APP_DIR/Contents/MacOS/dbManer"
+          chmod +x "$APP_DIR/Contents/MacOS/dbManer"
+          sed "s/__VERSION__/${APP_VERSION}/g" packaging/macos/Info.plist > "$APP_DIR/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP_DIR"
+          mkdir -p "$DMG_ROOT"
+          cp -R "$APP_DIR" "$DMG_ROOT/dbManer.app"
+          ln -s /Applications "$DMG_ROOT/Applications"
+          hdiutil create -volname "dbManer" -srcfolder "$DMG_ROOT" -ov -format UDZO "dist/dbManer-${{ github.ref_name }}-${{ matrix.asset }}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dbManer-${{ matrix.target }}
-          path: dbManer-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+          name: dbManer-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/dbManer-${{ github.ref_name }}-${{ matrix.asset }}
           if-no-files-found: error
 
   release:
@@ -125,4 +149,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: dist/*
