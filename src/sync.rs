@@ -22,6 +22,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::model;
 use crate::store::{atomic_write, ProjectStore};
 
 // ---------------------------------------------------------------------------
@@ -1569,6 +1570,18 @@ const DB_FIELDS: [(&str, &str); 9] = [
     ("endpoint", "连接地址"),
     ("dbTypeId", "数据库类型 ID"),
 ];
+/// Fields compared for database conflicts.  `engine` (display label) and
+/// `dbTypeId` are derived from `engineKey`, and `endpoint` is derived from
+/// `host`/`port` (see store::update_database_info), so they are excluded from
+/// the item list and recomputed after a merge instead.
+const DB_CONFLICT_FIELDS: [(&str, &str); 6] = [
+    ("name", "名称"),
+    ("engineKey", "引擎标识"),
+    ("driver", "驱动"),
+    ("host", "主机"),
+    ("port", "端口"),
+    ("database", "数据库名"),
+];
 const ADDED_TABLE_FIELDS: [(&str, &str); 4] = [
     ("key", "表名"),
     ("name", "显示名称"),
@@ -1996,6 +2009,7 @@ fn collect_keyed_object_items(
     name_fn: fn(&Value) -> String,
     summary_fn: fn(&Value) -> String,
     fields: &[(&'static str, &'static str)],
+    known_fields: &[(&'static str, &'static str)],
     items: &mut Vec<ConflictItem>,
 ) {
     let local_arr = local_value.and_then(Value::as_array);
@@ -2020,7 +2034,8 @@ fn collect_keyed_object_items(
                     &label_base,
                     items,
                 );
-                let unknown_known: Vec<&str> = fields.iter().map(|(field, _)| *field).collect();
+                let unknown_known: Vec<&str> =
+                    known_fields.iter().map(|(field, _)| *field).collect();
                 collect_unknown_object_fields(
                     local_el.as_object(),
                     remote_el.as_object(),
@@ -2389,6 +2404,167 @@ fn collect_table_override_items(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Semantic normalisation of inherit-style overrides
+// ---------------------------------------------------------------------------
+//
+// `TableOverrideSpec` stores `key`/`name`/`groupId` as `Option` and
+// `FieldOverrideSpec` stores `data_type`/`length`/`scale` as `Option` (plus an
+// empty `key` meaning "not renamed"): `None`/empty means "inherit the raw
+// value".  The store writes explicit values once a table/field is edited, so
+// the same effective content can be encoded differently on two clients.  We
+// resolve both sides to effective values before diffing/merging so unchanged
+// attributes never show up as conflicts.
+
+struct BaselineTable {
+    name: String,
+    group_id: String,
+}
+
+struct BaselineField {
+    data_type: String,
+    length: String,
+    scale: String,
+}
+
+#[derive(Default)]
+struct ConflictBaseline {
+    tables: HashMap<String, BaselineTable>,
+    fields: HashMap<(String, String), BaselineField>,
+}
+
+/// Build the "no overrides" baseline from the raw model so inherit-style
+/// override fields can be resolved to their effective values.
+fn conflict_baseline(files: Option<&ProjectFiles>) -> Option<ConflictBaseline> {
+    let files = files?;
+    let source = std::str::from_utf8(&files.model).ok()?;
+    let model = model::build_model(source, "").ok()?;
+    let mut baseline = ConflictBaseline::default();
+    for database in &model.databases {
+        for group in &database.detail.groups {
+            for table in &group.tables {
+                baseline
+                    .tables
+                    .entry(table.key.clone())
+                    .or_insert_with(|| BaselineTable {
+                        name: table.name.clone(),
+                        group_id: group.id.clone(),
+                    });
+                for field in &table.fields {
+                    baseline
+                        .fields
+                        .entry((table.key.clone(), field.key.clone()))
+                        .or_insert_with(|| BaselineField {
+                            data_type: field.base_type.clone(),
+                            length: field.length.clone(),
+                            scale: field.scale.clone(),
+                        });
+                }
+            }
+        }
+    }
+    Some(baseline)
+}
+
+fn inherit_or(obj: &Map<String, Value>, field: &str, fallback: &str) -> String {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// Replace a missing/null override field with the inherited baseline value.
+fn fill_inherited(obj: &mut Map<String, Value>, field: &str, fallback: &str) {
+    if matches!(obj.get(field), None | Some(Value::Null)) {
+        obj.insert(field.to_string(), Value::String(fallback.to_string()));
+    }
+}
+
+fn normalize_table_overrides(state: &mut Value, baseline: Option<&ConflictBaseline>) {
+    let Some(overrides) = state
+        .get_mut("entry")
+        .and_then(|entry| entry.get_mut("schema"))
+        .and_then(|schema| schema.get_mut("tableOverrides"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for spec in overrides.iter_mut() {
+        let Some(obj) = spec.as_object_mut() else {
+            continue;
+        };
+        let original_key = obj
+            .get("originalKey")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if original_key.is_empty() {
+            continue;
+        }
+        // `key` empty/missing means "not renamed" → effective table name.
+        let effective_key = inherit_or(obj, "key", &original_key);
+        obj.insert("key".to_string(), Value::String(effective_key));
+        if let Some(base) = baseline.and_then(|b| b.tables.get(&original_key)) {
+            fill_inherited(obj, "name", &base.name);
+            fill_inherited(obj, "groupId", &base.group_id);
+        }
+        if obj
+            .get("groupId")
+            .and_then(Value::as_str)
+            .is_some_and(|group| group.trim().is_empty())
+        {
+            if let Some(base) = baseline.and_then(|b| b.tables.get(&original_key)) {
+                obj.insert("groupId".to_string(), Value::String(base.group_id.clone()));
+            }
+        }
+        let Some(field_overrides) = obj.get_mut("fieldOverrides").and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        for field in field_overrides.iter_mut() {
+            let Some(fobj) = field.as_object_mut() else {
+                continue;
+            };
+            let original_field = fobj
+                .get("originalKey")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if original_field.is_empty() {
+                continue;
+            }
+            let effective_field = inherit_or(fobj, "key", &original_field);
+            fobj.insert("key".to_string(), Value::String(effective_field));
+            if let Some(base) = baseline.and_then(|b| {
+                b.fields
+                    .get(&(original_key.clone(), original_field.clone()))
+            }) {
+                fill_inherited(fobj, "dataType", &base.data_type);
+                fill_inherited(fobj, "length", &base.length);
+                fill_inherited(fobj, "scale", &base.scale);
+            }
+        }
+    }
+}
+
+fn parsed_conflict_states(
+    local: Option<&ProjectFiles>,
+    remote: Option<&ProjectFiles>,
+) -> (Option<Value>, Option<Value>) {
+    let baseline = conflict_baseline(local.or(remote));
+    let parse = |files: Option<&ProjectFiles>| -> Option<Value> {
+        let files = files?;
+        let mut value = serde_json::from_slice::<Value>(&files.state).ok()?;
+        normalize_table_overrides(&mut value, baseline.as_ref());
+        Some(value)
+    };
+    (parse(local), parse(remote))
+}
+
 fn whole_project_item(local: bool, remote: bool) -> ConflictItem {
     ConflictItem {
         key: "project".to_string(),
@@ -2418,8 +2594,8 @@ fn build_conflict_items(
         (None, Some(_)) => vec![whole_project_item(false, true)],
         (Some(_), None) => vec![whole_project_item(true, false)],
         (Some(local_files), Some(remote_files)) => {
-            let local_state = serde_json::from_slice::<Value>(&local_files.state).ok();
-            let remote_state = serde_json::from_slice::<Value>(&remote_files.state).ok();
+            let (local_state, remote_state) =
+                parsed_conflict_states(Some(local_files), Some(remote_files));
             let mut items = Vec::new();
             if let (Some(local_state), Some(remote_state)) = (&local_state, &remote_state) {
                 let local_entry = local_state.get("entry").and_then(Value::as_object);
@@ -2445,6 +2621,7 @@ fn build_conflict_items(
                         "数据库",
                         db_label,
                         db_summary,
+                        &DB_CONFLICT_FIELDS,
                         &DB_FIELDS,
                         &mut items,
                     );
@@ -2470,6 +2647,7 @@ fn build_conflict_items(
                         group_name,
                         group_summary,
                         &GROUP_FIELDS,
+                        &GROUP_FIELDS,
                         &mut items,
                     );
                     collect_keyed_object_items(
@@ -2482,6 +2660,7 @@ fn build_conflict_items(
                         group_name,
                         group_summary,
                         &GROUP_FIELDS,
+                        &GROUP_FIELDS,
                         &mut items,
                     );
                     collect_keyed_object_items(
@@ -2493,6 +2672,7 @@ fn build_conflict_items(
                         "关联关系",
                         relation_name,
                         relation_summary,
+                        &RELATION_FIELDS,
                         &RELATION_FIELDS,
                         &mut items,
                     );
@@ -2653,6 +2833,52 @@ fn apply_field_choices(
     }
 }
 
+/// Recompute the derived `endpoint` field from the merged `host`/`port`.
+fn derive_db_endpoint(merged: &mut Map<String, Value>) {
+    let host = merged
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let endpoint = if host.is_empty() {
+        String::new()
+    } else {
+        match merged.get("port").and_then(Value::as_u64) {
+            Some(port) => format!("{host}:{port}"),
+            None => host,
+        }
+    };
+    merged.insert("endpoint".to_string(), Value::String(endpoint));
+}
+
+/// Recompute all derived database fields after a per-field merge:
+/// `engine` / `dbTypeId` follow the chosen `engineKey`, and `endpoint` is
+/// re-derived from the merged `host` / `port`.
+fn finalize_merged_database(
+    merged: &mut Map<String, Value>,
+    local: &Map<String, Value>,
+    remote: &Map<String, Value>,
+    entity_key: &str,
+    choices: &HashMap<String, String>,
+) {
+    let use_remote = choices
+        .get(&format!("{entity_key}:engineKey"))
+        .is_some_and(|choice| choice == "remote");
+    let source = if use_remote { remote } else { local };
+    for field in ["engineKey", "engine", "dbTypeId"] {
+        match source.get(field) {
+            Some(value) => {
+                merged.insert(field.to_string(), value.clone());
+            }
+            None => {
+                merged.remove(field);
+            }
+        }
+    }
+    derive_db_endpoint(merged);
+}
+
 fn merge_keyed_objects_simple(
     local_value: Option<&Value>,
     remote_value: Option<&Value>,
@@ -2660,6 +2886,7 @@ fn merge_keyed_objects_simple(
     entity_prefix: &str,
     fields: &[(&'static str, &'static str)],
     choices: &HashMap<String, String>,
+    derive_endpoint: bool,
 ) -> Value {
     let local_arr = local_value.and_then(Value::as_array);
     let remote_arr = remote_value.and_then(Value::as_array);
@@ -2687,6 +2914,15 @@ fn merge_keyed_objects_simple(
                     &entity_key,
                     choices,
                 );
+                if derive_endpoint {
+                    finalize_merged_database(
+                        merged_obj,
+                        local_obj,
+                        remote_obj,
+                        &entity_key,
+                        choices,
+                    );
+                }
             }
             out.push(merged);
         } else {
@@ -3050,6 +3286,7 @@ fn merge_state_values(
             "db:",
             &DB_FIELDS,
             choices,
+            true,
         );
         merged_entry.insert("databases".to_string(), databases);
     }
@@ -3126,6 +3363,7 @@ fn merge_state_values(
                 prefix,
                 &GROUP_FIELDS,
                 choices,
+                false,
             );
             merged_schema.insert(field.to_string(), value);
         }
@@ -3146,6 +3384,7 @@ fn merge_state_values(
             "schema:relationOverrides:",
             &RELATION_FIELDS,
             choices,
+            false,
         );
         merged_schema.insert("relationOverrides".to_string(), value);
     }
@@ -3254,18 +3493,9 @@ fn merge_conflict_files(
                     local_files.clone()
                 }));
             }
-            let Ok(local_state) = serde_json::from_slice::<Value>(&local_files.state) else {
-                let choice = choices
-                    .get("project")
-                    .map(String::as_str)
-                    .unwrap_or("local");
-                return Ok(Some(if choice == "remote" {
-                    remote_files.clone()
-                } else {
-                    local_files.clone()
-                }));
-            };
-            let Ok(remote_state) = serde_json::from_slice::<Value>(&remote_files.state) else {
+            let (local_parsed, remote_parsed) =
+                parsed_conflict_states(Some(local_files), Some(remote_files));
+            let (Some(local_state), Some(remote_state)) = (local_parsed, remote_parsed) else {
                 let choice = choices
                     .get("project")
                     .map(String::as_str)
@@ -3655,6 +3885,10 @@ mod tests {
             !keys.iter().any(|key| key == "db:d1:port"),
             "identical db field should not conflict"
         );
+        assert!(
+            !keys.iter().any(|key| key.contains("endpoint")),
+            "derived endpoint must not be compared as a separate conflict"
+        );
         let choices: HashMap<String, String> = [
             ("state:name", "remote"),
             ("state:description", "local"),
@@ -3686,6 +3920,10 @@ mod tests {
         assert_eq!(entry["databases"][0]["name"], "远端库");
         assert_eq!(entry["databases"][0]["host"], "h1");
         assert_eq!(entry["databases"][0]["port"], 3306);
+        assert_eq!(
+            entry["databases"][0]["endpoint"], "h1:3306",
+            "merged endpoint must be derived from merged host/port"
+        );
         let table = &entry["schema"]["addedTables"][0];
         assert_eq!(table["name"], "本地用户");
         let table_fields = table["fields"].as_array().unwrap();
@@ -3711,6 +3949,159 @@ mod tests {
         );
         let error = merge_conflict_files(Some(&local), Some(&remote), &HashMap::new()).unwrap_err();
         assert!(error.contains("请为冲突项"));
+    }
+
+    #[test]
+    fn database_engine_conflicts_follow_engine_key() {
+        let local = files(
+            r#"{"version":1,"entry":{"id":"p-1","fileName":"a.json","importedAtMs":1,"name":"n","description":"","databases":[{"id":"d1","name":"库","engine":"MySQL","engineKey":"mysql","driver":"com.mysql.cj.jdbc.Driver","host":"h1","port":3306,"database":"db","endpoint":"h1:3306","dbTypeId":"mysql"}]}}"#,
+            r#"{"name":"orig"}"#,
+        );
+        let remote = files(
+            r#"{"version":1,"entry":{"id":"p-1","fileName":"a.json","importedAtMs":1,"name":"n","description":"","databases":[{"id":"d1","name":"库","engine":"Oracle","engineKey":"oracle","driver":"oracle.jdbc.OracleDriver","host":"h1","port":3306,"database":"db","endpoint":"h1:3306","dbTypeId":"oracle"}]}}"#,
+            r#"{"name":"orig"}"#,
+        );
+        let items = build_conflict_items(Some(&local), Some(&remote));
+        let keys: Vec<String> = items.iter().map(|item| item.key.clone()).collect();
+        assert!(keys.iter().any(|key| key == "db:d1:engineKey"), "{keys:?}");
+        assert!(keys.iter().any(|key| key == "db:d1:driver"), "{keys:?}");
+        for derived in ["engine", "dbTypeId", "endpoint"] {
+            for forbidden in [format!("db:d1:{derived}"), format!("db:d1:field:{derived}")] {
+                assert!(
+                    !keys.contains(&forbidden),
+                    "derived field {derived} must not be compared: {keys:?}"
+                );
+            }
+        }
+        assert_eq!(keys.len(), 2, "{keys:?}");
+
+        let choose = |engine_key: &str| -> Value {
+            let choices: HashMap<String, String> = [
+                ("db:d1:engineKey", engine_key),
+                ("db:d1:driver", engine_key),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+            let merged = merge_conflict_files(Some(&local), Some(&remote), &choices)
+                .unwrap()
+                .unwrap();
+            serde_json::from_slice::<Value>(&merged.state).unwrap()["entry"]["databases"][0].clone()
+        };
+        let remote_pick = choose("remote");
+        assert_eq!(remote_pick["engineKey"], "oracle");
+        assert_eq!(remote_pick["engine"], "Oracle");
+        assert_eq!(remote_pick["dbTypeId"], "oracle");
+        assert_eq!(remote_pick["endpoint"], "h1:3306");
+        let local_pick = choose("local");
+        assert_eq!(local_pick["engineKey"], "mysql");
+        assert_eq!(local_pick["engine"], "MySQL");
+        assert_eq!(local_pick["dbTypeId"], "mysql");
+    }
+
+    #[test]
+    fn inherit_override_fields_are_normalized_before_diff_and_merge() {
+        let model = r#"{
+          "name": "基线项目",
+          "entities": [
+            {
+              "id": "ent-orders",
+              "defKey": "orders",
+              "defName": "订单",
+              "fields": [
+                {"id": "f1", "defKey": "status", "defName": "状态", "type": "varchar", "len": "32"},
+                {"id": "f2", "defKey": "amount", "defName": "金额", "type": "decimal", "len": "10", "scale": "2"}
+              ]
+            }
+          ],
+          "viewGroups": [
+            {"defKey": "g1", "defName": "默认分组", "refEntities": ["ent-orders"]}
+          ]
+        }"#;
+        let local = files(
+            r#"{
+              "version": 1,
+              "entry": {
+                "id": "p-1", "fileName": "a.json", "importedAtMs": 1, "name": "n", "description": "",
+                "schema": {
+                  "tableOverrides": [
+                    {
+                      "originalKey": "orders",
+                      "key": "orders",
+                      "name": "订单",
+                      "groupId": "g1",
+                      "deletedFields": [],
+                      "fieldOverrides": [
+                        {
+                          "originalKey": "status", "key": "status", "name": "状态",
+                          "comment": "本地备注", "dataType": null, "length": null, "scale": null,
+                          "primaryKey": false, "notNull": false, "autoIncrement": false, "defaultValue": ""
+                        }
+                      ],
+                      "addedFields": []
+                    }
+                  ]
+                }
+              }
+            }"#,
+            model,
+        );
+        let remote = files(
+            r#"{
+              "version": 1,
+              "entry": {
+                "id": "p-1", "fileName": "a.json", "importedAtMs": 1, "name": "n", "description": "",
+                "schema": {
+                  "tableOverrides": [
+                    {
+                      "originalKey": "orders",
+                      "key": null,
+                      "name": null,
+                      "groupId": null,
+                      "deletedFields": [],
+                      "fieldOverrides": [
+                        {
+                          "originalKey": "status", "key": "", "name": "状态",
+                          "comment": "远端备注", "dataType": "varchar", "length": "32", "scale": "",
+                          "primaryKey": false, "notNull": false, "autoIncrement": false, "defaultValue": ""
+                        }
+                      ],
+                      "addedFields": []
+                    }
+                  ]
+                }
+              }
+            }"#,
+            model,
+        );
+        let items = build_conflict_items(Some(&local), Some(&remote));
+        let keys: Vec<String> = items.iter().map(|item| item.key.clone()).collect();
+        assert_eq!(
+            keys,
+            vec!["schema:tableOverrides:orders:fieldOverride:status:comment".to_string()],
+            "only the actually different field should conflict: {keys:?}"
+        );
+        let choices: HashMap<String, String> = [(
+            "schema:tableOverrides:orders:fieldOverride:status:comment",
+            "remote",
+        )]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let merged = merge_conflict_files(Some(&local), Some(&remote), &choices)
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&merged.state).unwrap();
+        let spec = &value["entry"]["schema"]["tableOverrides"][0];
+        assert_eq!(spec["key"], "orders");
+        assert_eq!(spec["name"], "订单");
+        assert_eq!(spec["groupId"], "g1");
+        let field = &spec["fieldOverrides"][0];
+        assert_eq!(field["key"], "status");
+        assert_eq!(field["comment"], "远端备注");
+        assert_eq!(field["dataType"], "varchar");
+        assert_eq!(field["length"], "32");
+        assert_eq!(field["scale"], "");
     }
 
     #[test]
