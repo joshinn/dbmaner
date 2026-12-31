@@ -25,7 +25,7 @@
   - 左侧树状目录：`数据库 → 业务分组 → 全部数据表`。
   - 支持按表名、中文名、字段名、字段类型搜索；匹配到字段时会在表名下显示「字段 · XXX」。
   - 支持折叠／展开单个分组、折叠／展开全部、折叠数据库根节点；移动端变为抽屉。
-  - **数据库信息编辑**：数据库概览右上角提供「编辑数据库信息」，可修改数据库名称、数据库引擎、主机地址、端口、数据库名和 JDBC 驱动。引擎下拉包含 MySQL、GBase 8s、Oracle、PostgreSQL、SQL Server、达梦 DM、GaussDB、KingbaseES、SQLite 和「逻辑模型（不绑定连接）」；切换引擎会自动填入常用 JDBC 驱动，并按新引擎重新映射数据域字段类型。选择「逻辑模型」会清空并禁用连接相关字段。
+  - **数据库信息编辑**：数据库概览右上角提供「编辑数据库信息」，可修改数据库名称、数据库引擎、主机地址、端口、数据库名和 JDBC 驱动。引擎下拉包含 MySQL、GBase 8s、Oracle、PostgreSQL、SQL Server、达梦 DM、GaussDB、KingbaseES、SQLite、IBM Db2、MaxCompute、Hive、Apache Doris 和「逻辑模型」；切换引擎会自动填入常用 JDBC 驱动，并按新引擎重新映射数据域字段类型。选择「逻辑模型」会清空并禁用连接相关字段。
   - **左侧树中新建分组 / 新建表 / 删除表**：树最上层数据库行右侧提供仅图标、无边框的「新建分组」按钮，可填写分组名称（必填、最长 80 个字符、同项目内不能重名）；每个分组行右侧提供编辑按钮，可修改分组名称；分组属于项目级结构并同步显示在该项目的所有数据库下；侧栏搜索框下方提供「新建表」按钮，可填写表名（必填）、显示名称（可选）和所属分组；每个表项右侧提供仅图标、无边框的删除按钮（悬停 / 当前表 / 触屏设备可见）。新表初始没有字段和索引。**数据表属于项目级结构**，增删会同步影响该项目的所有数据库；删除表时其字段、索引和关联关系一并移除，原始 JSON 文件保持不变。
   - **编辑表信息**：表详情页顶栏提供「编辑表」按钮，可修改表名、显示名称和所属分组；原始表和新建表都支持，重命名后关联关系中的表名 / 字段名会同步映射。
   - **字段增删改**：字段结构页签提供「新增字段」按钮，每行提供编辑 / 删除操作；可修改字段名、中文名称、数据类型、长度／精度、主键 / 非空 / 自增约束、默认值和备注。
@@ -38,7 +38,7 @@
 - **细节体验**：深链接、浏览器前进 / 后退、一键复制表名 / 字段名、Toast 提示、键盘快捷键（`/` 聚焦搜索、`Esc` 清除搜索或关闭抽屉、左右方向键切换页签）、404／加载失败重试页面。
 - **导入反馈**：多文件逐个导入并显示进度；导入结束后汇总新增项目、重复跳过和失败原因（如 JSON 格式错误、根节点不是对象）。
 - **持久化**：项目保存在本地项目库，重启后自动恢复。
-- **安全**：默认监听 `0.0.0.0`（允许局域网设备访问，可用 `--host 127.0.0.1` 限制为仅本机）；模型中的 JDBC 用户名和密码在解析后即被丢弃，不会出现在任何 API 响应或页面中。
+- **安全**：默认仅监听 `127.0.0.1`（仅本机可访问）；如需局域网访问需显式 `--host 0.0.0.0`，启动时会打印无鉴权风险提示。模型中的 JDBC 用户名和密码在解析后即被丢弃，不会出现在任何 API 响应、页面或导出 JSON 中；导出时会递归清除未知字段中的凭据类键名；原始模型文件在 Unix 上以 `0600` 权限保存。写接口校验 `Origin` 同源，导入接口要求 `Content-Type: application/json`，所有响应带 `Content-Security-Policy`、`X-Frame-Options: DENY` 与 `Referrer-Policy: no-referrer`。
 
 ## 快速开始
 
@@ -54,11 +54,11 @@ cargo build --release
 ./target/release/dbManer
 ```
 
-默认会在 `0.0.0.0:3860` 启动服务（局域网设备可访问），终端会同时打印本机地址与局域网地址，并自动打开默认浏览器访问项目库首页。如果 `3860` 已被占用，会自动换用一个空闲端口。终端按 `Ctrl+C` 停止服务。
+默认会在 `127.0.0.1:3860` 启动服务（仅本机可访问），终端会打印本机地址并自动打开默认浏览器访问项目库首页。如果 `3860` 已被占用，会自动换用一个空闲端口。终端按 `Ctrl+C` 停止服务。
 
 > 局域网访问时，若其他设备打不开，请检查本机防火墙是否放行 `dbManer.exe` 或对应端口（Windows 首次启动可能弹出「允许访问网络」提示，需勾选专用网络）。
 
-如需仅限本机访问，启动时加 `--host 127.0.0.1`。
+如需允许局域网内其他设备访问，启动时显式加 `--host 0.0.0.0`（服务本身无鉴权，请确认所在网络可信）。
 
 **首次启动时项目库为空**：点击页面右上角的「新建项目」手动创建空项目，或点击「导入 JSON」／空状态中的「选择 JSON 文件」，选择一个或多个由 **PDManer** 生成的 JSON 模型文件即可开始使用。示例文件 `tests/fixtures/sample.pdma.json` 仅用于单元测试，不会在运行时自动加载。
 
@@ -71,7 +71,7 @@ cargo build --release
 选项:
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
   --data <PATH>   启动时导入指定的 JSON 项目文件并保存到项目库（可选，可多次使用）
-  --host <ADDR>   指定监听地址（默认 0.0.0.0，允许局域网设备访问；设为 127.0.0.1 可仅限本机）
+  --host <ADDR>   指定监听地址（默认 127.0.0.1，仅本机可访问；设为 0.0.0.0 允许局域网访问）
   --port <PORT>   指定监听端口（默认 3860；默认端口被占用时自动改用空闲端口）
   --no-open       启动后不自动打开默认浏览器
   -h, --help      显示帮助
@@ -108,7 +108,10 @@ cargo build --release
 
 ```text
 <store>/
-├── index.json              # 项目索引：id、文件名、导入时间、显示名称、描述、数据库列表、表增删覆盖（按最新导入排序）
+├── .dbmaner.lock           # 跨进程单实例文件锁（进程退出自动释放）
+├── projects/
+│   └── <projectId>/
+│       └── state.json      # 单项目状态：文件名、导入时间、显示名称、描述、数据库列表、表增删覆盖
 └── models/
     ├── p-xxxxxxxx-0.json   # 导入时保存的原始 JSON 文件
     └── p-xxxxxxxx-1.json
@@ -119,10 +122,10 @@ cargo build --release
 - 上传前会先校验并解析 JSON；格式错误、根节点不是对象或文件为空会被拒绝，不影响已有项目。
 - 文件内容与已有项目完全相同时跳过重复导入（接口返回 `created: false`），不会创建重复项目。
 - 单个文件最大 **32 MB**。
-- 项目文件和索引通过「临时文件 + 重命名」方式写入；移除项目时同步更新索引并删除对应模型文件。
-- 编辑项目名称、描述、数据库信息或表结构只更新索引中的覆盖字段，不改写已保存的原始 JSON 文件；重启后仍以索引中的内容为准。原始 JSON 中的 `dbConn` 只在首次导入且索引尚未记录数据库列表时用于生成初始数据库列表。
-- 表结构覆盖保存在索引的 `schema` 字段中：`deletedTables` 记录被隐藏的原始表名，`addedTables` 记录在 dbManer 中新建的表及其字段，`tableOverrides` 记录对原始表的重命名 / 显示名称 / 分组 / 字段增删改，`addedGroups` 记录在 dbManer 中新建的分组，`groupOverrides` 记录重命名的原始分组，`deletedRelations` / `relationOverrides` 记录关联关系的删除与新增 / 编辑。新建或重命名的表名、字段名只允许字母、数字、下划线、连字符和 `$`，最长 64 个字符。
-- 启动时如果某些模型文件缺失或损坏，会跳过这些条目并在终端给出提示，其余项目照常加载。
+- 项目模型和状态文件通过「临时文件 + `fsync` + 重命名 + 目录 `fsync`」方式原子写入；移除项目时删除对应模型文件和状态分片。一个存储目录同一时间只允许一个 dbManer 进程打开，冲突时会在启动阶段报错退出。旧版全局 `index.json` 布局会在首次打开时自动迁移为 `projects/<id>/state.json`，原 `index.json` 重命名为 `index.json.migrated`。
+- 编辑项目名称、描述、数据库信息或表结构只更新该项目自己的 `state.json` 覆盖字段，不重写其他项目、也不改写已保存的原始 JSON 文件；重启后仍以状态文件中的内容为准。原始 JSON 中的 `dbConn` 只在首次导入且状态尚未记录数据库列表时用于生成初始数据库列表。
+- 表结构覆盖保存在项目状态的 `schema` 字段中：`deletedTables` 记录被隐藏的原始表名，`addedTables` 记录在 dbManer 中新建的表及其字段，`tableOverrides` 记录对原始表的重命名 / 显示名称 / 分组 / 字段增删改，`addedGroups` 记录在 dbManer 中新建的分组，`groupOverrides` 记录重命名的原始分组，`deletedRelations` / `relationOverrides` 记录关联关系的删除与新增 / 编辑。新建或重命名的表名、字段名只允许字母、数字、下划线、连字符和 `$`，最长 64 个字符。
+- 启动时如果某个项目的状态文件或模型文件缺失、损坏或版本不受支持，只会跳过该条目并在终端给出提示，其余项目照常加载。
 - 项目 ID 由时间戳和计数器生成（如 `p-1a2c09ce09e-0`），所有页面路由都带有项目 ID，因此不同项目中相同的数据库 ID／表名互不干扰。
 
 ## 数据解析规则
@@ -166,12 +169,15 @@ cargo build --release
 dbv/
 ├── Cargo.toml
 ├── Cargo.lock
+├── build.rs                   # 校验 web/dist 构建产物并注入 DBMANER_VERSION
 ├── README.md
 ├── src/
 │   ├── main.rs                # 命令行解析、项目存储初始化、启动、自动打开浏览器
-│   ├── model.rs               # 模型解析、引擎类型映射、分组与关系构建、项目摘要
-│   ├── store.rs               # 本地项目库：导入、持久化、去重、移除、索引读写
-│   └── server.rs              # Axum 路由、内嵌前端资源、JSON API
+│   ├── model.rs               # 模型解析、引擎目录与类型映射、分组与关系构建、项目摘要
+│   ├── model/export.rs        # 导出路径：覆盖合并、凭据字段清洗
+│   ├── store.rs               # 本地项目库：导入、持久化、去重、移除、分片状态与单实例锁
+│   ├── store/tests.rs         # 存储层与导出回环单元测试
+│   └── server.rs              # Axum 路由、内嵌前端资源、JSON API、安全中间件
 ├── tests/
 │   └── fixtures/
 │       └── sample.pdma.json   # 仅用于单元测试的样例模型
@@ -194,15 +200,16 @@ dbv/
 | `GET /`、`GET /projects/...` | 返回内嵌单页应用，支持前端路由刷新与深链接 |
 | `GET /assets/app.css`、`GET /assets/app.js` | 返回内嵌静态资源 |
 | `GET /api/health` | 健康检查与项目数量 |
+| `GET /api/meta` | 返回后端引擎目录（`engines`：`key`、`label`、`supportKey`、`defaultDriver`）与输入长度上限（`limits`）；前端启动时加载以保持与后端单一来源一致 |
 | `GET /api/projects` | 项目库列表：每个项目的摘要（按最新导入排序，不含完整表结构） |
 | `POST /api/projects` | 在项目库中新建空项目。请求体 `{ "name": "项目名", "description": "项目描述" }`（也兼容 `describe` 字段）；`name` 必填且最多 80 个字符，描述最多 300 个字符；成功返回 `201` 和 `{ project }`（新项目摘要，初始 0 个数据库、0 张表） |
-| `POST /api/projects/import?filename=<name>` | 导入 JSON 项目。请求体为文件原始内容；成功返回 `201` 和 `{ created, project }`，重复内容返回 `200`、`created: false`，校验失败返回 `400` 和 `{ error }` |
+| `POST /api/projects/import?filename=<name>` | 导入 JSON 项目。请求体为文件原始内容，`Content-Type` 必须为 `application/json`（否则 `415`）；若携带 `Origin` 必须与 `Host` 同源（否则 `403`）。成功返回 `201` 和 `{ created, project }`，重复内容返回 `200`、`created: false`，校验失败返回 `400`，存储失败返回 `500` |
 | `GET /api/projects/{id}` | 单个项目的完整结构：`{ project, databases }` |
 | `GET /api/projects/{id}/export` | 导出项目：返回与导入 JSON 同结构的完整模型文件（已合并项目 / 数据库 / 表 / 字段 / 分组等全部编辑，移除 JDBC 凭据），响应为 `application/json`，供前端按 `项目名_yyyyMMddHHmmss.json` 下载 |
 | `PATCH /api/projects/{id}` | 修改项目名称和／或描述。请求体 `{ "name": "新名称", "description": "新描述" }`；`name` 必填，`description` 可选（省略时保留原描述，空字符串表示清空）。自动去除首尾空白；空名称、名称超过 80 个字符或描述超过 300 个字符返回 `400`；成功返回 `{ project }`（更新后的项目摘要） |
 | `POST /api/projects/{id}/databases` | 新增数据库。请求体与编辑数据库信息一致：`{ "name": "...", "engineKey": "mysql", "host": "...", "port": 3306, "database": "...", "driver": "..." }`；省略 `engineKey` 时默认「逻辑模型」；成功返回 `201` 和完整项目数据 `{ project, databases }` |
 | `PATCH /api/projects/{id}/databases/{dbId}` | 编辑数据库名称（项目概览快捷操作）。请求体 `{ "name": "新名称" }`；其他字段（如 `engine`、`host`、`endpoint` 等）会被忽略。成功返回 `{ project, databases }` |
-| `PATCH /api/projects/{id}/databases/{dbId}/info` | 编辑完整数据库信息（数据库概览页）。请求体 `{ "name": "...", "engineKey": "mysql", "host": "...", "port": 3306, "database": "...", "driver": "..." }`；`engineKey` 支持 `mysql`、`gbase`、`oracle`、`postgresql`、`sqlserver`、`dm`、`gaussdb`、`kingbase`、`sqlite`、`generic`。字段类型按新引擎重新映射；`port` 可为数字、字符串或 `null`；`generic` 会清空连接信息。成功返回 `{ project, databases }` |
+| `PATCH /api/projects/{id}/databases/{dbId}/info` | 编辑完整数据库信息（数据库概览页）。请求体 `{ "name": "...", "engineKey": "mysql", "host": "...", "port": 3306, "database": "...", "driver": "..." }`；`engineKey` 支持 `mysql`、`gbase`、`oracle`、`postgresql`、`sqlserver`、`dm`、`gaussdb`、`kingbase`、`sqlite`、`db2`、`maxcompute`、`hive`、`doris`、`generic`。字段类型按新引擎重新映射；`port` 可为数字、字符串或 `null`；`generic` 会清空连接信息。成功返回 `{ project, databases }` |
 | `DELETE /api/projects/{id}/databases/{dbId}` | 从项目中删除数据库（保留项目数据表与原始 JSON），成功返回 `{ project, databases }` |
 | `POST /api/projects/{id}/groups` | 在项目结构中新建分组。请求体 `{ "name": "分组名称" }`；`name` 必填、最长 80 个字符且同项目内不能重名；成功返回 `201` 和 `{ project, databases }` |
 | `PATCH /api/projects/{id}/groups/{groupId}` | 修改分组名称。请求体 `{ "name": "新名称" }`；`name` 必填、最长 80 个字符且不能与其他分组重名；成功返回 `{ project, databases }` |
@@ -228,10 +235,22 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
-cd web && npm ci && npm run build
+cd web && npm ci && npm run build && npm test
 ```
 
-Rust 单元测试覆盖：模型解析与计数、引擎类型映射、关系解析、非对象 JSON 根节点拒绝、JDBC URL 解析、空集合／`null` 容错、凭据不序列化、项目库新建空项目／导入／持久化／去重／改名与描述编辑／数据库新增（完整连接信息）与增删改／完整数据库信息编辑（多引擎切换）／分组新建、重命名与持久化／表的增删改与持久化（含分组移动、字段增删改、数据域类型保留、重命名后的索引与关联关系映射、新建空表与同名重建）／关联关系增删改与重命名同步／项目导出与重新导入往返（含逻辑数据库、零数据库、空分组、自定义关联关系、凭据剔除）／移除／损坏索引恢复、命令行参数解析等。
+`cargo test` 同时运行 Rust 单元测试与 `src/server.rs` 中的 HTTP 集成测试（`tower::ServiceExt::oneshot`，覆盖 `/api/meta`、安全响应头、项目生命周期与导入接口的 Content-Type / Origin 校验）；`web/tests/` 下的 Node 单元测试覆盖路由拼接、字符计数与 `/api/meta` 应用逻辑。CI 工作流（`.github/workflows/ci.yml`）在 push / PR 时运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --locked`、前端构建与 `npm test`；发布工作流依赖该检查通过。
+
+Rust 测试覆盖：模型解析与计数、引擎类型映射、关系解析、非对象 JSON 根节点拒绝、JDBC URL 解析、空集合／`null` 容错、凭据不序列化、项目库新建空项目／导入／持久化／去重／改名与描述编辑／数据库新增（完整连接信息）与增删改／完整数据库信息编辑（多引擎切换与新增引擎往返）／分组新建、重命名与持久化／表的增删改与持久化（含分组移动、字段增删改、数据域类型保留、重命名后的索引与关联关系映射、新建空表与同名重建、表名大小写语义）／关联关系增删改与重命名同步／项目导出与重新导入往返（含逻辑数据库、零数据库、空分组、自定义关联关系、凭据与未知字段凭据清洗）／移除／分片损坏与隔离／旧版 `index.json` 自动迁移／单实例文件锁／锁中毒恢复／索引版本校验／命令行参数解析、HTTP 接口集成测试等。
+
+## GitHub 发布
+
+推送任意 Git tag 后，`.github/workflows/release.yml` 会自动构建前端和 Rust 可执行文件，并创建对应 tag 的 GitHub Release。Release 附件：
+
+- Linux x86_64 / ARM64：`dbManer-<tag>-linux-x86_64.tar.gz`、`dbManer-<tag>-linux-arm64.tar.gz`（压缩包内为无后缀 ELF 可执行文件 `dbManer`）
+- Windows x86_64 / ARM64：`dbManer-<tag>-windows-x86_64.exe`、`dbManer-<tag>-windows-arm64.exe`（直接下载的独立 `.exe`）
+- macOS x86_64 / ARM64：`dbManer-<tag>-macos-x86_64.dmg`、`dbManer-<tag>-macos-arm64.dmg`（DMG 内包含 `dbManer.app` 及 `Applications` 快捷方式，使用 `packaging/macos/Info.plist` 生成并做临时签名）
+
+工作流会把 tag 名称（去掉前缀 `v`）通过 `DBMANER_BUILD_VERSION` 注入 Rust 构建，`dbManer --version` 与 macOS `.app` 版本保持一致。
 
 ## 技术栈
 
