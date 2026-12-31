@@ -1516,7 +1516,7 @@ pub fn apply(store: &ProjectStore, request: &ApplyRequest) -> Result<ApplyResult
 }
 
 // ---------------------------------------------------------------------------
-// Conflict comparison & custom merge
+// Conflict comparison & custom merge (field-level granularity)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1552,18 +1552,55 @@ pub struct ConflictCompareResult {
     pub items: Vec<ConflictItem>,
 }
 
-/// (field name, identity field, selection-key prefix) for keyed collections.
-const KEYED_COLLECTIONS: [(&str, &str, &str); 6] = [
-    ("databases", "id", "db:"),
-    ("addedTables", "id", "schema:addedTables:"),
-    ("tableOverrides", "originalKey", "schema:tableOverrides:"),
-    ("addedGroups", "id", "schema:addedGroups:"),
-    ("groupOverrides", "id", "schema:groupOverrides:"),
-    ("relationOverrides", "id", "schema:relationOverrides:"),
+const ENTRY_SCALAR_FIELDS: [(&str, &str); 4] = [
+    ("name", "项目名称"),
+    ("description", "项目描述"),
+    ("fileName", "来源文件名"),
+    ("importedAtMs", "导入时间"),
 ];
-
-const PLAIN_SCHEMA_FIELDS: [&str; 2] = ["deletedTables", "deletedRelations"];
-const ENTRY_SCALAR_FIELDS: [&str; 4] = ["name", "description", "fileName", "importedAtMs"];
+const DB_FIELDS: [(&str, &str); 9] = [
+    ("name", "名称"),
+    ("engine", "引擎"),
+    ("engineKey", "引擎标识"),
+    ("driver", "驱动"),
+    ("host", "主机"),
+    ("port", "端口"),
+    ("database", "数据库名"),
+    ("endpoint", "连接地址"),
+    ("dbTypeId", "数据库类型 ID"),
+];
+const ADDED_TABLE_FIELDS: [(&str, &str); 4] = [
+    ("key", "表名"),
+    ("name", "显示名称"),
+    ("comment", "备注"),
+    ("groupId", "所属分组"),
+];
+const FIELD_PROP_FIELDS: [(&str, &str); 10] = [
+    ("key", "字段名"),
+    ("name", "中文名称"),
+    ("comment", "备注"),
+    ("dataType", "数据类型"),
+    ("length", "长度"),
+    ("scale", "精度"),
+    ("primaryKey", "主键"),
+    ("notNull", "非空"),
+    ("autoIncrement", "自增"),
+    ("defaultValue", "默认值"),
+];
+const TABLE_OVERRIDE_FIELDS: [(&str, &str); 3] = [
+    ("key", "重命名"),
+    ("name", "显示名称"),
+    ("groupId", "所属分组"),
+];
+const GROUP_FIELDS: [(&str, &str); 1] = [("name", "名称")];
+const RELATION_FIELDS: [(&str, &str); 6] = [
+    ("relation", "关联类型"),
+    ("diagram", "关系图"),
+    ("sourceTable", "源表"),
+    ("sourceField", "源字段"),
+    ("targetTable", "目标表"),
+    ("targetField", "目标字段"),
+];
 
 fn truncate_chars(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
@@ -1616,6 +1653,33 @@ fn element_id(value: &Value, id_field: &str) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
+fn union_ids(
+    local_arr: Option<&Vec<Value>>,
+    remote_arr: Option<&Vec<Value>>,
+    id_field: &str,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for arr in [local_arr, remote_arr].into_iter().flatten() {
+        for element in arr {
+            let id = element_id(element, id_field);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn find_element<'a>(arr: Option<&'a Vec<Value>>, id_field: &str, id: &str) -> Option<&'a Value> {
+    arr.and_then(|items| {
+        items
+            .iter()
+            .find(|element| element_id(element, id_field) == id)
+    })
+}
+
+// ---- Display summaries -----------------------------------------------------
+
 fn db_label(value: &Value) -> String {
     let name = field_str(value, "name");
     if !name.is_empty() {
@@ -1630,30 +1694,66 @@ fn db_label(value: &Value) -> String {
 
 fn db_summary(value: &Value) -> String {
     let mut parts = Vec::new();
+    for (field, label) in DB_FIELDS {
+        let text = value_text(value.get(field));
+        if text == "（空）" || text == "（无）" {
+            continue;
+        }
+        parts.push(format!("{label}：{text}"));
+    }
+    if parts.is_empty() {
+        value_text(Some(value))
+    } else {
+        parts.join("；")
+    }
+}
+
+fn added_field_display(value: &Value) -> String {
+    let key = field_str(value, "key");
+    if !key.is_empty() {
+        return key.to_string();
+    }
     let name = field_str(value, "name");
     if !name.is_empty() {
-        parts.push(format!("名称：{name}"));
+        return name.to_string();
     }
-    let engine = field_str(value, "engine");
-    if !engine.is_empty() {
-        parts.push(format!("引擎：{engine}"));
+    field_str(value, "id").to_string()
+}
+
+fn field_override_display(value: &Value) -> String {
+    let original = field_str(value, "originalKey");
+    if !original.is_empty() {
+        return original.to_string();
     }
-    let host = field_str(value, "host");
-    if !host.is_empty() {
-        let port = value
-            .get("port")
-            .and_then(Value::as_u64)
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
-        parts.push(format!("主机：{host}{port}"));
+    let key = field_str(value, "key");
+    if !key.is_empty() {
+        return key.to_string();
     }
-    let database = field_str(value, "database");
-    if !database.is_empty() {
-        parts.push(format!("数据库：{database}"));
+    "未命名字段".to_string()
+}
+
+fn field_prop_summary(value: &Value) -> String {
+    let mut parts = Vec::new();
+    let key = field_str(value, "key");
+    if !key.is_empty() {
+        parts.push(format!("字段名：{key}"));
     }
-    let driver = field_str(value, "driver");
-    if !driver.is_empty() {
-        parts.push(format!("驱动：{driver}"));
+    let name = field_str(value, "name");
+    if !name.is_empty() {
+        parts.push(format!("中文名称：{name}"));
+    }
+    let data_type = field_str(value, "dataType");
+    if !data_type.is_empty() {
+        parts.push(format!("类型：{data_type}"));
+    }
+    for (field, label) in [
+        ("primaryKey", "主键"),
+        ("notNull", "非空"),
+        ("autoIncrement", "自增"),
+    ] {
+        if value.get(field).and_then(Value::as_bool) == Some(true) {
+            parts.push(label.to_string());
+        }
     }
     if parts.is_empty() {
         value_text(Some(value))
@@ -1667,7 +1767,11 @@ fn added_table_name(value: &Value) -> String {
     if !key.is_empty() {
         return key.to_string();
     }
-    field_str(value, "name").to_string()
+    let name = field_str(value, "name");
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    field_str(value, "id").to_string()
 }
 
 fn added_table_summary(value: &Value) -> String {
@@ -1716,19 +1820,15 @@ fn table_override_summary(value: &Value) -> String {
             parts.push(format!("所属分组：{group}"));
         }
     }
-    if let Some(fields) = value.get("deletedFields").and_then(Value::as_array) {
-        if !fields.is_empty() {
-            parts.push(format!("删除字段：{} 个", fields.len()));
-        }
-    }
-    if let Some(fields) = value.get("fieldOverrides").and_then(Value::as_array) {
-        if !fields.is_empty() {
-            parts.push(format!("字段修改：{} 个", fields.len()));
-        }
-    }
-    if let Some(fields) = value.get("addedFields").and_then(Value::as_array) {
-        if !fields.is_empty() {
-            parts.push(format!("新增字段：{} 个", fields.len()));
+    for (field, label) in [
+        ("deletedFields", "删除字段"),
+        ("fieldOverrides", "字段修改"),
+        ("addedFields", "新增字段"),
+    ] {
+        if let Some(fields) = value.get(field).and_then(Value::as_array) {
+            if !fields.is_empty() {
+                parts.push(format!("{label}：{} 个", fields.len()));
+            }
         }
     }
     if parts.is_empty() {
@@ -1794,54 +1894,7 @@ fn relation_summary(value: &Value) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_keyed_items(
-    local_value: Option<&Value>,
-    remote_value: Option<&Value>,
-    id_field: &str,
-    prefix: &str,
-    group: &str,
-    label_prefix: &str,
-    name_fn: fn(&Value) -> String,
-    text_fn: fn(&Value) -> String,
-    items: &mut Vec<ConflictItem>,
-) {
-    let local_arr = local_value.and_then(Value::as_array);
-    let remote_arr = remote_value.and_then(Value::as_array);
-    let mut ids: Vec<String> = Vec::new();
-    for arr in [local_arr, remote_arr].into_iter().flatten() {
-        for element in arr {
-            let id = element_id(element, id_field);
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    for id in ids {
-        let local_element =
-            local_arr.and_then(|arr| arr.iter().find(|el| element_id(el, id_field) == id));
-        let remote_element =
-            remote_arr.and_then(|arr| arr.iter().find(|el| element_id(el, id_field) == id));
-        if local_element == remote_element {
-            continue;
-        }
-        let focus = local_element.or(remote_element);
-        let display_name = focus.map(name_fn).unwrap_or_default();
-        items.push(ConflictItem {
-            key: format!("{prefix}{id}"),
-            group: group.to_string(),
-            label: format!("{label_prefix}「{display_name}」"),
-            local_exists: local_element.is_some(),
-            remote_exists: remote_element.is_some(),
-            local_text: local_element
-                .map(text_fn)
-                .unwrap_or_else(|| "不存在".to_string()),
-            remote_text: remote_element
-                .map(text_fn)
-                .unwrap_or_else(|| "不存在".to_string()),
-        });
-    }
-}
+// ---- Item collectors -------------------------------------------------------
 
 fn collect_scalar_item(
     local_obj: Option<&Map<String, Value>>,
@@ -1866,6 +1919,474 @@ fn collect_scalar_item(
         local_text: value_text(local_value),
         remote_text: value_text(remote_value),
     });
+}
+
+fn collect_object_field_items(
+    local: Option<&Map<String, Value>>,
+    remote: Option<&Map<String, Value>>,
+    fields: &[(&'static str, &'static str)],
+    key_prefix: &str,
+    group: &str,
+    label_prefix: &str,
+    items: &mut Vec<ConflictItem>,
+) {
+    for (field, label) in fields {
+        let local_value = local.and_then(|obj| obj.get(*field));
+        let remote_value = remote.and_then(|obj| obj.get(*field));
+        if local_value == remote_value {
+            continue;
+        }
+        items.push(ConflictItem {
+            key: format!("{key_prefix}:{field}"),
+            group: group.to_string(),
+            label: format!("{label_prefix} · {label}"),
+            local_exists: local_value.is_some(),
+            remote_exists: remote_value.is_some(),
+            local_text: value_text(local_value),
+            remote_text: value_text(remote_value),
+        });
+    }
+}
+
+fn collect_unknown_object_fields(
+    local: Option<&Map<String, Value>>,
+    remote: Option<&Map<String, Value>>,
+    known: &[&str],
+    key_prefix: &str,
+    group: &str,
+    label_prefix: &str,
+    items: &mut Vec<ConflictItem>,
+) {
+    let mut keys: Vec<String> = Vec::new();
+    for key in local
+        .into_iter()
+        .flat_map(|obj| obj.keys())
+        .chain(remote.into_iter().flat_map(|obj| obj.keys()))
+    {
+        if !known.contains(&key.as_str()) && !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    for key in keys {
+        let local_value = local.and_then(|obj| obj.get(&key));
+        let remote_value = remote.and_then(|obj| obj.get(&key));
+        if local_value == remote_value {
+            continue;
+        }
+        items.push(ConflictItem {
+            key: format!("{key_prefix}:field:{key}"),
+            group: group.to_string(),
+            label: format!("{label_prefix} · {key}"),
+            local_exists: local_value.is_some(),
+            remote_exists: remote_value.is_some(),
+            local_text: value_text(local_value),
+            remote_text: value_text(remote_value),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_keyed_object_items(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    id_field: &str,
+    entity_prefix: &str,
+    group: &str,
+    label_prefix: &str,
+    name_fn: fn(&Value) -> String,
+    summary_fn: fn(&Value) -> String,
+    fields: &[(&'static str, &'static str)],
+    items: &mut Vec<ConflictItem>,
+) {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    for id in union_ids(local_arr, remote_arr, id_field) {
+        let local_element = find_element(local_arr, id_field, &id);
+        let remote_element = find_element(remote_arr, id_field, &id);
+        if local_element == remote_element {
+            continue;
+        }
+        let base_key = format!("{entity_prefix}{id}");
+        match (local_element, remote_element) {
+            (Some(local_el), Some(remote_el)) => {
+                let display = name_fn(local_el);
+                let label_base = format!("{label_prefix}「{display}」");
+                collect_object_field_items(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    fields,
+                    &base_key,
+                    group,
+                    &label_base,
+                    items,
+                );
+                let unknown_known: Vec<&str> = fields.iter().map(|(field, _)| *field).collect();
+                collect_unknown_object_fields(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    &unknown_known,
+                    &base_key,
+                    group,
+                    &label_base,
+                    items,
+                );
+            }
+            (Some(local_el), None) => {
+                let display = name_fn(local_el);
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: group.to_string(),
+                    label: format!("{label_prefix}「{display}」"),
+                    local_exists: true,
+                    remote_exists: false,
+                    local_text: format!("存在（{}）", summary_fn(local_el)),
+                    remote_text: "不存在".to_string(),
+                });
+            }
+            (None, Some(remote_el)) => {
+                let display = name_fn(remote_el);
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: group.to_string(),
+                    label: format!("{label_prefix}「{display}」"),
+                    local_exists: false,
+                    remote_exists: true,
+                    local_text: "不存在".to_string(),
+                    remote_text: format!("存在（{}）", summary_fn(remote_el)),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_nested_objects(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    id_field: &str,
+    parent_prefix: &str,
+    parent_label: &str,
+    token: &str,
+    entity_label: &str,
+    name_fn: fn(&Value) -> String,
+    summary_fn: fn(&Value) -> String,
+    fields: &[(&'static str, &'static str)],
+    items: &mut Vec<ConflictItem>,
+) {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let entity_label_text = if entity_label.is_empty() {
+        "字段".to_string()
+    } else {
+        entity_label.to_string()
+    };
+    for id in union_ids(local_arr, remote_arr, id_field) {
+        let local_element = find_element(local_arr, id_field, &id);
+        let remote_element = find_element(remote_arr, id_field, &id);
+        if local_element == remote_element {
+            continue;
+        }
+        let base_key = format!("{parent_prefix}:{token}:{id}");
+        match (local_element, remote_element) {
+            (Some(local_el), Some(remote_el)) => {
+                let display = name_fn(local_el);
+                let label_base = format!("{parent_label} · {entity_label_text}「{display}」");
+                collect_object_field_items(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    fields,
+                    &base_key,
+                    "字段",
+                    &label_base,
+                    items,
+                );
+                let unknown_known: Vec<&str> = fields.iter().map(|(field, _)| *field).collect();
+                collect_unknown_object_fields(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    &unknown_known,
+                    &base_key,
+                    "字段",
+                    &label_base,
+                    items,
+                );
+            }
+            (Some(local_el), None) => {
+                let display = name_fn(local_el);
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: "字段".to_string(),
+                    label: format!("{parent_label} · {entity_label_text}「{display}」"),
+                    local_exists: true,
+                    remote_exists: false,
+                    local_text: format!("存在（{}）", summary_fn(local_el)),
+                    remote_text: "不存在".to_string(),
+                });
+            }
+            (None, Some(remote_el)) => {
+                let display = name_fn(remote_el);
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: "字段".to_string(),
+                    label: format!("{parent_label} · {entity_label_text}「{display}」"),
+                    local_exists: false,
+                    remote_exists: true,
+                    local_text: "不存在".to_string(),
+                    remote_text: format!("存在（{}）", summary_fn(remote_el)),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+fn collect_membership_items(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    key_prefix: &str,
+    group: &str,
+    label_prefix: &str,
+    items: &mut Vec<ConflictItem>,
+) {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut keys: Vec<String> = Vec::new();
+    let mut add_key = |element: &Value| {
+        let key = element
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| serde_json::to_string(element).unwrap_or_default());
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+    for element in local_arr.into_iter().flatten() {
+        add_key(element);
+    }
+    for element in remote_arr.into_iter().flatten() {
+        add_key(element);
+    }
+    for key in keys {
+        let in_local = local_arr.is_some_and(|arr| {
+            arr.iter().any(|el| {
+                el.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| serde_json::to_string(el).unwrap_or_default())
+                    == key
+            })
+        });
+        let in_remote = remote_arr.is_some_and(|arr| {
+            arr.iter().any(|el| {
+                el.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| serde_json::to_string(el).unwrap_or_default())
+                    == key
+            })
+        });
+        if in_local == in_remote {
+            continue;
+        }
+        items.push(ConflictItem {
+            key: format!("{key_prefix}:{key}"),
+            group: group.to_string(),
+            label: format!("{label_prefix}「{key}」"),
+            local_exists: in_local,
+            remote_exists: in_remote,
+            local_text: if in_local {
+                "已删除".to_string()
+            } else {
+                "未删除（保留）".to_string()
+            },
+            remote_text: if in_remote {
+                "已删除".to_string()
+            } else {
+                "未删除（保留）".to_string()
+            },
+        });
+    }
+}
+
+fn collect_added_table_items(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    items: &mut Vec<ConflictItem>,
+) {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    for id in union_ids(local_arr, remote_arr, "id") {
+        let local_element = find_element(local_arr, "id", &id);
+        let remote_element = find_element(remote_arr, "id", &id);
+        if local_element == remote_element {
+            continue;
+        }
+        let base_key = format!("schema:addedTables:{id}");
+        match (local_element, remote_element) {
+            (Some(local_el), Some(remote_el)) => {
+                let display = added_table_name(local_el);
+                let label_base = format!("新增数据表「{display}」");
+                collect_object_field_items(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    &ADDED_TABLE_FIELDS,
+                    &base_key,
+                    "数据表",
+                    &label_base,
+                    items,
+                );
+                collect_nested_objects(
+                    local_el.get("fields"),
+                    remote_el.get("fields"),
+                    "id",
+                    &base_key,
+                    &label_base,
+                    "field",
+                    "字段",
+                    added_field_display,
+                    field_prop_summary,
+                    &FIELD_PROP_FIELDS,
+                    items,
+                );
+                let mut known: Vec<&str> =
+                    ADDED_TABLE_FIELDS.iter().map(|(field, _)| *field).collect();
+                known.push("fields");
+                collect_unknown_object_fields(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    &known,
+                    &base_key,
+                    "数据表",
+                    &label_base,
+                    items,
+                );
+            }
+            (Some(local_el), None) => {
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: "数据表".to_string(),
+                    label: format!("新增数据表「{}」", added_table_name(local_el)),
+                    local_exists: true,
+                    remote_exists: false,
+                    local_text: format!("存在（{}）", added_table_summary(local_el)),
+                    remote_text: "不存在".to_string(),
+                });
+            }
+            (None, Some(remote_el)) => {
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: "数据表".to_string(),
+                    label: format!("新增数据表「{}」", added_table_name(remote_el)),
+                    local_exists: false,
+                    remote_exists: true,
+                    local_text: "不存在".to_string(),
+                    remote_text: format!("存在（{}）", added_table_summary(remote_el)),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+fn collect_table_override_items(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    items: &mut Vec<ConflictItem>,
+) {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    for id in union_ids(local_arr, remote_arr, "originalKey") {
+        let local_element = find_element(local_arr, "originalKey", &id);
+        let remote_element = find_element(remote_arr, "originalKey", &id);
+        if local_element == remote_element {
+            continue;
+        }
+        let base_key = format!("schema:tableOverrides:{id}");
+        match (local_element, remote_element) {
+            (Some(local_el), Some(remote_el)) => {
+                let label_base = format!("数据表修改「{id}」");
+                collect_object_field_items(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    &TABLE_OVERRIDE_FIELDS,
+                    &base_key,
+                    "数据表",
+                    &label_base,
+                    items,
+                );
+                collect_membership_items(
+                    local_el.get("deletedFields"),
+                    remote_el.get("deletedFields"),
+                    &format!("{base_key}:deletedField"),
+                    "数据表",
+                    &format!("{label_base} · 删除字段"),
+                    items,
+                );
+                collect_nested_objects(
+                    local_el.get("fieldOverrides"),
+                    remote_el.get("fieldOverrides"),
+                    "originalKey",
+                    &base_key,
+                    &label_base,
+                    "fieldOverride",
+                    "字段修改",
+                    field_override_display,
+                    field_prop_summary,
+                    &FIELD_PROP_FIELDS,
+                    items,
+                );
+                collect_nested_objects(
+                    local_el.get("addedFields"),
+                    remote_el.get("addedFields"),
+                    "id",
+                    &base_key,
+                    &label_base,
+                    "addedField",
+                    "新增字段",
+                    added_field_display,
+                    field_prop_summary,
+                    &FIELD_PROP_FIELDS,
+                    items,
+                );
+                let mut known: Vec<&str> = TABLE_OVERRIDE_FIELDS
+                    .iter()
+                    .map(|(field, _)| *field)
+                    .collect();
+                known.extend(["deletedFields", "fieldOverrides", "addedFields"]);
+                collect_unknown_object_fields(
+                    local_el.as_object(),
+                    remote_el.as_object(),
+                    &known,
+                    &base_key,
+                    "数据表",
+                    &label_base,
+                    items,
+                );
+            }
+            (Some(local_el), None) => {
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: "数据表".to_string(),
+                    label: format!("数据表修改「{}」", table_override_name(local_el)),
+                    local_exists: true,
+                    remote_exists: false,
+                    local_text: format!("存在（{}）", table_override_summary(local_el)),
+                    remote_text: "不存在".to_string(),
+                });
+            }
+            (None, Some(remote_el)) => {
+                items.push(ConflictItem {
+                    key: base_key,
+                    group: "数据表".to_string(),
+                    label: format!("数据表修改「{}」", table_override_name(remote_el)),
+                    local_exists: false,
+                    remote_exists: true,
+                    local_text: "不存在".to_string(),
+                    remote_text: format!("存在（{}）", table_override_summary(remote_el)),
+                });
+            }
+            (None, None) => {}
+        }
+    }
 }
 
 fn whole_project_item(local: bool, remote: bool) -> ConflictItem {
@@ -1904,12 +2425,7 @@ fn build_conflict_items(
                 let local_entry = local_state.get("entry").and_then(Value::as_object);
                 let remote_entry = remote_state.get("entry").and_then(Value::as_object);
                 if let (Some(local_entry), Some(remote_entry)) = (local_entry, remote_entry) {
-                    for (field, label) in [
-                        ("name", "项目名称"),
-                        ("description", "项目描述"),
-                        ("fileName", "来源文件名"),
-                        ("importedAtMs", "导入时间"),
-                    ] {
+                    for (field, label) in ENTRY_SCALAR_FIELDS {
                         collect_scalar_item(
                             Some(local_entry),
                             Some(remote_entry),
@@ -1920,7 +2436,7 @@ fn build_conflict_items(
                             &mut items,
                         );
                     }
-                    collect_keyed_items(
+                    collect_keyed_object_items(
                         local_entry.get("databases"),
                         remote_entry.get("databases"),
                         "id",
@@ -1929,33 +2445,22 @@ fn build_conflict_items(
                         "数据库",
                         db_label,
                         db_summary,
+                        &DB_FIELDS,
                         &mut items,
                     );
                     let local_schema = local_entry.get("schema").and_then(Value::as_object);
                     let remote_schema = remote_entry.get("schema").and_then(Value::as_object);
-                    collect_keyed_items(
+                    collect_added_table_items(
                         local_schema.and_then(|obj| obj.get("addedTables")),
                         remote_schema.and_then(|obj| obj.get("addedTables")),
-                        "id",
-                        "schema:addedTables:",
-                        "数据表",
-                        "新增数据表",
-                        added_table_name,
-                        added_table_summary,
                         &mut items,
                     );
-                    collect_keyed_items(
+                    collect_table_override_items(
                         local_schema.and_then(|obj| obj.get("tableOverrides")),
                         remote_schema.and_then(|obj| obj.get("tableOverrides")),
-                        "originalKey",
-                        "schema:tableOverrides:",
-                        "数据表",
-                        "数据表修改",
-                        table_override_name,
-                        table_override_summary,
                         &mut items,
                     );
-                    collect_keyed_items(
+                    collect_keyed_object_items(
                         local_schema.and_then(|obj| obj.get("addedGroups")),
                         remote_schema.and_then(|obj| obj.get("addedGroups")),
                         "id",
@@ -1964,9 +2469,10 @@ fn build_conflict_items(
                         "新增分组",
                         group_name,
                         group_summary,
+                        &GROUP_FIELDS,
                         &mut items,
                     );
-                    collect_keyed_items(
+                    collect_keyed_object_items(
                         local_schema.and_then(|obj| obj.get("groupOverrides")),
                         remote_schema.and_then(|obj| obj.get("groupOverrides")),
                         "id",
@@ -1975,9 +2481,10 @@ fn build_conflict_items(
                         "分组修改",
                         group_name,
                         group_summary,
+                        &GROUP_FIELDS,
                         &mut items,
                     );
-                    collect_keyed_items(
+                    collect_keyed_object_items(
                         local_schema.and_then(|obj| obj.get("relationOverrides")),
                         remote_schema.and_then(|obj| obj.get("relationOverrides")),
                         "id",
@@ -1986,96 +2493,58 @@ fn build_conflict_items(
                         "关联关系",
                         relation_name,
                         relation_summary,
+                        &RELATION_FIELDS,
                         &mut items,
                     );
-                    for (field, label, group) in [
-                        ("deletedTables", "已删除的数据表", "数据表"),
-                        ("deletedRelations", "已删除的关联关系", "关联关系"),
-                    ] {
-                        let local_value = local_schema.and_then(|obj| obj.get(field));
-                        let remote_value = remote_schema.and_then(|obj| obj.get(field));
-                        let local_normalized = local_value
-                            .cloned()
-                            .unwrap_or_else(|| Value::Array(Vec::new()));
-                        let remote_normalized = remote_value
-                            .cloned()
-                            .unwrap_or_else(|| Value::Array(Vec::new()));
-                        if local_normalized == remote_normalized {
-                            continue;
-                        }
-                        let render = |value: &Value| -> String {
-                            let names: Vec<String> = value
-                                .as_array()
-                                .map(|arr| {
-                                    arr.iter().map(|entry| value_text(Some(entry))).collect()
-                                })
-                                .unwrap_or_default();
-                            if names.is_empty() {
-                                "（无）".to_string()
-                            } else {
-                                format!("{} 项：{}", names.len(), names.join("、"))
-                            }
-                        };
-                        items.push(ConflictItem {
-                            key: format!("schema:{field}"),
-                            group: group.to_string(),
-                            label: label.to_string(),
-                            local_exists: true,
-                            remote_exists: true,
-                            local_text: render(&local_normalized),
-                            remote_text: render(&remote_normalized),
-                        });
-                    }
-                    // Unknown keys inside entry / schema: show as generic JSON conflicts.
-                    let mut extra_entry_keys: Vec<String> = Vec::new();
-                    for key in local_entry.keys().chain(remote_entry.keys()) {
-                        if !ENTRY_SCALAR_FIELDS.contains(&key.as_str())
-                            && key != "databases"
-                            && key != "schema"
-                            && !extra_entry_keys.contains(key)
-                        {
-                            extra_entry_keys.push(key.clone());
-                        }
-                    }
-                    for key in extra_entry_keys {
-                        collect_scalar_item(
-                            Some(local_entry),
-                            Some(remote_entry),
-                            &key,
-                            format!("entry:{key}"),
-                            "其他",
-                            &key,
-                            &mut items,
-                        );
-                    }
-                    let mut extra_schema_keys: Vec<String> = Vec::new();
-                    for key in local_schema
-                        .into_iter()
-                        .flat_map(|obj| obj.keys())
-                        .chain(remote_schema.into_iter().flat_map(|obj| obj.keys()))
-                    {
-                        let known = KEYED_COLLECTIONS.iter().any(|(field, _, _)| field == key)
-                            || PLAIN_SCHEMA_FIELDS.contains(&key.as_str());
-                        if !known && !extra_schema_keys.contains(key) {
-                            extra_schema_keys.push(key.clone());
-                        }
-                    }
-                    for key in extra_schema_keys {
-                        let local_value = local_schema.and_then(|obj| obj.get(&key));
-                        let remote_value = remote_schema.and_then(|obj| obj.get(&key));
-                        if local_value == remote_value {
-                            continue;
-                        }
-                        items.push(ConflictItem {
-                            key: format!("schema:{key}"),
-                            group: "其他".to_string(),
-                            label: format!("表结构配置（{key}）"),
-                            local_exists: local_value.is_some(),
-                            remote_exists: remote_value.is_some(),
-                            local_text: value_text(local_value),
-                            remote_text: value_text(remote_value),
-                        });
-                    }
+                    collect_membership_items(
+                        local_schema.and_then(|obj| obj.get("deletedTables")),
+                        remote_schema.and_then(|obj| obj.get("deletedTables")),
+                        "schema:deletedTables",
+                        "数据表",
+                        "已删除的数据表",
+                        &mut items,
+                    );
+                    collect_membership_items(
+                        local_schema.and_then(|obj| obj.get("deletedRelations")),
+                        remote_schema.and_then(|obj| obj.get("deletedRelations")),
+                        "schema:deletedRelations",
+                        "关联关系",
+                        "已删除的关联关系",
+                        &mut items,
+                    );
+                    let mut entry_known: Vec<&str> = ENTRY_SCALAR_FIELDS
+                        .iter()
+                        .map(|(field, _)| *field)
+                        .collect();
+                    entry_known.extend(["databases", "schema"]);
+                    collect_unknown_object_fields(
+                        Some(local_entry),
+                        Some(remote_entry),
+                        &entry_known,
+                        "entry",
+                        "其他",
+                        "项目信息",
+                        &mut items,
+                    );
+                    let mut schema_known: Vec<&str> = vec![
+                        "deletedTables",
+                        "addedTables",
+                        "tableOverrides",
+                        "addedGroups",
+                        "groupOverrides",
+                        "deletedRelations",
+                        "relationOverrides",
+                    ];
+                    schema_known.sort_unstable();
+                    collect_unknown_object_fields(
+                        local_schema,
+                        remote_schema,
+                        &schema_known,
+                        "schema",
+                        "其他",
+                        "表结构配置",
+                        &mut items,
+                    );
                 } else {
                     items.push(whole_project_item(true, true));
                 }
@@ -2120,78 +2589,9 @@ pub fn compare_conflict(store: &ProjectStore, id: &str) -> Result<ConflictCompar
     })
 }
 
-fn merge_keyed_array(
-    local_value: Option<&Value>,
-    remote_value: Option<&Value>,
-    id_field: &str,
-    prefix: &str,
-    choices: &HashMap<String, String>,
-) -> Value {
-    let local_arr = local_value.and_then(Value::as_array);
-    let remote_arr = remote_value.and_then(Value::as_array);
-    let mut out: Vec<Value> = Vec::new();
-    let mut emitted: HashSet<String> = HashSet::new();
-    if let Some(arr) = local_arr {
-        for element in arr {
-            let id = element_id(element, id_field);
-            if emitted.contains(&id) {
-                continue;
-            }
-            let choice = choices
-                .get(&format!("{prefix}{id}"))
-                .map(String::as_str)
-                .unwrap_or("local");
-            if choice == "remote" {
-                if let Some(remote_element) =
-                    remote_arr.and_then(|arr| arr.iter().find(|el| element_id(el, id_field) == id))
-                {
-                    out.push(remote_element.clone());
-                    emitted.insert(id);
-                }
-            } else {
-                out.push(element.clone());
-                emitted.insert(id);
-            }
-        }
-    }
-    if let Some(arr) = remote_arr {
-        for element in arr {
-            let id = element_id(element, id_field);
-            if emitted.contains(&id) {
-                continue;
-            }
-            let choice = choices
-                .get(&format!("{prefix}{id}"))
-                .map(String::as_str)
-                .unwrap_or("local");
-            if choice == "remote" {
-                out.push(element.clone());
-                emitted.insert(id);
-            }
-        }
-    }
-    Value::Array(out)
-}
+// ---- Merge helpers ---------------------------------------------------------
 
-fn merge_keyed_object_field(
-    merged: &mut Map<String, Value>,
-    local: Option<&Map<String, Value>>,
-    remote: Option<&Map<String, Value>>,
-    field: &str,
-    id_field: &str,
-    prefix: &str,
-    choices: &HashMap<String, String>,
-) {
-    let local_value = local.and_then(|obj| obj.get(field));
-    let remote_value = remote.and_then(|obj| obj.get(field));
-    if local_value == remote_value {
-        return;
-    }
-    let merged_value = merge_keyed_array(local_value, remote_value, id_field, prefix, choices);
-    merged.insert(field.to_string(), merged_value);
-}
-
-fn merge_plain_field(
+fn apply_plain_choice(
     merged: &mut Map<String, Value>,
     local: Option<&Map<String, Value>>,
     remote: Option<&Map<String, Value>>,
@@ -2199,18 +2599,13 @@ fn merge_plain_field(
     key: &str,
     choices: &HashMap<String, String>,
 ) {
-    let local_value = local.and_then(|obj| obj.get(field));
-    let remote_value = remote.and_then(|obj| obj.get(field));
-    if local_value == remote_value {
-        return;
-    }
     let Some(choice) = choices.get(key).map(String::as_str) else {
         return;
     };
     let chosen = if choice == "remote" {
-        remote_value
+        remote.and_then(|obj| obj.get(field))
     } else {
-        local_value
+        local.and_then(|obj| obj.get(field))
     };
     match chosen {
         Some(value) => {
@@ -2220,6 +2615,398 @@ fn merge_plain_field(
             merged.remove(field);
         }
     }
+}
+
+fn apply_field_choices(
+    merged: &mut Map<String, Value>,
+    local: &Map<String, Value>,
+    remote: &Map<String, Value>,
+    fields: &[(&'static str, &'static str)],
+    key_prefix: &str,
+    choices: &HashMap<String, String>,
+) {
+    for (field, _) in fields {
+        apply_plain_choice(
+            merged,
+            Some(local),
+            Some(remote),
+            field,
+            &format!("{key_prefix}:{field}"),
+            choices,
+        );
+    }
+    let mut extra: Vec<String> = Vec::new();
+    for key in local.keys().chain(remote.keys()) {
+        if !fields.iter().any(|(field, _)| field == key) && !extra.contains(key) {
+            extra.push(key.clone());
+        }
+    }
+    for key in extra {
+        apply_plain_choice(
+            merged,
+            Some(local),
+            Some(remote),
+            &key,
+            &format!("{key_prefix}:field:{key}"),
+            choices,
+        );
+    }
+}
+
+fn merge_keyed_objects_simple(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    id_field: &str,
+    entity_prefix: &str,
+    fields: &[(&'static str, &'static str)],
+    choices: &HashMap<String, String>,
+) -> Value {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut out = Vec::new();
+    for id in union_ids(local_arr, remote_arr, id_field) {
+        let local_element = find_element(local_arr, id_field, &id);
+        let remote_element = find_element(remote_arr, id_field, &id);
+        let entity_key = format!("{entity_prefix}{id}");
+        if let (Some(local_el), Some(remote_el)) = (local_element, remote_element) {
+            if local_el == remote_el {
+                out.push(local_el.clone());
+                continue;
+            }
+            let mut merged = local_el.clone();
+            if let (Some(merged_obj), Some(local_obj), Some(remote_obj)) = (
+                merged.as_object_mut(),
+                local_el.as_object(),
+                remote_el.as_object(),
+            ) {
+                apply_field_choices(
+                    merged_obj,
+                    local_obj,
+                    remote_obj,
+                    fields,
+                    &entity_key,
+                    choices,
+                );
+            }
+            out.push(merged);
+        } else {
+            let choice = choices
+                .get(&entity_key)
+                .map(String::as_str)
+                .unwrap_or("local");
+            let chosen = if choice == "remote" {
+                remote_element
+            } else {
+                local_element
+            };
+            if let Some(element) = chosen {
+                out.push(element.clone());
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+fn merge_nested_objects(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    id_field: &str,
+    parent_prefix: &str,
+    token: &str,
+    fields: &[(&'static str, &'static str)],
+    choices: &HashMap<String, String>,
+) -> Value {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut out = Vec::new();
+    for id in union_ids(local_arr, remote_arr, id_field) {
+        let local_element = find_element(local_arr, id_field, &id);
+        let remote_element = find_element(remote_arr, id_field, &id);
+        let entity_key = format!("{parent_prefix}:{token}:{id}");
+        if let (Some(local_el), Some(remote_el)) = (local_element, remote_element) {
+            if local_el == remote_el {
+                out.push(local_el.clone());
+                continue;
+            }
+            let mut merged = local_el.clone();
+            if let (Some(merged_obj), Some(local_obj), Some(remote_obj)) = (
+                merged.as_object_mut(),
+                local_el.as_object(),
+                remote_el.as_object(),
+            ) {
+                apply_field_choices(
+                    merged_obj,
+                    local_obj,
+                    remote_obj,
+                    fields,
+                    &entity_key,
+                    choices,
+                );
+            }
+            out.push(merged);
+        } else {
+            let choice = choices
+                .get(&entity_key)
+                .map(String::as_str)
+                .unwrap_or("local");
+            let chosen = if choice == "remote" {
+                remote_element
+            } else {
+                local_element
+            };
+            if let Some(element) = chosen {
+                out.push(element.clone());
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+fn merge_membership_array(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    key_prefix: &str,
+    choices: &HashMap<String, String>,
+) -> Value {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut keys: Vec<String> = Vec::new();
+    let mut value_for: HashMap<String, Value> = HashMap::new();
+    for element in local_arr.into_iter().chain(remote_arr).flatten() {
+        let key = element
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| serde_json::to_string(element).unwrap_or_default());
+        if !keys.contains(&key) {
+            keys.push(key.clone());
+        }
+        value_for.entry(key).or_insert_with(|| element.clone());
+    }
+    let contains = |arr: Option<&Vec<Value>>, key: &str| -> bool {
+        arr.is_some_and(|items| {
+            items.iter().any(|el| {
+                el.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| serde_json::to_string(el).unwrap_or_default())
+                    == key
+            })
+        })
+    };
+    let mut out = Vec::new();
+    for key in keys {
+        let in_local = contains(local_arr, &key);
+        let in_remote = contains(remote_arr, &key);
+        let include = if in_local == in_remote {
+            in_local
+        } else {
+            let choice = choices
+                .get(&format!("{key_prefix}:{key}"))
+                .map(String::as_str)
+                .unwrap_or("local");
+            if choice == "remote" {
+                in_remote
+            } else {
+                in_local
+            }
+        };
+        if include {
+            if let Some(value) = value_for.get(&key) {
+                out.push(value.clone());
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+fn merge_added_tables(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    choices: &HashMap<String, String>,
+) -> Value {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut out = Vec::new();
+    for id in union_ids(local_arr, remote_arr, "id") {
+        let local_element = find_element(local_arr, "id", &id);
+        let remote_element = find_element(remote_arr, "id", &id);
+        let base_key = format!("schema:addedTables:{id}");
+        if let (Some(local_el), Some(remote_el)) = (local_element, remote_element) {
+            if local_el == remote_el {
+                out.push(local_el.clone());
+                continue;
+            }
+            let mut merged = local_el.clone();
+            if let (Some(merged_obj), Some(local_obj), Some(remote_obj)) = (
+                merged.as_object_mut(),
+                local_el.as_object(),
+                remote_el.as_object(),
+            ) {
+                apply_field_choices(
+                    merged_obj,
+                    local_obj,
+                    remote_obj,
+                    &ADDED_TABLE_FIELDS,
+                    &base_key,
+                    choices,
+                );
+                if local_el.get("fields").is_some() || remote_el.get("fields").is_some() {
+                    let fields = merge_nested_objects(
+                        local_el.get("fields"),
+                        remote_el.get("fields"),
+                        "id",
+                        &base_key,
+                        "field",
+                        &FIELD_PROP_FIELDS,
+                        choices,
+                    );
+                    merged_obj.insert("fields".to_string(), fields);
+                }
+                let mut known: Vec<&str> =
+                    ADDED_TABLE_FIELDS.iter().map(|(field, _)| *field).collect();
+                known.push("fields");
+                let mut extra: Vec<String> = Vec::new();
+                for key in local_obj.keys().chain(remote_obj.keys()) {
+                    if !known.contains(&key.as_str()) && !extra.contains(key) {
+                        extra.push(key.clone());
+                    }
+                }
+                for key in extra {
+                    apply_plain_choice(
+                        merged_obj,
+                        Some(local_obj),
+                        Some(remote_obj),
+                        &key,
+                        &format!("{base_key}:field:{key}"),
+                        choices,
+                    );
+                }
+            }
+            out.push(merged);
+        } else {
+            let choice = choices
+                .get(&base_key)
+                .map(String::as_str)
+                .unwrap_or("local");
+            let chosen = if choice == "remote" {
+                remote_element
+            } else {
+                local_element
+            };
+            if let Some(element) = chosen {
+                out.push(element.clone());
+            }
+        }
+    }
+    Value::Array(out)
+}
+
+fn merge_table_overrides(
+    local_value: Option<&Value>,
+    remote_value: Option<&Value>,
+    choices: &HashMap<String, String>,
+) -> Value {
+    let local_arr = local_value.and_then(Value::as_array);
+    let remote_arr = remote_value.and_then(Value::as_array);
+    let mut out = Vec::new();
+    for id in union_ids(local_arr, remote_arr, "originalKey") {
+        let local_element = find_element(local_arr, "originalKey", &id);
+        let remote_element = find_element(remote_arr, "originalKey", &id);
+        let base_key = format!("schema:tableOverrides:{id}");
+        if let (Some(local_el), Some(remote_el)) = (local_element, remote_element) {
+            if local_el == remote_el {
+                out.push(local_el.clone());
+                continue;
+            }
+            let mut merged = local_el.clone();
+            if let (Some(merged_obj), Some(local_obj), Some(remote_obj)) = (
+                merged.as_object_mut(),
+                local_el.as_object(),
+                remote_el.as_object(),
+            ) {
+                apply_field_choices(
+                    merged_obj,
+                    local_obj,
+                    remote_obj,
+                    &TABLE_OVERRIDE_FIELDS,
+                    &base_key,
+                    choices,
+                );
+                if local_el.get("deletedFields").is_some()
+                    || remote_el.get("deletedFields").is_some()
+                {
+                    let deleted = merge_membership_array(
+                        local_el.get("deletedFields"),
+                        remote_el.get("deletedFields"),
+                        &format!("{base_key}:deletedField"),
+                        choices,
+                    );
+                    merged_obj.insert("deletedFields".to_string(), deleted);
+                }
+                if local_el.get("fieldOverrides").is_some()
+                    || remote_el.get("fieldOverrides").is_some()
+                {
+                    let field_overrides = merge_nested_objects(
+                        local_el.get("fieldOverrides"),
+                        remote_el.get("fieldOverrides"),
+                        "originalKey",
+                        &base_key,
+                        "fieldOverride",
+                        &FIELD_PROP_FIELDS,
+                        choices,
+                    );
+                    merged_obj.insert("fieldOverrides".to_string(), field_overrides);
+                }
+                if local_el.get("addedFields").is_some() || remote_el.get("addedFields").is_some() {
+                    let added_fields = merge_nested_objects(
+                        local_el.get("addedFields"),
+                        remote_el.get("addedFields"),
+                        "id",
+                        &base_key,
+                        "addedField",
+                        &FIELD_PROP_FIELDS,
+                        choices,
+                    );
+                    merged_obj.insert("addedFields".to_string(), added_fields);
+                }
+                let mut known: Vec<&str> = TABLE_OVERRIDE_FIELDS
+                    .iter()
+                    .map(|(field, _)| *field)
+                    .collect();
+                known.extend(["deletedFields", "fieldOverrides", "addedFields"]);
+                let mut extra: Vec<String> = Vec::new();
+                for key in local_obj.keys().chain(remote_obj.keys()) {
+                    if !known.contains(&key.as_str()) && !extra.contains(key) {
+                        extra.push(key.clone());
+                    }
+                }
+                for key in extra {
+                    apply_plain_choice(
+                        merged_obj,
+                        Some(local_obj),
+                        Some(remote_obj),
+                        &key,
+                        &format!("{base_key}:field:{key}"),
+                        choices,
+                    );
+                }
+            }
+            out.push(merged);
+        } else {
+            let choice = choices
+                .get(&base_key)
+                .map(String::as_str)
+                .unwrap_or("local");
+            let chosen = if choice == "remote" {
+                remote_element
+            } else {
+                local_element
+            };
+            if let Some(element) = chosen {
+                out.push(element.clone());
+            }
+        }
+    }
+    Value::Array(out)
 }
 
 fn merge_state_values(
@@ -2243,56 +3030,47 @@ fn merge_state_values(
         return;
     };
 
-    for field in ENTRY_SCALAR_FIELDS {
-        let key = format!("state:{field}");
-        let Some(choice) = choices.get(&key).map(String::as_str) else {
-            continue;
-        };
-        let chosen = if choice == "remote" {
-            remote_entry.get(field)
-        } else {
-            local_entry.get(field)
-        };
-        match chosen {
-            Some(value) => {
-                merged_entry.insert(field.to_string(), value.clone());
-            }
-            None => {
-                merged_entry.remove(field);
-            }
-        }
+    for (field, _) in ENTRY_SCALAR_FIELDS {
+        apply_plain_choice(
+            merged_entry,
+            Some(local_entry),
+            Some(remote_entry),
+            field,
+            &format!("state:{field}"),
+            choices,
+        );
     }
-    for (field, id_field, prefix) in KEYED_COLLECTIONS {
-        if field == "databases" {
-            merge_keyed_object_field(
-                merged_entry,
-                Some(local_entry),
-                Some(remote_entry),
-                field,
-                id_field,
-                prefix,
-                choices,
-            );
-        }
+    if local_entry.get("databases") != remote_entry.get("databases")
+        && (local_entry.get("databases").is_some() || remote_entry.get("databases").is_some())
+    {
+        let databases = merge_keyed_objects_simple(
+            local_entry.get("databases"),
+            remote_entry.get("databases"),
+            "id",
+            "db:",
+            &DB_FIELDS,
+            choices,
+        );
+        merged_entry.insert("databases".to_string(), databases);
     }
-    // Unknown entry keys (checked first so schema object below is replaced as a whole).
+    let mut entry_known: Vec<&str> = ENTRY_SCALAR_FIELDS
+        .iter()
+        .map(|(field, _)| *field)
+        .collect();
+    entry_known.extend(["databases", "schema"]);
     let mut extra_entry_keys: Vec<String> = Vec::new();
     for key in local_entry.keys().chain(remote_entry.keys()) {
-        if !ENTRY_SCALAR_FIELDS.contains(&key.as_str())
-            && key != "databases"
-            && key != "schema"
-            && !extra_entry_keys.contains(key)
-        {
+        if !entry_known.contains(&key.as_str()) && !extra_entry_keys.contains(key) {
             extra_entry_keys.push(key.clone());
         }
     }
     for key in extra_entry_keys {
-        merge_plain_field(
+        apply_plain_choice(
             merged_entry,
             Some(local_entry),
             Some(remote_entry),
             &key,
-            &format!("entry:{key}"),
+            &format!("entry:field:{key}"),
             choices,
         );
     }
@@ -2300,48 +3078,120 @@ fn merge_state_values(
     let local_schema = local_entry.get("schema").and_then(Value::as_object);
     let remote_schema = remote_entry.get("schema").and_then(Value::as_object);
     let mut merged_schema = local_schema.cloned().unwrap_or_default();
-    for (field, id_field, prefix) in KEYED_COLLECTIONS {
-        if field != "databases" {
-            merge_keyed_object_field(
-                &mut merged_schema,
-                local_schema,
-                remote_schema,
-                field,
-                id_field,
+    if local_schema.and_then(|obj| obj.get("addedTables"))
+        != remote_schema.and_then(|obj| obj.get("addedTables"))
+        && (local_schema
+            .and_then(|obj| obj.get("addedTables"))
+            .is_some()
+            || remote_schema
+                .and_then(|obj| obj.get("addedTables"))
+                .is_some())
+    {
+        let value = merge_added_tables(
+            local_schema.and_then(|obj| obj.get("addedTables")),
+            remote_schema.and_then(|obj| obj.get("addedTables")),
+            choices,
+        );
+        merged_schema.insert("addedTables".to_string(), value);
+    }
+    if local_schema.and_then(|obj| obj.get("tableOverrides"))
+        != remote_schema.and_then(|obj| obj.get("tableOverrides"))
+        && (local_schema
+            .and_then(|obj| obj.get("tableOverrides"))
+            .is_some()
+            || remote_schema
+                .and_then(|obj| obj.get("tableOverrides"))
+                .is_some())
+    {
+        let value = merge_table_overrides(
+            local_schema.and_then(|obj| obj.get("tableOverrides")),
+            remote_schema.and_then(|obj| obj.get("tableOverrides")),
+            choices,
+        );
+        merged_schema.insert("tableOverrides".to_string(), value);
+    }
+    for (field, prefix) in [
+        ("addedGroups", "schema:addedGroups:"),
+        ("groupOverrides", "schema:groupOverrides:"),
+    ] {
+        if local_schema.and_then(|obj| obj.get(field))
+            != remote_schema.and_then(|obj| obj.get(field))
+            && (local_schema.and_then(|obj| obj.get(field)).is_some()
+                || remote_schema.and_then(|obj| obj.get(field)).is_some())
+        {
+            let value = merge_keyed_objects_simple(
+                local_schema.and_then(|obj| obj.get(field)),
+                remote_schema.and_then(|obj| obj.get(field)),
+                "id",
+                prefix,
+                &GROUP_FIELDS,
+                choices,
+            );
+            merged_schema.insert(field.to_string(), value);
+        }
+    }
+    if local_schema.and_then(|obj| obj.get("relationOverrides"))
+        != remote_schema.and_then(|obj| obj.get("relationOverrides"))
+        && (local_schema
+            .and_then(|obj| obj.get("relationOverrides"))
+            .is_some()
+            || remote_schema
+                .and_then(|obj| obj.get("relationOverrides"))
+                .is_some())
+    {
+        let value = merge_keyed_objects_simple(
+            local_schema.and_then(|obj| obj.get("relationOverrides")),
+            remote_schema.and_then(|obj| obj.get("relationOverrides")),
+            "id",
+            "schema:relationOverrides:",
+            &RELATION_FIELDS,
+            choices,
+        );
+        merged_schema.insert("relationOverrides".to_string(), value);
+    }
+    for (field, prefix) in [
+        ("deletedTables", "schema:deletedTables"),
+        ("deletedRelations", "schema:deletedRelations"),
+    ] {
+        if local_schema.and_then(|obj| obj.get(field))
+            != remote_schema.and_then(|obj| obj.get(field))
+        {
+            let value = merge_membership_array(
+                local_schema.and_then(|obj| obj.get(field)),
+                remote_schema.and_then(|obj| obj.get(field)),
                 prefix,
                 choices,
             );
+            merged_schema.insert(field.to_string(), value);
         }
     }
-    for field in PLAIN_SCHEMA_FIELDS {
-        merge_plain_field(
-            &mut merged_schema,
-            local_schema,
-            remote_schema,
-            field,
-            &format!("schema:{field}"),
-            choices,
-        );
-    }
+    let mut schema_known: Vec<&str> = vec![
+        "deletedTables",
+        "addedTables",
+        "tableOverrides",
+        "addedGroups",
+        "groupOverrides",
+        "deletedRelations",
+        "relationOverrides",
+    ];
+    schema_known.sort_unstable();
     let mut extra_schema_keys: Vec<String> = Vec::new();
     for key in local_schema
         .into_iter()
         .flat_map(|obj| obj.keys())
         .chain(remote_schema.into_iter().flat_map(|obj| obj.keys()))
     {
-        let known = KEYED_COLLECTIONS.iter().any(|(field, _, _)| field == key)
-            || PLAIN_SCHEMA_FIELDS.contains(&key.as_str());
-        if !known && !extra_schema_keys.contains(key) {
+        if !schema_known.contains(&key.as_str()) && !extra_schema_keys.contains(key) {
             extra_schema_keys.push(key.clone());
         }
     }
     for key in extra_schema_keys {
-        merge_plain_field(
+        apply_plain_choice(
             &mut merged_schema,
             local_schema,
             remote_schema,
             &key,
-            &format!("schema:{key}"),
+            &format!("schema:field:{key}"),
             choices,
         );
     }
@@ -2699,27 +3549,129 @@ mod tests {
 
     #[test]
     fn custom_merge_applies_per_item_choices() {
-        let local = files(
-            r#"{"version":1,"entry":{"id":"p-1","fileName":"a.json","importedAtMs":1,"name":"本地名称","description":"本地描述","databases":[{"id":"d1","name":"本地库","engine":"MySQL","engineKey":"mysql","driver":"","host":"h1","port":3306,"database":"db","endpoint":"","dbTypeId":""}],"schema":{"addedTables":[{"id":"t1","key":"local_table","name":"本地表","comment":"","groupId":"","fields":[]}]}}}"#,
-            r#"{"name":"orig"}"#,
-        );
-        let remote = files(
-            r#"{"version":1,"entry":{"id":"p-1","fileName":"a.json","importedAtMs":1,"name":"远端名称","description":"原始描述","databases":[{"id":"d1","name":"远端库","engine":"MySQL","engineKey":"mysql","driver":"","host":"h2","port":3306,"database":"db","endpoint":"","dbTypeId":""}],"schema":{"addedTables":[{"id":"t2","key":"remote_table","name":"远端表","comment":"","groupId":"","fields":[]}]}}}"#,
-            r#"{"name":"orig"}"#,
-        );
+        let local_state = r#"{
+          "version": 1,
+          "entry": {
+            "id": "p-1",
+            "fileName": "a.json",
+            "importedAtMs": 1,
+            "name": "本地名称",
+            "description": "本地描述",
+            "databases": [
+              {"id": "d1", "name": "本地库", "engine": "MySQL", "engineKey": "mysql", "driver": "", "host": "h1", "port": 3306, "database": "db", "endpoint": "", "dbTypeId": ""}
+            ],
+            "schema": {
+              "deletedTables": ["legacy_a"],
+              "addedTables": [
+                {"id": "t1", "key": "users", "name": "本地用户", "comment": "", "groupId": "g1", "fields": [
+                  {"id": "f1", "key": "id", "name": "标识", "comment": "", "dataType": "bigint", "length": "", "scale": "", "primaryKey": true, "notNull": true, "autoIncrement": false, "defaultValue": ""}
+                ]}
+              ],
+              "tableOverrides": [
+                {"originalKey": "orders", "key": "orders", "name": "本地订单", "groupId": "g1", "deletedFields": ["f_old"], "fieldOverrides": [
+                  {"originalKey": "status", "key": "status", "name": "状态", "comment": "本地备注", "dataType": null, "length": null, "scale": null, "primaryKey": false, "notNull": false, "autoIncrement": false, "defaultValue": ""}
+                ], "addedFields": []}
+              ],
+              "addedGroups": [{"id": "g1", "name": "本地分组"}],
+              "groupOverrides": [],
+              "deletedRelations": [],
+              "relationOverrides": [
+                {"id": "r1", "relation": "1:n", "diagram": "默认关系图", "sourceTable": "orders", "sourceField": "local_src", "targetTable": "users", "targetField": "id"}
+              ]
+            }
+          }
+        }"#;
+        let remote_state = r#"{
+          "version": 1,
+          "entry": {
+            "id": "p-1",
+            "fileName": "a.json",
+            "importedAtMs": 1,
+            "name": "远端名称",
+            "description": "原始描述",
+            "databases": [
+              {"id": "d1", "name": "远端库", "engine": "MySQL", "engineKey": "mysql", "driver": "", "host": "h2", "port": 3306, "database": "db", "endpoint": "", "dbTypeId": ""}
+            ],
+            "schema": {
+              "deletedTables": [],
+              "addedTables": [
+                {"id": "t1", "key": "users", "name": "远端用户", "comment": "", "groupId": "g1", "fields": [
+                  {"id": "f1", "key": "id", "name": "标识", "comment": "远端字段备注", "dataType": "bigint", "length": "", "scale": "", "primaryKey": true, "notNull": true, "autoIncrement": false, "defaultValue": ""},
+                  {"id": "f2", "key": "email", "name": "邮箱", "comment": "", "dataType": "varchar", "length": "128", "scale": "", "primaryKey": false, "notNull": false, "autoIncrement": false, "defaultValue": ""}
+                ]}
+              ],
+              "tableOverrides": [
+                {"originalKey": "orders", "key": "orders", "name": "远端订单", "groupId": "g1", "deletedFields": [], "fieldOverrides": [
+                  {"originalKey": "status", "key": "status", "name": "状态", "comment": "远端备注", "dataType": null, "length": null, "scale": null, "primaryKey": false, "notNull": false, "autoIncrement": false, "defaultValue": ""}
+                ], "addedFields": []}
+              ],
+              "addedGroups": [{"id": "g1", "name": "远端分组"}],
+              "groupOverrides": [],
+              "deletedRelations": [],
+              "relationOverrides": [
+                {"id": "r1", "relation": "1:n", "diagram": "默认关系图", "sourceTable": "orders", "sourceField": "remote_src", "targetTable": "users", "targetField": "id"}
+              ]
+            }
+          }
+        }"#;
+        let local = files(local_state, r#"{"name":"orig"}"#);
+        let remote = files(remote_state, r#"{"name":"orig"}"#);
         let items = build_conflict_items(Some(&local), Some(&remote));
-        let keys: Vec<&str> = items.iter().map(|item| item.key.as_str()).collect();
-        assert!(keys.contains(&"state:name"));
-        assert!(keys.contains(&"state:description"));
-        assert!(keys.contains(&"db:d1"));
-        assert!(keys.contains(&"schema:addedTables:t1"));
-        assert!(keys.contains(&"schema:addedTables:t2"));
+        let keys: Vec<String> = items.iter().map(|item| item.key.clone()).collect();
+        for expected in [
+            "state:name",
+            "state:description",
+            "db:d1:name",
+            "db:d1:host",
+            "schema:addedTables:t1:name",
+            "schema:addedTables:t1:field:f1:comment",
+            "schema:addedTables:t1:field:f2",
+            "schema:tableOverrides:orders:name",
+            "schema:tableOverrides:orders:deletedField:f_old",
+            "schema:tableOverrides:orders:fieldOverride:status:comment",
+            "schema:addedGroups:g1:name",
+            "schema:relationOverrides:r1:sourceField",
+            "schema:deletedTables:legacy_a",
+        ] {
+            assert!(
+                keys.iter().any(|key| key == expected),
+                "missing key {expected} in {keys:?}"
+            );
+        }
+        for coarse in [
+            "db:d1",
+            "schema:addedTables:t1",
+            "schema:tableOverrides:orders",
+            "schema:addedGroups:g1",
+            "schema:relationOverrides:r1",
+            "schema:deletedTables",
+        ] {
+            assert!(
+                !keys.iter().any(|key| key == coarse),
+                "unexpected coarse key {coarse}"
+            );
+        }
+        assert!(
+            !keys.iter().any(|key| key == "db:d1:port"),
+            "identical db field should not conflict"
+        );
         let choices: HashMap<String, String> = [
             ("state:name", "remote"),
             ("state:description", "local"),
-            ("db:d1", "remote"),
-            ("schema:addedTables:t1", "local"),
-            ("schema:addedTables:t2", "remote"),
+            ("db:d1:name", "remote"),
+            ("db:d1:host", "local"),
+            ("schema:addedTables:t1:name", "local"),
+            ("schema:addedTables:t1:field:f1:comment", "remote"),
+            ("schema:addedTables:t1:field:f2", "remote"),
+            ("schema:tableOverrides:orders:name", "remote"),
+            ("schema:tableOverrides:orders:deletedField:f_old", "local"),
+            (
+                "schema:tableOverrides:orders:fieldOverride:status:comment",
+                "remote",
+            ),
+            ("schema:addedGroups:g1:name", "remote"),
+            ("schema:relationOverrides:r1:sourceField", "remote"),
+            ("schema:deletedTables:legacy_a", "local"),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -2728,13 +3680,31 @@ mod tests {
             .unwrap()
             .unwrap();
         let value: Value = serde_json::from_slice(&merged.state).unwrap();
-        assert_eq!(value["entry"]["name"], "远端名称");
-        assert_eq!(value["entry"]["description"], "本地描述");
-        assert_eq!(value["entry"]["databases"][0]["name"], "远端库");
-        let tables = value["entry"]["schema"]["addedTables"].as_array().unwrap();
-        assert_eq!(tables.len(), 2);
-        assert_eq!(tables[0]["id"], "t1");
-        assert_eq!(tables[1]["id"], "t2");
+        let entry = &value["entry"];
+        assert_eq!(entry["name"], "远端名称");
+        assert_eq!(entry["description"], "本地描述");
+        assert_eq!(entry["databases"][0]["name"], "远端库");
+        assert_eq!(entry["databases"][0]["host"], "h1");
+        assert_eq!(entry["databases"][0]["port"], 3306);
+        let table = &entry["schema"]["addedTables"][0];
+        assert_eq!(table["name"], "本地用户");
+        let table_fields = table["fields"].as_array().unwrap();
+        assert_eq!(table_fields.len(), 2);
+        assert_eq!(table_fields[0]["comment"], "远端字段备注");
+        assert_eq!(table_fields[1]["id"], "f2");
+        let override_item = &entry["schema"]["tableOverrides"][0];
+        assert_eq!(override_item["name"], "远端订单");
+        assert_eq!(override_item["deletedFields"], serde_json::json!(["f_old"]));
+        assert_eq!(override_item["fieldOverrides"][0]["comment"], "远端备注");
+        assert_eq!(entry["schema"]["addedGroups"][0]["name"], "远端分组");
+        assert_eq!(
+            entry["schema"]["relationOverrides"][0]["sourceField"],
+            "remote_src"
+        );
+        assert_eq!(
+            entry["schema"]["deletedTables"],
+            serde_json::json!(["legacy_a"])
+        );
         assert_eq!(
             String::from_utf8(merged.model).unwrap(),
             r#"{"name":"orig"}"#
