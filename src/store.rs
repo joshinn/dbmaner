@@ -459,7 +459,8 @@ impl ProjectStore {
         let clean_name = normalize_project_name(name).map_err(ProjectEditError::Invalid)?;
         let clean_description =
             normalize_project_description(description).map_err(ProjectEditError::Invalid)?;
-        let file_name = sanitize_filename(&format!("{clean_name}.json"));
+        // New projects have no source JSON file; the card hides the file name.
+        let file_name = String::new();
         let source = serde_json::to_string_pretty(&serde_json::json!({
             "name": clean_name,
             "describe": clean_description,
@@ -474,7 +475,8 @@ impl ProjectStore {
             "diagrams": []
         }))
         .map_err(|err| ProjectEditError::Storage(format!("无法生成项目模型：{err}")))?;
-        let model = build_model(&source, &file_name).map_err(ProjectEditError::Invalid)?;
+        let mut model = build_model(&source, &file_name).map_err(ProjectEditError::Invalid)?;
+        model.project.source_file = String::new();
         let _mutation = self.lock_mutations().map_err(ProjectEditError::Storage)?;
         self.persist_new_project(file_name, source, model)
     }
@@ -2085,6 +2087,7 @@ fn rebuild_project_with_schema(
     // description.
     model.project.name = current.model.project.name.clone();
     model.project.description = current.model.project.description.clone();
+    model.project.source_file = current.model.project.source_file.clone();
     model.assign_identity(&current.id, current.imported_at_ms);
     Ok(ProjectView {
         id: current.id.clone(),
@@ -2209,7 +2212,12 @@ fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<Proje
             return None;
         }
     };
-    let file_name = sanitize_filename(&entry.file_name);
+    let file_name = if entry.file_name.trim().is_empty() || is_generated_placeholder_source(&source)
+    {
+        String::new()
+    } else {
+        sanitize_filename(&entry.file_name)
+    };
     let mut model = match build_model_with_overrides(
         &source,
         &file_name,
@@ -2225,6 +2233,7 @@ fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<Proje
             return None;
         }
     };
+    model.project.source_file = file_name.clone();
     if let Some(saved_name) = entry.name.as_deref() {
         if let Ok(valid_name) = normalize_project_name(saved_name) {
             model.project.name = valid_name;
@@ -2483,6 +2492,75 @@ fn normalize_project_description(raw: &str) -> Result<String, String> {
 }
 
 /// File names are only used for display; never turn them into storage paths.
+/// New projects are stored with the placeholder JSON produced by
+/// `create_project` (all collections empty and no extra keys).  Such projects
+/// have no source JSON file, even when older state files still recorded a
+/// synthetic `"<name>.json"` file name.
+fn is_generated_placeholder_source(source: &str) -> bool {
+    let Ok(value) =
+        serde_json::from_str::<serde_json::Value>(source.trim_start_matches('\u{feff}'))
+    else {
+        return false;
+    };
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    const EXPECTED_KEYS: [&str; 11] = [
+        "dataTypeMapping",
+        "dbConn",
+        "dbConns",
+        "describe",
+        "diagrams",
+        "domains",
+        "entities",
+        "name",
+        "profile",
+        "version",
+        "viewGroups",
+    ];
+    if obj.len() != EXPECTED_KEYS.len() || EXPECTED_KEYS.iter().any(|key| !obj.contains_key(*key)) {
+        return false;
+    }
+    let empty_array = |key: &str| {
+        obj.get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+    };
+    if ![
+        "dbConn",
+        "dbConns",
+        "diagrams",
+        "domains",
+        "entities",
+        "viewGroups",
+    ]
+    .iter()
+    .all(|key| empty_array(key))
+    {
+        return false;
+    }
+    let empty_nested = |outer: &str, inner: &str| {
+        obj.get(outer)
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|nested| {
+                nested.len() == 1
+                    && nested
+                        .get(inner)
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(Vec::is_empty)
+            })
+    };
+    if !empty_nested("dataTypeMapping", "mappings") || !empty_nested("profile", "dataTypeSupports")
+    {
+        return false;
+    }
+    obj.get("name").is_some_and(serde_json::Value::is_string)
+        && obj
+            .get("describe")
+            .is_some_and(serde_json::Value::is_string)
+        && obj.get("version").is_some_and(serde_json::Value::is_string)
+}
+
 fn sanitize_filename(raw: &str) -> String {
     let base = raw
         .rsplit(['/', '\\'])

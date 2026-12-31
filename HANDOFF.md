@@ -16,7 +16,7 @@
 ## 2. 技术约束
 
 - Rust 2021；依赖仅 `axum 0.8`、`tokio`、`serde` / `serde_json`。
-- 前端为 Vue 3 + Ant Design Vue 4 + Vue Router 4，由 Vite 构建到 `web/dist`，产物通过 `include_str!` 嵌入；运行时不依赖 Node、CDN 或外网资源。前端包名为 `dbmaner-web`。
+- 前端与 Node.js 版本固定为 `24.24.0`（`.nvmrc`，CI / 发布工作流 `setup-node` 同版本）；前端为 Vue 3 + Ant Design Vue 4 + Vue Router 4，由 Vite 构建到 `web/dist`，产物通过 `include_str!` 嵌入；运行时不依赖 Node、CDN 或外网资源。前端包名为 `dbmaner-web`。
 - 默认仅监听 `127.0.0.1`（仅本机可访问）；显式 `--host 0.0.0.0` 才允许局域网访问并在启动时打印无鉴权风险提示；默认端口 `3860`，被占用时自动换空闲端口。
 - 启动参数：`--store <DIR>`、`--data <PATH>`（可多次）、`--host <ADDR>`、`--port <PORT>`、`--no-open`、`-h` / `--help`、`-V` / `--version`；同时支持 `--key=value` 写法。
 - 存储目录优先级：`--store` > 环境变量 `DBMANER_DATA_DIR` > 系统应用数据目录（macOS 为 `~/Library/Application Support/dbManer`，Windows 为 `%APPDATA%\dbManer`，Linux 为 `$XDG_DATA_HOME/dbManer` 或 `~/.local/share/dbManer`）> `./.dbManer-data`。
@@ -65,7 +65,7 @@
 
 - 首次启动为空项目库，不加载任何默认模型；示例文件只用于测试。README 已标注导入的 JSON 模型文件由软件 **PDManer** 生成（常见扩展名 `.pdma.json` / `.json`）。
 - 首页支持新建项目（项目名必填 ≤80 字符、describe / 项目描述可选 ≤300 字符）；每个导入 JSON 对应一个项目，内容完全相同的文件会跳过重复导入；支持多选一次导入多个文件。
-- 首页项目卡片：不显示模型版本；来源 JSON 文件名单独占一行；导入时间与「查看项目」在同一行（左右分布）；每张卡片最多显示 3 个数据库入口，超过时显示 `+N 个数据库`。
+- 首页项目卡片：不显示模型版本；来源 JSON 文件名单独占一行（仅 JSON 导入的项目显示，新建项目无来源文件名，由后端 `sourceFile` 为空并在加载时按占位模型识别历史新建项目）；导入时间与「查看项目」在同一行（左右分布）；每张卡片最多显示 3 个数据库入口，超过时显示 `+N 个数据库`。
 - 项目概览页与数据库详情页不显示 JSON 文件名与模型版本；所有页面仅首页项目卡片显示来源文件名。
 - 项目名称必填（≤80 字符），描述可选（≤300 字符）；行内编辑，`Enter` 保存、`Esc` 取消；保存后同步首页、面包屑、侧栏和数据库概览。
 - 项目概览支持导出：`导出` 按钮下载 `项目名_yyyyMMddHHmmss.json`，内容与导入 JSON 结构一致，已合并项目名称 / 描述、数据库、分组、数据表、字段、索引与关联关系，剔除 JDBC 凭据，可重新导入。

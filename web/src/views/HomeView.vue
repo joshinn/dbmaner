@@ -301,11 +301,19 @@ async function confirmSync() {
             </div>
 
             <div class="project-card-foot">
-              <span class="project-file" :title="`数据源：${project.sourceFile}`">
+              <span
+                v-if="project.sourceFile"
+                class="project-file"
+                :title="`数据源：${project.sourceFile}`"
+              >
                 <FileTextOutlined /><span>{{ project.sourceFile }}</span>
               </span>
               <div class="project-card-foot-row">
-                <span class="project-imported" title="导入时间">
+                <span
+                  class="project-imported"
+                  :title="project.sourceFile ? '导入时间' : '创建时间'"
+                  :aria-label="project.sourceFile ? '导入时间' : '创建时间'"
+                >
                   <ClockCircleOutlined />{{ formatTimestamp(project.importedAt) }}
                 </span>
                 <router-link class="project-open" :to="projectUrl(project.id)">

@@ -230,6 +230,8 @@ dbv/
 
 ## 测试与校验
 
+前端构建与测试使用 Node.js `24.24.0`（见仓库根目录 `.nvmrc`，CI 与发布工作流同样固定该版本）。
+
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings

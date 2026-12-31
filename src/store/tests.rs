@@ -1373,7 +1373,10 @@ fn creates_empty_projects_and_persists() {
     assert_eq!(created.model.project.field_count, 0);
     assert_eq!(created.model.project.group_count, 0);
     assert_eq!(created.model.databases.len(), 0);
-    assert_eq!(created.source_file, "新项目.json");
+    assert_eq!(created.source_file, "");
+    assert_eq!(created.model.project.source_file, "");
+    assert!(created.summary().source_file.is_empty());
+    assert!(is_generated_placeholder_source(&created.source));
     assert!(created.id.starts_with("p-"));
 
     // The same name/description can be used again; every new project is
@@ -1404,6 +1407,8 @@ fn creates_empty_projects_and_persists() {
     let view = reopened.get(&created.id).unwrap();
     assert_eq!(view.model.project.name, "新项目");
     assert_eq!(view.model.project.description, "项目描述");
+    assert_eq!(view.source_file, "");
+    assert_eq!(view.model.project.source_file, "");
     assert_eq!(view.model.databases.len(), 1);
     assert!(view.source.contains("\"dbConn\": []"));
     let exported = reopened.export_project(&created.id).unwrap().unwrap();
