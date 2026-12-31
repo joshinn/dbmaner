@@ -10,6 +10,7 @@ import {
   Form,
   Input,
   Modal,
+  Radio,
   Select,
   Skeleton,
   Space,
@@ -39,6 +40,7 @@ const components = {
   Form,
   Input,
   Modal,
+  Radio,
   Select,
   Skeleton,
   Space,
@@ -52,6 +54,8 @@ for (const [name, component] of Object.entries(components)) {
 }
 app.component('a-breadcrumb-item', Breadcrumb.Item);
 app.component('a-form-item', Form.Item);
+app.component('a-radio-group', Radio.Group);
+app.component('a-radio-button', Radio.Button);
 app.component('a-tab-pane', Tabs.TabPane);
 
 apiGet('/api/meta')

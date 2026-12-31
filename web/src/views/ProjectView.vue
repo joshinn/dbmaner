@@ -16,6 +16,7 @@ import {
 } from '@ant-design/icons-vue';
 import AppHeader from '../components/AppHeader.vue';
 import StatCards from '../components/StatCards.vue';
+import SyncControls from '../components/SyncControls.vue';
 import {
   cancelRename,
   loadProject,
@@ -85,6 +86,11 @@ function endpointText(db) {
     return `${db.host}${db.port != null ? `:${db.port}` : ''}${db.database ? ` / ${db.database}` : ''}`;
   }
   return db.engineKey === 'generic' ? '逻辑数据库 · 未绑定连接' : '未配置连接地址';
+}
+
+// 同步入口：目前先重新加载当前项目，接入 Git 同步后改为调用同步接口。
+function handleSync() {
+  loadProject(pid.value);
 }
 
 function exportTimestamp(date) {
@@ -228,6 +234,7 @@ function onDatabaseDeleted(targetPid) {
               </div>
             </div>
             <div class="project-head-actions">
+              <SyncControls target="project" :project-id="pid" @sync="handleSync" />
               <a-button :loading="exporting" @click="exportProject">
                 <template #icon><DownloadOutlined /></template>
                 导出

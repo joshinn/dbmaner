@@ -17,6 +17,7 @@ import {
 } from '@ant-design/icons-vue';
 import AppHeader from '../components/AppHeader.vue';
 import ImportBanner from '../components/ImportBanner.vue';
+import SyncControls from '../components/SyncControls.vue';
 import {
   importFiles,
   loadHome,
@@ -50,6 +51,11 @@ function onFilesChange(event) {
   event.target.value = '';
   if (files.length) importFiles(files);
 }
+
+// 同步入口：目前先刷新本地项目库，接入 Git 同步后改为调用同步接口。
+function handleSync() {
+  loadHome();
+}
 </script>
 
 <template>
@@ -70,14 +76,15 @@ function onFilesChange(event) {
           </p>
         </div>
         <div class="home-head-actions">
-          <a-button size="large" @click="openProjectFormModal">
+          <a-button @click="openProjectFormModal">
             <template #icon><PlusOutlined /></template>
             新建项目
           </a-button>
-          <a-button type="primary" size="large" :loading="importing" @click="triggerImport">
+          <a-button :loading="importing" @click="triggerImport">
             <template #icon><CloudUploadOutlined v-if="!importing" /></template>
             {{ importing ? '正在导入…' : '导入 JSON' }}
           </a-button>
+          <SyncControls target="global" @sync="handleSync" />
           <input
             ref="fileInput"
             type="file"
