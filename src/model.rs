@@ -1349,7 +1349,56 @@ pub fn export_model_json(
     );
     apply_database_overrides(root_obj, database_specs)?;
     apply_schema_overrides(root_obj, schema_overrides);
+    strip_sensitive_fields(&mut root);
     serde_json::to_string_pretty(&root).map_err(|err| err.to_string())
+}
+
+/// Remove credential-like fields anywhere in an exported document.  Known
+/// connection properties are already rebuilt from scratch, but third-party
+/// models can carry credentials in unknown extra fields; those must never be
+/// downloaded by the browser.
+fn strip_sensitive_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|key, _| !is_sensitive_key(key));
+            for child in map.values_mut() {
+                strip_sensitive_fields(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_sensitive_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "passcode"
+            | "secret"
+            | "token"
+            | "accesstoken"
+            | "apikey"
+            | "accesskey"
+            | "secretkey"
+            | "privatekey"
+            | "credential"
+            | "credentials"
+            | "authorization"
+            | "user"
+            | "username"
+    )
 }
 
 fn value_str<'a>(map: &'a Map<String, Value>, key: &str) -> &'a str {

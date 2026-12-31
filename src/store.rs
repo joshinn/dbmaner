@@ -2159,6 +2159,13 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
 
     fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The raw model file can contain imported JDBC credentials; keep it
+        // readable only by the current user.
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     if fs::rename(&tmp, path).is_err() {
         // Windows does not replace an existing destination with rename.
         let _ = fs::remove_file(path);
@@ -4365,6 +4372,55 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&export_dir);
+    }
+
+    #[test]
+    fn export_strips_unknown_credential_fields_and_protects_raw_files() {
+        let dir = temp_store_dir("export-sanitize");
+        let store = ProjectStore::open(&dir).unwrap();
+        let mut root: serde_json::Value = serde_json::from_str(&sample_source()).unwrap();
+        root.as_object_mut().unwrap().insert(
+            "legacyConnection".to_string(),
+            serde_json::json!({
+                "username": "sa",
+                "password": "super-secret",
+                "apiKey": "key-123",
+                "secret_key": "sk-456",
+                "host": "db.internal",
+            }),
+        );
+        root.as_object_mut().unwrap().insert(
+            "customMeta".to_string(),
+            serde_json::json!({ "note": "keep-me" }),
+        );
+        let source = serde_json::to_string(&root).unwrap();
+        let created = store.import_str("sanitize.json", &source).unwrap();
+        let id = created.view().id.clone();
+        let exported = store.export_project(&id).unwrap().unwrap();
+        for secret in [
+            "super-secret",
+            "key-123",
+            "sk-456",
+            "\"sa\"",
+            "username",
+            "password",
+        ] {
+            assert!(!exported.contains(secret), "export leaked {secret}");
+        }
+        assert!(exported.contains("db.internal"));
+        assert!(exported.contains("keep-me"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("models").join(format!("{id}.json")))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

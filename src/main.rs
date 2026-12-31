@@ -42,7 +42,7 @@ fn print_help() {
 选项:
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
   --data <PATH>   启动时导入指定的 JSON 项目文件并保存到项目库（可选，可多次使用）
-  --host <ADDR>   指定监听地址（默认 0.0.0.0，允许局域网设备访问；设为 127.0.0.1 可仅限本机）
+  --host <ADDR>   指定监听地址（默认 127.0.0.1，仅本机可访问；设为 0.0.0.0 允许局域网访问）
   --port <PORT>   指定监听端口（默认 {DEFAULT_PORT}；默认端口被占用时自动改用空闲端口）
   --no-open       启动后不自动打开默认浏览器
   -h, --help      显示本帮助
@@ -51,9 +51,14 @@ fn print_help() {
 默认启动后不会加载任何示例文件。系统会使用本地项目库中已保存的项目；
 首次使用请在页面中点击「导入 JSON」选择一个或多个模型文件。
 
-服务默认监听 0.0.0.0，同一局域网内的设备可通过终端显示的局域网地址访问。
-如需只允许本机访问，请使用 --host 127.0.0.1。启动后会打开系统默认浏览器进入项目库首页。"
+服务默认仅监听 127.0.0.1，只有本机可以访问。
+如需允许局域网内其他设备访问，请显式使用 --host 0.0.0.0（本服务无鉴权，请确认所在网络可信）。
+启动后会打开系统默认浏览器进入项目库首页。"
     );
+}
+
+fn bind_host(host: Option<IpAddr>) -> IpAddr {
+    host.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 fn parse_host(text: &str) -> Result<IpAddr, String> {
@@ -262,8 +267,8 @@ async fn run(options: Options) -> Result<(), String> {
         }
     }
 
-    // 2. Bind to all interfaces by default so LAN devices can reach the server.
-    let host = options.host.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    // 2. Bind to loopback by default; LAN access must be opted into explicitly.
+    let host = bind_host(options.host);
     let listener = match options.port {
         Some(port) => TcpListener::bind(SocketAddr::new(host, port))
             .await
@@ -287,8 +292,15 @@ async fn run(options: Options) -> Result<(), String> {
         .map_err(|err| format!("无法获取监听地址：{err}"))?
         .port();
     let url = format!("http://127.0.0.1:{port}/");
+    let browser_url = if host.is_loopback() || host.is_unspecified() {
+        url.clone()
+    } else {
+        format!("http://{host}:{port}/")
+    };
     let lan_url = if host.is_unspecified() {
         detect_lan_ip().map(|ip| format!("http://{ip}:{port}/"))
+    } else if host.is_loopback() {
+        None
     } else {
         Some(format!("http://{host}:{port}/"))
     };
@@ -300,6 +312,9 @@ async fn run(options: Options) -> Result<(), String> {
     println!("  本地地址    {url}");
     if let Some(lan_url) = &lan_url {
         println!("  局域网地址  {lan_url}");
+    }
+    if host.is_unspecified() {
+        println!("  安全提示    当前监听 0.0.0.0 且无鉴权，同网段设备可访问并修改项目库");
     }
     println!("  项目存储    {}", store.dir().display());
     let project_count = store.count();
@@ -321,8 +336,8 @@ async fn run(options: Options) -> Result<(), String> {
 
     // 4. Open the default browser on the project library home page.
     if !options.no_open {
-        if let Err(err) = open_browser(&url) {
-            eprintln!("提示：无法自动打开默认浏览器（{err}），请手动访问 {url}");
+        if let Err(err) = open_browser(&browser_url) {
+            eprintln!("提示：无法自动打开默认浏览器（{err}），请手动访问 {browser_url}");
         }
     }
 
@@ -453,6 +468,15 @@ mod tests {
             _ => panic!("expected run options"),
         }
         assert!(parse_args(["--host".to_string(), "not-an-ip".to_string()]).is_err());
+    }
+
+    #[test]
+    fn defaults_to_loopback_host() {
+        assert_eq!(bind_host(None), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            bind_host(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        );
     }
 
     #[test]

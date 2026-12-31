@@ -92,6 +92,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(update_relation).delete(delete_relation),
         )
         .layer(middleware::from_fn(origin_guard))
+        .layer(middleware::from_fn(security_headers))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .fallback(fallback)
         .with_state(state)
@@ -122,6 +123,23 @@ async fn origin_guard(request: Request, next: Next) -> Response {
         }
     }
     next.run(request).await
+}
+
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 fn same_origin(origin: &str, host: &str) -> bool {
@@ -869,6 +887,13 @@ mod tests {
             "http://127.0.0.1:3860.evil.example",
             "127.0.0.1:3860"
         ));
+    }
+
+    #[test]
+    fn security_policy_blocks_framing_and_external_scripts() {
+        assert!(CONTENT_SECURITY_POLICY.contains("frame-ancestors 'none'"));
+        assert!(CONTENT_SECURITY_POLICY.contains("script-src 'self'"));
+        assert!(!CONTENT_SECURITY_POLICY.contains("script-src 'self' 'unsafe-inline'"));
     }
 
     #[test]
