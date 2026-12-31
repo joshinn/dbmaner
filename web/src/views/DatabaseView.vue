@@ -25,7 +25,7 @@ import {
   resetUiForDatabase,
   store,
 } from '../store';
-import { findTable, projectUrl } from '../utils';
+import { dbUrl, findTable, projectUrl } from '../utils';
 
 const route = useRoute();
 const router = useRouter();

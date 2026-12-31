@@ -103,6 +103,28 @@ struct CleanField {
     default_value: String,
 }
 
+#[derive(Debug, Clone)]
+pub enum ProjectEditError {
+    Invalid(String),
+    Storage(String),
+}
+
+impl ProjectEditError {
+    pub fn message(&self) -> String {
+        match self {
+            ProjectEditError::Invalid(message) | ProjectEditError::Storage(message) => {
+                message.clone()
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ProjectEditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableEditError {
     ProjectNotFound,
@@ -464,17 +486,22 @@ impl ProjectStore {
 
     /// Validate and persist a model.  Importing the exact same file content
     /// again returns `Duplicate` instead of creating a second copy.
-    pub fn import_str(&self, filename: &str, source: &str) -> Result<ImportOutcome, String> {
+    pub fn import_str(
+        &self,
+        filename: &str,
+        source: &str,
+    ) -> Result<ImportOutcome, ProjectEditError> {
         if source.trim().is_empty() {
-            return Err("文件内容为空，无法导入。".to_string());
+            return Err(ProjectEditError::Invalid(
+                "文件内容为空，无法导入。".to_string(),
+            ));
         }
         let file_name = sanitize_filename(filename);
-        let model = build_model(source, &file_name)?;
+        let model = build_model(source, &file_name).map_err(ProjectEditError::Invalid)?;
 
-        let mut projects = self
-            .projects
-            .write()
-            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
+        let mut projects = self.projects.write().map_err(|_| {
+            ProjectEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".to_string())
+        })?;
 
         if let Some(existing) = projects
             .iter()
@@ -490,9 +517,14 @@ impl ProjectStore {
     /// Create an empty project from the home page.  The generated placeholder
     /// model keeps the same JSON structure as imported files so it can be
     /// exported or reopened later.
-    pub fn create_project(&self, name: &str, description: &str) -> Result<ProjectView, String> {
-        let clean_name = normalize_project_name(name)?;
-        let clean_description = normalize_project_description(description)?;
+    pub fn create_project(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> Result<ProjectView, ProjectEditError> {
+        let clean_name = normalize_project_name(name).map_err(ProjectEditError::Invalid)?;
+        let clean_description =
+            normalize_project_description(description).map_err(ProjectEditError::Invalid)?;
         let file_name = sanitize_filename(&format!("{clean_name}.json"));
         let source = serde_json::to_string_pretty(&serde_json::json!({
             "name": clean_name,
@@ -507,12 +539,11 @@ impl ProjectStore {
             "domains": [],
             "diagrams": []
         }))
-        .map_err(|err| format!("无法生成项目模型：{err}"))?;
-        let model = build_model(&source, &file_name)?;
-        let mut projects = self
-            .projects
-            .write()
-            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
+        .map_err(|err| ProjectEditError::Storage(format!("无法生成项目模型：{err}")))?;
+        let model = build_model(&source, &file_name).map_err(ProjectEditError::Invalid)?;
+        let mut projects = self.projects.write().map_err(|_| {
+            ProjectEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".to_string())
+        })?;
         self.persist_new_project(&mut projects, file_name, source, model)
     }
 
@@ -522,7 +553,7 @@ impl ProjectStore {
         file_name: String,
         source: String,
         mut model: ModelData,
-    ) -> Result<ProjectView, String> {
+    ) -> Result<ProjectView, ProjectEditError> {
         let now_ms = unix_ms();
         let mut used_ids: HashSet<String> = projects.iter().map(|p| p.id.clone()).collect();
         let mut id = String::new();
@@ -540,13 +571,17 @@ impl ProjectStore {
             break;
         }
         if id.is_empty() {
-            return Err("无法生成项目 ID，请稍后重试。".to_string());
+            return Err(ProjectEditError::Storage(
+                "无法生成项目 ID，请稍后重试。".to_string(),
+            ));
         }
 
         model.assign_identity(&id, now_ms);
         let model_path = self.models_dir.join(format!("{id}.json"));
         if let Err(err) = atomic_write(&model_path, source.as_bytes()) {
-            return Err(format!("无法保存项目文件：{err}"));
+            return Err(ProjectEditError::Storage(format!(
+                "无法保存项目文件：{err}"
+            )));
         }
 
         let view = ProjectView {
@@ -564,7 +599,9 @@ impl ProjectStore {
         let entries = entries_for(&next_projects);
         if let Err(err) = write_index(&self.index_path, entries) {
             let _ = fs::remove_file(&model_path);
-            return Err(format!("无法更新项目索引：{err}"));
+            return Err(ProjectEditError::Storage(format!(
+                "无法更新项目索引：{err}"
+            )));
         }
 
         *projects = next_projects;
@@ -581,17 +618,18 @@ impl ProjectStore {
         id: &str,
         name: &str,
         description: Option<&str>,
-    ) -> Result<Option<ProjectView>, String> {
-        let new_name = normalize_project_name(name)?;
+    ) -> Result<Option<ProjectView>, ProjectEditError> {
+        let new_name = normalize_project_name(name).map_err(ProjectEditError::Invalid)?;
         let requested_description = match description {
-            Some(raw) => Some(normalize_project_description(raw)?),
+            Some(raw) => {
+                Some(normalize_project_description(raw).map_err(ProjectEditError::Invalid)?)
+            }
             None => None,
         };
 
-        let mut projects = self
-            .projects
-            .write()
-            .map_err(|_| "项目库状态异常，请重启 dbManer 后重试。".to_string())?;
+        let mut projects = self.projects.write().map_err(|_| {
+            ProjectEditError::Storage("项目库状态异常，请重启 dbManer 后重试。".to_string())
+        })?;
         let Some(position) = projects.iter().position(|project| project.id == id) else {
             return Ok(None);
         };
@@ -611,7 +649,8 @@ impl ProjectStore {
         next_projects[position].model = Arc::new(model);
 
         let entries = entries_for(&next_projects);
-        write_index(&self.index_path, entries).map_err(|err| format!("无法更新项目索引：{err}"))?;
+        write_index(&self.index_path, entries)
+            .map_err(|err| ProjectEditError::Storage(format!("无法更新项目索引：{err}")))?;
 
         let updated = next_projects[position].clone();
         *projects = next_projects;
@@ -2418,7 +2457,7 @@ mod tests {
 
         // Invalid JSON is rejected without touching the library.
         let bad = store.import_str("bad.json", "{ broken").unwrap_err();
-        assert!(bad.contains("JSON"));
+        assert!(bad.message().contains("JSON"));
         assert_eq!(store.count(), 2);
 
         // Files are really on disk.

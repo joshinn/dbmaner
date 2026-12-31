@@ -6,8 +6,9 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, State},
-    http::{header, HeaderValue, Method, StatusCode, Uri},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Path, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -18,8 +19,8 @@ use std::sync::Arc;
 
 use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary};
 use crate::store::{
-    DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectStore, ProjectView, RelationEdit,
-    TableEditError,
+    DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectEditError, ProjectStore, ProjectView,
+    RelationEdit, TableEditError,
 };
 
 pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
@@ -90,9 +91,63 @@ pub fn router(state: AppState) -> Router {
             "/api/projects/{id}/relations/{relation_id}",
             axum::routing::patch(update_relation).delete(delete_relation),
         )
+        .layer(middleware::from_fn(origin_guard))
         .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
         .fallback(fallback)
         .with_state(state)
+}
+
+/// Reject cross-origin browser writes.  Non-browser clients that do not send
+/// an `Origin` header are still allowed; when the header is present it must
+/// match the request's `Host` (same-origin).
+async fn origin_guard(request: Request, next: Next) -> Response {
+    let is_read = matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
+    if !is_read {
+        if let Some(origin) = request.headers().get(header::ORIGIN) {
+            let origin = origin.to_str().unwrap_or("");
+            let host = request
+                .headers()
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if !same_origin(origin, host) {
+                return json_error(
+                    StatusCode::FORBIDDEN,
+                    "拒绝跨站请求：Origin 与当前服务地址不一致。",
+                );
+            }
+        }
+    }
+    next.run(request).await
+}
+
+fn same_origin(origin: &str, host: &str) -> bool {
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = authority.trim_end_matches('/');
+    !host.trim().is_empty() && authority.eq_ignore_ascii_case(host.trim())
+}
+
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/json")
+        })
+        .unwrap_or(false)
 }
 
 fn asset_response(body: &'static str, content_type: &'static str) -> Response {
@@ -235,7 +290,15 @@ async fn create_project(
         Ok(view) => {
             json_no_store_with_status(StatusCode::CREATED, json!({ "project": view.summary() }))
         }
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(error) => project_error_response(error),
+    }
+}
+
+fn project_error_response(error: ProjectEditError) -> Response {
+    let message = error.message();
+    match error {
+        ProjectEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
+        ProjectEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
@@ -269,8 +332,15 @@ struct ImportResponse {
 async fn import_project(
     State(state): State<AppState>,
     Query(query): Query<ImportQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if !is_json_content_type(&headers) {
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "导入接口只接受 Content-Type: application/json。",
+        );
+    }
     let filename = query
         .filename
         .unwrap_or_else(|| "未命名项目.json".to_string());
@@ -315,7 +385,7 @@ async fn import_project(
             )
                 .into_response()
         }
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(error) => project_error_response(error),
     }
 }
 
@@ -345,7 +415,7 @@ async fn update_project(
     {
         Ok(Some(view)) => json_no_store(json!({ "project": view.summary() })),
         Ok(None) => json_error(StatusCode::NOT_FOUND, format!("未找到项目「{id}」。")),
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(error) => project_error_response(error),
     }
 }
 
@@ -780,5 +850,37 @@ async fn fallback(method: Method, uri: Uri) -> Response {
         html_response()
     } else {
         (StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed").into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_must_match_host() {
+        assert!(same_origin("http://127.0.0.1:3860", "127.0.0.1:3860"));
+        assert!(same_origin("http://localhost:3860", "LOCALHOST:3860"));
+        assert!(!same_origin("http://evil.example", "127.0.0.1:3860"));
+        assert!(!same_origin("null", "127.0.0.1:3860"));
+        assert!(!same_origin("http://127.0.0.1:3860", ""));
+        assert!(!same_origin("file:///tmp/x", "127.0.0.1:3860"));
+        assert!(!same_origin(
+            "http://127.0.0.1:3860.evil.example",
+            "127.0.0.1:3860"
+        ));
+    }
+
+    #[test]
+    fn import_requires_json_content_type() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_json_content_type(&headers));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(!is_json_content_type(&headers));
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert!(is_json_content_type(&headers));
     }
 }
