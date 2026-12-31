@@ -47,6 +47,7 @@ async function ensureProject() {
 }
 
 onMounted(() => {
+  resetUiForDatabase();
   ensureProject();
   window.addEventListener('keydown', handleKeydown);
   window.addEventListener('resize', handleResize);

@@ -15,7 +15,7 @@ use tokio::net::TcpListener;
 use crate::store::{ImportOutcome, ProjectStore};
 
 const DEFAULT_PORT: u16 = 3860;
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("DBMANER_VERSION");
 
 #[derive(Debug)]
 struct Options {

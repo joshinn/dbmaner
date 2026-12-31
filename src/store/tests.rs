@@ -1,0 +1,2333 @@
+
+use super::*;
+use std::path::PathBuf;
+
+fn sample_source() -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdma.json");
+    fs::read_to_string(path).expect("sample fixture should be readable")
+}
+
+fn temp_store_dir(label: &str) -> PathBuf {
+    let nonce = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "dbManer-store-{label}-{}-{nonce}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn imports_persists_duplicates_and_removes_projects() {
+    let dir = temp_store_dir("roundtrip");
+    let source = sample_source();
+
+    let store = ProjectStore::open(&dir).unwrap();
+    assert_eq!(store.count(), 0);
+
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    assert!(created.created());
+    let first = created.view().clone();
+    assert_eq!(first.model.project.name, "智能巡检121");
+    assert_eq!(first.source_file, "巡检项目.json");
+    assert_eq!(first.summary().database_count, 2);
+    assert_eq!(first.summary().table_count, 56);
+    assert!(first.summary().imported_at > 0);
+
+    // Same content again is skipped.
+    let duplicate = store.import_str("另一个文件名.json", &source).unwrap();
+    assert!(!duplicate.created());
+    assert_eq!(duplicate.view().id, first.id);
+    assert_eq!(store.count(), 1);
+
+    // A distinct model becomes a second project.
+    let renamed = source.replace("智能巡检121", "巡检项目二期");
+    let second = store.import_str("二期.json", &renamed).unwrap();
+    assert!(second.created());
+    assert_eq!(second.view().model.project.name, "巡检项目二期");
+    assert_eq!(store.count(), 2);
+    assert_eq!(store.list_summaries()[0].id, second.view().id);
+
+    // Editing trims inputs, validates them and updates summaries.
+    let edited = store
+        .update_details(&first.id, "  巡检项目·改  ", Some("  改造项目描述  "))
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited.model.project.name, "巡检项目·改");
+    assert_eq!(edited.model.project.description, "改造项目描述");
+    assert_eq!(edited.summary().name, "巡检项目·改");
+    assert_eq!(edited.summary().description, "改造项目描述");
+    assert_eq!(store.get(&first.id).unwrap().summary().name, "巡检项目·改");
+
+    // Omitting the description keeps the previous one.
+    let renamed_only = store
+        .update_details(&first.id, "巡检项目·改二", None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(renamed_only.model.project.name, "巡检项目·改二");
+    assert_eq!(renamed_only.model.project.description, "改造项目描述");
+
+    // An empty description is allowed, then we set it back for persistence.
+    let cleared = store
+        .update_details(&first.id, "巡检项目·改二", Some("   "))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.model.project.description, "");
+    let final_edit = store
+        .update_details(&first.id, "巡检项目·改二", Some("  改造项目描述  "))
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_edit.model.project.description, "改造项目描述");
+
+    assert!(store
+        .update_details(&first.id, "   ", Some("描述"))
+        .is_err());
+    assert!(store
+        .update_details(&first.id, "名称\n换行", Some("描述"))
+        .is_err());
+    assert!(store
+        .update_details(&first.id, &"长".repeat(81), None)
+        .is_err());
+    assert!(store
+        .update_details(&first.id, "正常名称", Some("描述\n换行"))
+        .is_err());
+    assert!(store
+        .update_details(&first.id, "正常名称", Some(&"长".repeat(301)))
+        .is_err());
+    assert!(store
+        .update_details("missing-id", "新名称", None)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.get(&first.id).unwrap().model.project.name,
+        "巡检项目·改二"
+    );
+    assert_eq!(
+        store.get(&first.id).unwrap().model.project.description,
+        "改造项目描述"
+    );
+
+    // Invalid JSON is rejected without touching the library.
+    let bad = store.import_str("bad.json", "{ broken").unwrap_err();
+    assert!(bad.message().contains("JSON"));
+    assert_eq!(store.count(), 2);
+
+    // Files are really on disk: raw model plus per-project state shard.
+    assert!(!dir.join("index.json").exists());
+    assert!(dir
+        .join("projects")
+        .join(&first.id)
+        .join("state.json")
+        .exists());
+    assert!(dir
+        .join("models")
+        .join(format!("{}.json", first.id))
+        .exists());
+    drop(store);
+
+    // Reopening restores both projects from disk.
+    let reopened = ProjectStore::open(&dir).unwrap();
+    assert_eq!(reopened.count(), 2);
+    let restored = reopened.get(&first.id).unwrap();
+    assert_eq!(restored.model.project.name, "巡检项目·改二");
+    assert_eq!(restored.model.project.description, "改造项目描述");
+    assert_eq!(restored.summary().name, "巡检项目·改二");
+    assert_eq!(restored.summary().description, "改造项目描述");
+    assert_eq!(restored.model.project.source_file, "巡检项目.json");
+    assert_eq!(restored.source_file, "巡检项目.json");
+    assert_eq!(restored.model.databases.len(), 2);
+    assert_eq!(restored.model.databases[0].summary.table_count, 56);
+
+    // Remove one project; the other remains after another reopen.
+    assert!(reopened.remove(&first.id).unwrap());
+    assert!(!reopened.remove(&first.id).unwrap());
+    assert_eq!(reopened.count(), 1);
+    assert!(!dir
+        .join("models")
+        .join(format!("{}.json", first.id))
+        .exists());
+    drop(reopened);
+
+    let reopened_again = ProjectStore::open(&dir).unwrap();
+    assert_eq!(reopened_again.count(), 1);
+    assert_eq!(
+        reopened_again
+            .get(&second.view().id)
+            .unwrap()
+            .model
+            .project
+            .name,
+        "巡检项目二期"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adds_updates_removes_and_persists_databases() {
+    let dir = temp_store_dir("databases");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+    store
+        .update_details(&pid, "项目改名", Some("项目描述"))
+        .unwrap()
+        .unwrap();
+
+    // Add a logical database: only the name is customizable.
+    let added = store.add_database(&pid, "  报表库  ").unwrap();
+    assert_eq!(added.model.databases.len(), 3);
+    let added_db = added
+        .model
+        .databases
+        .iter()
+        .find(|db| db.summary.name == "报表库")
+        .unwrap();
+    assert_eq!(added_db.summary.engine, "逻辑模型");
+    assert_eq!(added_db.summary.engine_key, "generic");
+    assert_eq!(added_db.summary.table_count, 56);
+    assert_eq!(added_db.summary.index_count, 19);
+    assert_eq!(added_db.summary.relation_count, 4);
+    assert!(added_db.summary.id.starts_with("db-"));
+    let added_id = added_db.summary.id.clone();
+    // Database changes must preserve edited project metadata.
+    assert_eq!(added.model.project.name, "项目改名");
+    assert_eq!(added.model.project.description, "项目描述");
+
+    // Duplicate / invalid names are rejected.
+    let duplicate = store.add_database(&pid, "HPMS").unwrap_err();
+    assert!(matches!(duplicate, DatabaseEditError::Invalid(ref m) if m.contains("同名数据库")));
+    assert!(matches!(
+        store.add_database(&pid, "   ").unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store.add_database(&pid, &"库".repeat(81)).unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+
+    // Rename an existing database.
+    let renamed = store
+        .update_database(&pid, &added_id, "  数据仓库  ")
+        .unwrap();
+    assert_eq!(
+        renamed
+            .model
+            .databases
+            .iter()
+            .find(|db| db.summary.id == added_id)
+            .unwrap()
+            .summary
+            .name,
+        "数据仓库"
+    );
+    assert_eq!(renamed.model.project.name, "项目改名");
+    assert_eq!(
+        store
+            .update_database("missing", &added_id, "x")
+            .unwrap_err(),
+        DatabaseEditError::ProjectNotFound
+    );
+    assert_eq!(
+        store.update_database(&pid, "missing-db", "x").unwrap_err(),
+        DatabaseEditError::DatabaseNotFound
+    );
+    assert!(matches!(
+        store
+            .update_database(&pid, &added_id, "hpms_gbase")
+            .unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+    // Renaming a database to its own name is a harmless no-op.
+    let same = store.update_database(&pid, &added_id, "数据仓库").unwrap();
+    assert_eq!(same.model.databases.len(), 3);
+
+    // Custom databases and project metadata survive a reopen.
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let view = reopened.get(&pid).unwrap();
+    let names: Vec<&str> = view
+        .model
+        .databases
+        .iter()
+        .map(|db| db.summary.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["hpms", "hpms_gbase", "数据仓库"]);
+    assert_eq!(view.model.project.name, "项目改名");
+    assert_eq!(view.model.project.description, "项目描述");
+
+    // Remove a raw database; tables stay in the project.
+    let first_db_id = view.model.databases[0].summary.id.clone();
+    let after_remove = reopened.remove_database(&pid, &first_db_id).unwrap();
+    assert_eq!(after_remove.model.databases.len(), 2);
+    assert!(after_remove
+        .model
+        .databases
+        .iter()
+        .all(|db| db.summary.id != first_db_id));
+    assert_eq!(after_remove.model.project.table_count, 56);
+    assert_eq!(
+        reopened.remove_database(&pid, &first_db_id).unwrap_err(),
+        DatabaseEditError::DatabaseNotFound
+    );
+    assert_eq!(
+        reopened
+            .remove_database("missing", &first_db_id)
+            .unwrap_err(),
+        DatabaseEditError::ProjectNotFound
+    );
+
+    // Remove the remaining databases; zero databases is a valid state.
+    let remaining_ids: Vec<String> = after_remove
+        .model
+        .databases
+        .iter()
+        .map(|db| db.summary.id.clone())
+        .collect();
+    let mut last = after_remove;
+    for id in remaining_ids {
+        last = reopened.remove_database(&pid, &id).unwrap();
+    }
+    assert_eq!(last.model.databases.len(), 0);
+    assert_eq!(last.summary().database_count, 0);
+    assert_eq!(last.model.project.table_count, 56);
+    assert_eq!(last.model.project.name, "项目改名");
+    drop(reopened);
+
+    let reopened_empty = ProjectStore::open(&dir).unwrap();
+    assert_eq!(reopened_empty.get(&pid).unwrap().model.databases.len(), 0);
+    assert_eq!(
+        reopened_empty.get(&pid).unwrap().model.project.name,
+        "项目改名"
+    );
+
+    // Even with zero databases a new one can be added later.
+    let added_again = reopened_empty.add_database(&pid, "新库").unwrap();
+    assert_eq!(added_again.model.databases.len(), 1);
+    assert_eq!(added_again.model.databases[0].summary.name, "新库");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn updates_database_info_engines_and_persists() {
+    let dir = temp_store_dir("db-info");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+    store
+        .update_details(&pid, "项目改名", Some("项目描述"))
+        .unwrap()
+        .unwrap();
+    let hpms_id = "B91EFCA5-201B-4719-B1BC-8F31036F404D";
+
+    // Switch MySQL -> GBase 8s and edit connection info.
+    let updated = store
+        .update_database_info(
+            &pid,
+            hpms_id,
+            &DatabaseInfoUpdate {
+                name: "主业务库".to_string(),
+                engine_key: Some("gbase".to_string()),
+                host: Some("10.0.0.5".to_string()),
+                port: Some(Some(5432)),
+                database: Some("maindb".to_string()),
+                driver: Some("com.custom.Driver".to_string()),
+            },
+        )
+        .unwrap();
+    let mut db = updated
+        .model
+        .databases
+        .iter()
+        .find(|db| db.summary.id == hpms_id)
+        .unwrap();
+    assert_eq!(db.summary.name, "主业务库");
+    assert_eq!(db.summary.engine, "GBase 8s");
+    assert_eq!(db.summary.engine_key, "gbase");
+    assert_eq!(db.summary.host, "10.0.0.5");
+    assert_eq!(db.summary.port, Some(5432));
+    assert_eq!(db.summary.database, "maindb");
+    assert_eq!(db.summary.endpoint, "10.0.0.5:5432");
+    assert_eq!(db.summary.driver, "com.custom.Driver");
+    assert_eq!(
+        db.summary.id, hpms_id,
+        "database id must stay stable across engine changes"
+    );
+    let field = |db: &crate::model::DatabaseRecord, table_key: &str, field_key: &str| {
+        db.detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .find(|table| table.key == table_key)
+            .unwrap()
+            .fields
+            .iter()
+            .find(|field| field.key == field_key)
+            .unwrap()
+            .display_type
+            .clone()
+    };
+    assert_eq!(field(db, "inspection_line", "CREATED_TIME"), "DATE");
+    // Editing database info preserves edited project metadata.
+    assert_eq!(updated.model.project.name, "项目改名");
+    assert_eq!(updated.model.project.description, "项目描述");
+
+    // Switch to MySQL without supplying connection fields: engine/driver
+    // defaults apply, other existing fields stay.
+    let mysql = store
+        .update_database_info(
+            &pid,
+            hpms_id,
+            &DatabaseInfoUpdate {
+                name: "主业务库".to_string(),
+                engine_key: Some("mysql".to_string()),
+                host: None,
+                port: None,
+                database: None,
+                driver: None,
+            },
+        )
+        .unwrap();
+    db = mysql
+        .model
+        .databases
+        .iter()
+        .find(|db| db.summary.id == hpms_id)
+        .unwrap();
+    assert_eq!(db.summary.engine, "MySQL");
+    assert_eq!(db.summary.driver, "com.mysql.cj.jdbc.Driver");
+    assert_eq!(db.summary.host, "10.0.0.5");
+    assert_eq!(db.summary.port, Some(5432));
+    assert_eq!(db.summary.database, "maindb");
+    assert_eq!(field(db, "inspection_line", "CREATED_TIME"), "DATETIME");
+
+    // Logical model clears connection fields and uses logical type names.
+    let logical = store
+        .update_database_info(
+            &pid,
+            hpms_id,
+            &DatabaseInfoUpdate {
+                name: "逻辑库".to_string(),
+                engine_key: Some("generic".to_string()),
+                host: Some("ignored.example".to_string()),
+                port: Some(Some(1234)),
+                database: Some("ignored".to_string()),
+                driver: Some("ignored.Driver".to_string()),
+            },
+        )
+        .unwrap();
+    db = logical
+        .model
+        .databases
+        .iter()
+        .find(|db| db.summary.id == hpms_id)
+        .unwrap();
+    assert_eq!(db.summary.engine, "逻辑模型");
+    assert_eq!(db.summary.engine_key, "generic");
+    assert_eq!(db.summary.host, "");
+    assert_eq!(db.summary.port, None);
+    assert_eq!(db.summary.database, "");
+    assert_eq!(db.summary.endpoint, "");
+    assert_eq!(db.summary.driver, "");
+    assert_eq!(field(db, "inspection_line", "CREATED_TIME"), "日期");
+
+    // Oracle is available as a common engine and uses its own mapping.
+    let oracle = store
+        .update_database_info(
+            &pid,
+            hpms_id,
+            &DatabaseInfoUpdate {
+                name: "主业务库".to_string(),
+                engine_key: Some("oracle".to_string()),
+                host: Some("db.internal".to_string()),
+                port: Some(Some(1521)),
+                database: Some("ORCL".to_string()),
+                driver: Some("oracle.jdbc.OracleDriver".to_string()),
+            },
+        )
+        .unwrap();
+    db = oracle
+        .model
+        .databases
+        .iter()
+        .find(|db| db.summary.id == hpms_id)
+        .unwrap();
+    assert_eq!(db.summary.engine, "Oracle");
+    assert_eq!(db.summary.engine_key, "oracle");
+    assert_eq!(db.summary.endpoint, "db.internal:1521");
+
+    // Omitted engine keeps the current engine; host-only edits recompute endpoint.
+    let host_only = store
+        .update_database_info(
+            &pid,
+            hpms_id,
+            &DatabaseInfoUpdate {
+                name: "主业务库".to_string(),
+                engine_key: None,
+                host: Some("10.2.2.2".to_string()),
+                port: None,
+                database: None,
+                driver: None,
+            },
+        )
+        .unwrap();
+    db = host_only
+        .model
+        .databases
+        .iter()
+        .find(|db| db.summary.id == hpms_id)
+        .unwrap();
+    assert_eq!(db.summary.engine, "Oracle");
+    assert_eq!(db.summary.endpoint, "10.2.2.2:1521");
+    assert_eq!(db.summary.database, "ORCL");
+
+    // Validation failures leave the database untouched.
+    assert!(matches!(
+        store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "  ".to_string(),
+                    engine_key: None,
+                    host: None,
+                    port: None,
+                    database: None,
+                    driver: None,
+                },
+            )
+            .unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "主业务库".to_string(),
+                    engine_key: Some("not-an-engine".to_string()),
+                    host: None,
+                    port: None,
+                    database: None,
+                    driver: None,
+                },
+            )
+            .unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "主业务库".to_string(),
+                    engine_key: Some("mysql".to_string()),
+                    host: Some("换\n行".to_string()),
+                    port: None,
+                    database: None,
+                    driver: None,
+                },
+            )
+            .unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .update_database_info(
+                &pid,
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "hpms_gbase".to_string(),
+                    engine_key: None,
+                    host: None,
+                    port: None,
+                    database: None,
+                    driver: None,
+                },
+            )
+            .unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+    assert_eq!(
+        store
+            .update_database_info(
+                "missing",
+                hpms_id,
+                &DatabaseInfoUpdate {
+                    name: "x".to_string(),
+                    engine_key: None,
+                    host: None,
+                    port: None,
+                    database: None,
+                    driver: None,
+                },
+            )
+            .unwrap_err(),
+        DatabaseEditError::ProjectNotFound
+    );
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let persisted = reopened.get(&pid).unwrap();
+    let db = persisted
+        .model
+        .databases
+        .iter()
+        .find(|db| db.summary.id == hpms_id)
+        .unwrap();
+    assert_eq!(db.summary.name, "主业务库");
+    assert_eq!(db.summary.engine, "Oracle");
+    assert_eq!(db.summary.host, "10.2.2.2");
+    assert_eq!(db.summary.port, Some(1521));
+    assert_eq!(db.summary.endpoint, "10.2.2.2:1521");
+    assert_eq!(db.summary.driver, "oracle.jdbc.OracleDriver");
+    assert_eq!(persisted.model.project.name, "项目改名");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adds_removes_and_persists_tables() {
+    let dir = temp_store_dir("tables");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+    store
+        .update_details(&pid, "项目改名", Some("项目描述"))
+        .unwrap()
+        .unwrap();
+
+    let table_count = |view: &ProjectView| view.model.project.table_count;
+    let group_names = |view: &ProjectView, db_index: usize, group_index: usize| -> Vec<String> {
+        view.model.databases[db_index].detail.groups[group_index]
+            .tables
+            .iter()
+            .map(|table| table.key.clone())
+            .collect()
+    };
+
+    // Add a table into 水利 (first group).
+    let added = store
+        .add_table(&pid, "  inspection_report  ", "  巡检报表  ", "sl")
+        .unwrap();
+    assert_eq!(table_count(&added), 57);
+    assert_eq!(added.model.project.field_count, 750);
+    assert_eq!(added.model.project.index_count, 19);
+    assert_eq!(added.model.project.relation_count, 4);
+    assert_eq!(added.model.project.group_count, 2);
+    assert_eq!(added.model.project.name, "项目改名");
+    let report = added.model.databases[0].detail.groups[0]
+        .tables
+        .iter()
+        .find(|table| table.key == "inspection_report")
+        .unwrap();
+    assert_eq!(report.name, "巡检报表");
+    assert_eq!(report.group_name, "水利");
+    assert_eq!(report.field_count, 0);
+    assert!(report.id.starts_with("tbl-"));
+    // Group and database counts update for every database in the project.
+    let group_sl = added.model.databases[0].detail.groups[0].table_count;
+    assert_eq!(group_sl, 22);
+    assert_eq!(added.model.databases[0].summary.table_count, 57);
+    assert_eq!(added.model.databases[1].summary.table_count, 57);
+    assert!(added.model.databases[1].detail.groups[0]
+        .tables
+        .iter()
+        .any(|table| table.key == "inspection_report"));
+
+    // A second table with no display name, in 水利水电.
+    let added = store.add_table(&pid, "audit_log", "", "slsd").unwrap();
+    assert_eq!(table_count(&added), 58);
+    assert_eq!(added.model.databases[0].detail.groups[1].table_count, 36);
+
+    // Duplicate / invalid table definitions are rejected.
+    assert!(matches!(
+        store
+            .add_table(&pid, "INSPECTION_REPORT", "重复", "sl")
+            .unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store.add_table(&pid, "bad key", "", "sl").unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store.add_table(&pid, "bad/key", "", "sl").unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .add_table(&pid, &"t".repeat(65), "", "sl")
+            .unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .add_table(&pid, "valid_key", "", "no-such-group")
+            .unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert_eq!(
+        store
+            .add_table("missing", "valid_key", "", "sl")
+            .unwrap_err(),
+        TableEditError::ProjectNotFound
+    );
+
+    // Delete an original table that participates in relations.
+    let removed = store.remove_table(&pid, "inspection_item").unwrap();
+    assert_eq!(table_count(&removed), 57);
+    assert_eq!(removed.model.project.field_count, 750 - 28);
+    assert_eq!(removed.model.project.index_count, 19);
+    assert_eq!(removed.model.project.relation_count, 2);
+    for db in &removed.model.databases {
+        assert!(db
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .all(|table| table.key != "inspection_item"));
+    }
+
+    // Delete a custom table: only the added list entry disappears.
+    let removed = store.remove_table(&pid, "inspection_report").unwrap();
+    assert_eq!(table_count(&removed), 56);
+    assert_eq!(removed.model.project.field_count, 750 - 28);
+
+    // A deleted original key can be re-created as a custom empty table.
+    let recreated = store
+        .add_table(&pid, "inspection_item", "重建巡检项", "slsd")
+        .unwrap();
+    assert_eq!(table_count(&recreated), 57);
+    assert_eq!(recreated.model.project.field_count, 750 - 28);
+    assert_eq!(recreated.model.project.relation_count, 2);
+    let custom = recreated.model.databases[0].detail.groups[1]
+        .tables
+        .iter()
+        .find(|table| table.key == "inspection_item")
+        .unwrap();
+    assert_eq!(custom.name, "重建巡检项");
+    assert_eq!(custom.field_count, 0);
+    assert!(custom.id.starts_with("tbl-"));
+
+    assert_eq!(
+        store
+            .remove_table("missing", "inspection_map_data")
+            .unwrap_err(),
+        TableEditError::ProjectNotFound
+    );
+    assert_eq!(
+        store.remove_table(&pid, "no_such_table").unwrap_err(),
+        TableEditError::TableNotFound
+    );
+
+    // Persist across reopen.
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let view = reopened.get(&pid).unwrap();
+    assert_eq!(table_count(&view), 57);
+    assert_eq!(view.model.project.field_count, 750 - 28);
+    assert_eq!(view.model.project.relation_count, 2);
+    assert_eq!(view.model.project.name, "项目改名");
+    assert_eq!(view.model.project.description, "项目描述");
+    let keys = group_names(&view, 0, 1);
+    assert!(keys.contains(&"audit_log".to_string()));
+    assert!(keys.contains(&"inspection_item".to_string()));
+    assert!(!keys.contains(&"inspection_report".to_string()));
+    assert_eq!(view.model.databases[0].summary.table_count, 57);
+    // Original field structure of untouched tables survives.
+    let map_table = view.model.databases[0].detail.groups[0]
+        .tables
+        .iter()
+        .find(|table| table.key == "inspection_map_data")
+        .unwrap();
+    assert_eq!(map_table.field_count, 8);
+
+    // Removing the custom tables restores the original schema minus the
+    // intentionally deleted original table.
+    let after_cleanup = reopened.remove_table(&pid, "inspection_item").unwrap();
+    assert_eq!(table_count(&after_cleanup), 56);
+    let after_cleanup = reopened.remove_table(&pid, "audit_log").unwrap();
+    assert_eq!(table_count(&after_cleanup), 55);
+    assert_eq!(after_cleanup.model.project.relation_count, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edits_table_metadata_and_fields_and_persists() {
+    let dir = temp_store_dir("fields");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+
+    let find_table = |view: &ProjectView, key: &str| {
+        view.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .find(|table| table.key == key)
+            .cloned()
+            .unwrap()
+    };
+
+    // Rename an original table, change its display name and move its group.
+    let moved = store
+        .update_table(
+            &pid,
+            "inspection_map_data",
+            "map_data_v2",
+            " 地图数据 ",
+            "slsd",
+        )
+        .unwrap();
+    let map_table = find_table(&moved, "map_data_v2");
+    assert_eq!(map_table.name, "地图数据");
+    assert_eq!(map_table.group_id, "slsd");
+    assert_eq!(map_table.group_name, "水利水电");
+    assert_eq!(map_table.field_count, 8);
+    assert_eq!(moved.model.databases[0].detail.groups[0].table_count, 20);
+    assert_eq!(moved.model.databases[0].detail.groups[1].table_count, 36);
+    assert_eq!(moved.model.project.table_count, 56);
+    assert!(moved.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .flat_map(|group| group.tables.iter())
+        .all(|table| table.key != "inspection_map_data"));
+    assert!(matches!(
+        store
+            .update_table(&pid, "map_data_v2", "inspection_line", "", "slsd")
+            .unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .update_table(&pid, "map_data_v2", "map_data_v2", "", "missing")
+            .unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert_eq!(
+        store
+            .update_table(&pid, "missing_table", "x", "", "sl")
+            .unwrap_err(),
+        TableEditError::TableNotFound
+    );
+
+    // Add a custom field, update an original field (keeping its domain
+    // type mapping when only the Chinese name changes), and update another.
+    let added = store
+        .add_field(
+            &pid,
+            "map_data_v2",
+            &FieldEdit {
+                key: " REMARK2 ".into(),
+                name: " 备注2 ".into(),
+                comment: " 字段说明 ".into(),
+                data_type: " VARCHAR ".into(),
+                length: " 128 ".into(),
+                scale: String::new(),
+                primary_key: false,
+                not_null: true,
+                auto_increment: false,
+                default_value: " '' ".into(),
+            },
+        )
+        .unwrap();
+    let map_table = find_table(&added, "map_data_v2");
+    assert_eq!(map_table.field_count, 9);
+    assert_eq!(added.model.project.field_count, 751);
+    let remark = map_table
+        .fields
+        .iter()
+        .find(|f| f.key == "REMARK2")
+        .unwrap();
+    assert_eq!(remark.name, "备注2");
+    assert_eq!(remark.comment, "字段说明");
+    assert_eq!(remark.display_type, "VARCHAR(128)");
+    assert_eq!(remark.type_origin, "explicit");
+    assert!(remark.not_null);
+    assert_eq!(remark.default_value, "''");
+    assert!(remark.id.starts_with("fld-"));
+
+    let renamed_field = store
+        .update_field(
+            &pid,
+            "map_data_v2",
+            "RECORD_ID",
+            &FieldEdit {
+                key: "RECORD_ID".into(),
+                name: "巡查记录编号".into(),
+                comment: "业务编号".into(),
+                data_type: "VARCHAR".into(),
+                length: "32".into(),
+                scale: String::new(),
+                primary_key: false,
+                not_null: false,
+                auto_increment: false,
+                default_value: String::new(),
+            },
+        )
+        .unwrap();
+    let map_table = find_table(&renamed_field, "map_data_v2");
+    let record = map_table
+        .fields
+        .iter()
+        .find(|f| f.key == "RECORD_ID")
+        .unwrap();
+    assert_eq!(record.name, "巡查记录编号");
+    assert_eq!(record.comment, "业务编号");
+    let map_override = renamed_field
+        .model
+        .schema_overrides
+        .table_overrides
+        .iter()
+        .find(|spec| spec.original_key == "inspection_map_data")
+        .unwrap();
+    let record_override = map_override
+        .field_overrides
+        .iter()
+        .find(|field| field.original_key == "RECORD_ID")
+        .unwrap();
+    assert!(record_override.data_type.is_none());
+    assert!(record_override.length.is_none());
+
+    let typed = store
+        .update_field(
+            &pid,
+            "map_data_v2",
+            "TIME",
+            &FieldEdit {
+                key: "COLLECT_TIME".into(),
+                name: "采集时间".into(),
+                comment: String::new(),
+                data_type: "TIMESTAMP".into(),
+                length: "6".into(),
+                scale: String::new(),
+                primary_key: false,
+                not_null: true,
+                auto_increment: false,
+                default_value: "CURRENT_TIMESTAMP".into(),
+            },
+        )
+        .unwrap();
+    let map_table = find_table(&typed, "map_data_v2");
+    let collect_time = map_table
+        .fields
+        .iter()
+        .find(|f| f.key == "COLLECT_TIME")
+        .unwrap();
+    assert_eq!(collect_time.display_type, "TIMESTAMP(6)");
+    assert_eq!(collect_time.type_origin, "explicit");
+    assert!(collect_time.not_null);
+    assert_eq!(collect_time.default_value, "CURRENT_TIMESTAMP");
+    assert!(map_table.fields.iter().all(|f| f.key != "TIME"));
+
+    // Duplicate field keys are rejected case-insensitively.
+    assert!(matches!(
+        store
+            .add_field(
+                &pid,
+                "map_data_v2",
+                &FieldEdit {
+                    key: "record_id".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+        TableEditError::Invalid(message) if message.contains("已存在同名字段")
+    ));
+
+    // Delete a custom field and an original field.
+    let after_delete_custom = store.remove_field(&pid, "map_data_v2", "REMARK2").unwrap();
+    let after_delete_original = store.remove_field(&pid, "map_data_v2", "LGTD").unwrap();
+    let map_table = find_table(&after_delete_original, "map_data_v2");
+    assert_eq!(map_table.field_count, 7);
+    assert!(map_table.fields.iter().all(|f| f.key != "LGTD"));
+    assert_eq!(after_delete_custom.model.project.field_count, 750);
+    assert_eq!(after_delete_original.model.project.field_count, 749);
+    assert_eq!(
+        store
+            .remove_field(&pid, "map_data_v2", "NO_SUCH_FIELD")
+            .unwrap_err(),
+        TableEditError::FieldNotFound
+    );
+
+    // Renaming a table and field also remaps relations.  Inspection item
+    // participates in the diagram as a source table.
+    let item_group = {
+        let view = store.get(&pid).unwrap();
+        view.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .find(|group| {
+                group
+                    .tables
+                    .iter()
+                    .any(|table| table.key == "inspection_item")
+            })
+            .unwrap()
+            .id
+            .clone()
+    };
+    store
+        .update_table(
+            &pid,
+            "inspection_item",
+            "inspection_item_v2",
+            "巡检项V2",
+            &item_group,
+        )
+        .unwrap();
+    let renamed_field = store
+        .update_field(
+            &pid,
+            "inspection_item_v2",
+            "ID",
+            &FieldEdit {
+                key: "ITEM_PK".into(),
+                name: "主键".into(),
+                data_type: "VARCHAR".into(),
+                length: "32".into(),
+                primary_key: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let relation = renamed_field.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .find(|relation| relation.source_table == "inspection_item_v2")
+        .expect("renamed table should keep relations");
+    assert_eq!(relation.source_table_name, "巡检项V2");
+    assert_eq!(relation.source_field, "ITEM_PK");
+    assert!(renamed_field.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .all(|relation| relation.source_table != "inspection_item"
+            && relation.target_table != "inspection_item"));
+
+    // Custom tables support the same metadata + field edits.
+    store
+        .add_table(&pid, "audit_log", "审计日志", "sl")
+        .unwrap();
+    store
+        .update_table(&pid, "audit_log", "audit_trail", "审计轨迹", "slsd")
+        .unwrap();
+    store
+        .add_field(
+            &pid,
+            "audit_trail",
+            &FieldEdit {
+                key: "ACTION".into(),
+                name: "动作".into(),
+                data_type: "VARCHAR".into(),
+                length: "64".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let with_custom = store
+        .update_field(
+            &pid,
+            "audit_trail",
+            "ACTION",
+            &FieldEdit {
+                key: "ACTION_TYPE".into(),
+                name: "动作类型".into(),
+                data_type: "VARCHAR".into(),
+                length: "128".into(),
+                primary_key: false,
+                not_null: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let custom = find_table(&with_custom, "audit_trail");
+    assert_eq!(custom.name, "审计轨迹");
+    assert_eq!(custom.group_id, "slsd");
+    assert_eq!(custom.field_count, 1);
+    assert_eq!(custom.fields[0].key, "ACTION_TYPE");
+    assert_eq!(custom.fields[0].display_type, "VARCHAR(128)");
+    let after_custom_delete = store
+        .remove_field(&pid, "audit_trail", "ACTION_TYPE")
+        .unwrap();
+    assert_eq!(
+        find_table(&after_custom_delete, "audit_trail").field_count,
+        0
+    );
+
+    // Persist across reopen.
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let view = reopened.get(&pid).unwrap();
+    let map_table = find_table(&view, "map_data_v2");
+    assert_eq!(map_table.name, "地图数据");
+    assert_eq!(map_table.group_name, "水利水电");
+    assert_eq!(map_table.field_count, 7);
+    assert!(map_table.fields.iter().any(|f| {
+        f.key == "COLLECT_TIME"
+            && f.display_type == "TIMESTAMP(6)"
+            && f.default_value == "CURRENT_TIMESTAMP"
+    }));
+    let item = find_table(&view, "inspection_item_v2");
+    assert_eq!(item.name, "巡检项V2");
+    assert!(item.fields.iter().any(|f| f.key == "ITEM_PK"));
+    assert_eq!(find_table(&view, "audit_trail").field_count, 0);
+    assert!(view.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .any(|relation| relation.source_table == "inspection_item_v2"
+            && relation.source_field == "ITEM_PK"));
+
+    // Deleting a renamed original table hides its raw key, not the new key.
+    let removed = reopened.remove_table(&pid, "inspection_item_v2").unwrap();
+    assert!(removed
+        .model
+        .schema_overrides
+        .deleted_tables
+        .iter()
+        .any(|key| key == "inspection_item"));
+    assert!(find_table_safe(&removed, "inspection_item").is_none());
+    assert!(find_table_safe(&removed, "inspection_item_v2").is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn find_table_safe(view: &ProjectView, key: &str) -> Option<crate::model::Table> {
+    view.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .flat_map(|group| group.tables.iter())
+        .find(|table| table.key == key)
+        .cloned()
+}
+
+#[test]
+fn exports_project_json_roundtrip() {
+    let dir = temp_store_dir("export");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+
+    store
+        .update_details(&pid, "导出测试项目", Some("导出描述"))
+        .unwrap()
+        .unwrap();
+
+    let first_db_id = created.view().model.databases[0].summary.id.clone();
+    let second_db_id = created.view().model.databases[1].summary.id.clone();
+    store.remove_database(&pid, &second_db_id).unwrap();
+    store
+        .update_database_info(
+            &pid,
+            &first_db_id,
+            &DatabaseInfoUpdate {
+                name: "主库".into(),
+                engine_key: Some("postgresql".into()),
+                host: Some("db.example.com".into()),
+                port: Some(Some(5432)),
+                database: Some("inventory".into()),
+                driver: None,
+            },
+        )
+        .unwrap();
+    store.add_database(&pid, "逻辑库").unwrap();
+
+    store
+        .update_table(
+            &pid,
+            "inspection_map_data",
+            "map_export",
+            "地图导出",
+            "slsd",
+        )
+        .unwrap();
+    store
+        .add_field(
+            &pid,
+            "map_export",
+            &FieldEdit {
+                key: "REMARK".into(),
+                name: "备注".into(),
+                comment: "导出字段".into(),
+                data_type: "VARCHAR".into(),
+                length: "120".into(),
+                scale: String::new(),
+                primary_key: false,
+                not_null: true,
+                auto_increment: false,
+                default_value: "N/A".into(),
+            },
+        )
+        .unwrap();
+    store
+        .update_field(
+            &pid,
+            "map_export",
+            "TIME",
+            &FieldEdit {
+                key: "COLLECT_TIME".into(),
+                name: "采集时间".into(),
+                comment: String::new(),
+                data_type: "TIMESTAMP".into(),
+                length: "6".into(),
+                scale: String::new(),
+                primary_key: false,
+                not_null: true,
+                auto_increment: false,
+                default_value: "CURRENT_TIMESTAMP".into(),
+            },
+        )
+        .unwrap();
+    store.remove_field(&pid, "map_export", "LGTD").unwrap();
+
+    store
+        .add_table(&pid, "audit_log", "审计日志", "sl")
+        .unwrap();
+    store
+        .add_field(
+            &pid,
+            "audit_log",
+            &FieldEdit {
+                key: "ACTION".into(),
+                name: "动作".into(),
+                data_type: "VARCHAR".into(),
+                length: "64".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .update_field(
+            &pid,
+            "audit_log",
+            "ACTION",
+            &FieldEdit {
+                key: "ACTION_TYPE".into(),
+                name: "动作类型".into(),
+                data_type: "VARCHAR".into(),
+                length: "128".into(),
+                primary_key: false,
+                not_null: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let area_group = {
+        let view = store.get(&pid).unwrap();
+        view.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .find(|group| {
+                group
+                    .tables
+                    .iter()
+                    .any(|table| table.key == "inspection_area")
+            })
+            .unwrap()
+            .id
+            .clone()
+    };
+    store
+        .update_table(
+            &pid,
+            "inspection_area",
+            "inspection_area_v2",
+            "巡检区域V2",
+            &area_group,
+        )
+        .unwrap();
+    store
+        .update_field(
+            &pid,
+            "inspection_area_v2",
+            "ID",
+            &FieldEdit {
+                key: "AREA_PK".into(),
+                name: "区域主键".into(),
+                data_type: "VARCHAR".into(),
+                length: "32".into(),
+                primary_key: true,
+                not_null: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store.remove_table(&pid, "inspection_item").unwrap();
+
+    let before = store.get(&pid).unwrap();
+    let exported = store.export_project(&pid).unwrap().unwrap();
+    assert!(!exported.contains("GBase8s.123"));
+    assert!(!exported.contains("\"password\""));
+    assert!(!exported.contains("\"username\""));
+    assert!(exported.contains("导出测试项目"));
+    let exported_value: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert!(exported_value
+        .get("entities")
+        .and_then(|v| v.as_array())
+        .is_some());
+    assert!(exported_value
+        .get("profile")
+        .and_then(|v| v.get("dataTypeSupports"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|items| items
+            .iter()
+            .any(|item| { item.get("defKey").and_then(|v| v.as_str()) == Some("GENERIC") })));
+
+    let export_dir = temp_store_dir("export-reimport");
+    let reimport_store = ProjectStore::open(&export_dir).unwrap();
+    let reimported = reimport_store
+        .import_str("导出的项目.json", &exported)
+        .unwrap();
+    let after = reimported.view();
+
+    assert_eq!(after.model.project.name, "导出测试项目");
+    assert_eq!(after.model.project.description, "导出描述");
+    assert_eq!(after.model.databases.len(), 2);
+    let first = &after.model.databases[0];
+    assert_eq!(first.summary.name, "主库");
+    assert_eq!(first.summary.engine, "PostgreSQL");
+    assert_eq!(first.summary.engine_key, "postgresql");
+    assert_eq!(first.summary.host, "db.example.com");
+    assert_eq!(first.summary.port, Some(5432));
+    assert_eq!(first.summary.database, "inventory");
+    assert_eq!(first.summary.driver, "org.postgresql.Driver");
+    let logical = &after.model.databases[1];
+    assert_eq!(logical.summary.name, "逻辑库");
+    assert_eq!(logical.summary.engine, "逻辑模型");
+    assert_eq!(logical.summary.engine_key, "generic");
+    assert_eq!(logical.summary.host, "");
+    assert_eq!(logical.summary.port, None);
+    assert_eq!(logical.summary.database, "");
+    assert_eq!(logical.summary.driver, "");
+
+    assert_eq!(
+        serde_json::to_value(&before.model.databases[0].detail).unwrap(),
+        serde_json::to_value(&first.detail).unwrap()
+    );
+    assert_eq!(before.model.project.name, after.model.project.name);
+    assert_eq!(
+        before.model.project.description,
+        after.model.project.description
+    );
+    assert_eq!(
+        before.model.project.table_count,
+        after.model.project.table_count
+    );
+    assert_eq!(
+        before.model.project.field_count,
+        after.model.project.field_count
+    );
+    assert_eq!(
+        before.model.project.group_count,
+        after.model.project.group_count
+    );
+    assert_eq!(
+        before.model.project.index_count,
+        after.model.project.index_count
+    );
+    assert_eq!(
+        before.model.project.relation_count,
+        after.model.project.relation_count
+    );
+
+    // Exporting a project with zero databases also round-trips cleanly.
+    let zero_view = store.get(&pid).unwrap();
+    for db in zero_view.model.databases.clone() {
+        store.remove_database(&pid, &db.summary.id).unwrap();
+    }
+    let zero_export = store.export_project(&pid).unwrap().unwrap();
+    let zero_dir = temp_store_dir("export-zero");
+    let zero_store = ProjectStore::open(&zero_dir).unwrap();
+    let zero_reimport = zero_store.import_str("zero.json", &zero_export).unwrap();
+    assert_eq!(zero_reimport.view().model.databases.len(), 0);
+    assert_eq!(zero_reimport.view().model.project.table_count, 56);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&export_dir);
+    let _ = fs::remove_dir_all(&zero_dir);
+}
+
+#[test]
+fn creates_empty_projects_and_persists() {
+    let dir = temp_store_dir("create-project");
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.create_project("  新项目  ", "  项目描述  ").unwrap();
+    assert_eq!(created.model.project.name, "新项目");
+    assert_eq!(created.model.project.description, "项目描述");
+    assert_eq!(created.model.project.table_count, 0);
+    assert_eq!(created.model.project.field_count, 0);
+    assert_eq!(created.model.project.group_count, 0);
+    assert_eq!(created.model.databases.len(), 0);
+    assert_eq!(created.source_file, "新项目.json");
+    assert!(created.id.starts_with("p-"));
+
+    // The same name/description can be used again; every new project is
+    // persisted independently.
+    let second = store.create_project("新项目", "项目描述").unwrap();
+    assert_ne!(second.id, created.id);
+    assert_eq!(store.count(), 2);
+
+    assert!(store.create_project("   ", "").is_err());
+    assert!(store
+        .create_project(&"x".repeat(MAX_PROJECT_NAME_CHARS + 1), "")
+        .is_err());
+    assert!(store
+        .create_project("项目", &"d".repeat(MAX_PROJECT_DESCRIPTION_CHARS + 1))
+        .is_err());
+
+    let with_db = store.add_database(&created.id, "逻辑库").unwrap();
+    assert_eq!(with_db.model.databases.len(), 1);
+    assert_eq!(with_db.model.project.name, "新项目");
+    assert_eq!(with_db.model.project.group_count, 1);
+    let default_group = &with_db.model.databases[0].detail.groups[0];
+    assert_eq!(default_group.name, "默认分组");
+    assert_eq!(default_group.table_count, 0);
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    assert_eq!(reopened.count(), 2);
+    let view = reopened.get(&created.id).unwrap();
+    assert_eq!(view.model.project.name, "新项目");
+    assert_eq!(view.model.project.description, "项目描述");
+    assert_eq!(view.model.databases.len(), 1);
+    assert!(view.source.contains("\"dbConn\": []"));
+    let exported = reopened.export_project(&created.id).unwrap().unwrap();
+    assert!(exported.contains("新项目"));
+    assert!(exported.contains("逻辑库"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adds_groups_and_persists() {
+    let dir = temp_store_dir("groups");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+
+    let with_group = store.add_group(&pid, "  报表分组  ").unwrap();
+    assert_eq!(with_group.model.project.group_count, 3);
+    for db in &with_group.model.databases {
+        let group = db.detail.groups.last().unwrap();
+        assert_eq!(group.name, "报表分组");
+        assert_eq!(group.table_count, 0);
+        assert!(group.id.starts_with("grp-"));
+    }
+    let report_group_id = with_group.model.databases[0]
+        .detail
+        .groups
+        .last()
+        .unwrap()
+        .id
+        .clone();
+
+    assert!(matches!(
+        store.add_group(&pid, "报表分组").unwrap_err(),
+        TableEditError::Invalid(message) if message.contains("已存在同名分组")
+    ));
+    assert!(matches!(
+        store.add_group(&pid, "   ").unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .add_group(&pid, &"g".repeat(MAX_GROUP_NAME_CHARS + 1))
+            .unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert_eq!(
+        store.add_group("missing", "分组").unwrap_err(),
+        TableEditError::ProjectNotFound
+    );
+
+    store
+        .add_table(&pid, "report_table", "报表", &report_group_id)
+        .unwrap();
+    let with_empty = store.add_group(&pid, "空分组").unwrap();
+    assert_eq!(with_empty.model.project.group_count, 4);
+
+    let exported = store.export_project(&pid).unwrap().unwrap();
+    assert!(exported.contains("报表分组"));
+    assert!(exported.contains("空分组"));
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let view = reopened.get(&pid).unwrap();
+    assert_eq!(view.model.project.group_count, 4);
+    let report_group = view.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .find(|group| group.name == "报表分组")
+        .unwrap();
+    assert_eq!(report_group.table_count, 1);
+    assert_eq!(report_group.tables[0].key, "report_table");
+    let empty_group = view.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .find(|group| group.name == "空分组")
+        .unwrap();
+    assert_eq!(empty_group.table_count, 0);
+
+    let export_dir = temp_store_dir("groups-export");
+    let export_store = ProjectStore::open(&export_dir).unwrap();
+    let reimported = export_store
+        .import_str("导出的项目.json", &exported)
+        .unwrap();
+    let after = reimported.view();
+    assert_eq!(after.model.project.group_count, 4);
+    let report_group = after.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .find(|group| group.name == "报表分组")
+        .unwrap();
+    assert_eq!(report_group.table_count, 1);
+    assert_eq!(report_group.tables[0].key, "report_table");
+    assert!(after.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .any(|group| group.name == "空分组" && group.table_count == 0));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn adds_database_with_full_info_and_persists() {
+    let dir = temp_store_dir("add-db-info");
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.create_project("连接测试", "").unwrap();
+    let pid = created.id.clone();
+
+    let added = store
+        .add_database_with_info(
+            &pid,
+            &DatabaseInfoUpdate {
+                name: " 主库 ".into(),
+                engine_key: Some("mysql".into()),
+                host: Some(" 10.0.0.8 ".into()),
+                port: Some(Some(3306)),
+                database: Some(" erp ".into()),
+                driver: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(added.model.databases.len(), 1);
+    let main_db = &added.model.databases[0].summary;
+    assert_eq!(main_db.name, "主库");
+    assert_eq!(main_db.engine, "MySQL");
+    assert_eq!(main_db.engine_key, "mysql");
+    assert_eq!(main_db.host, "10.0.0.8");
+    assert_eq!(main_db.port, Some(3306));
+    assert_eq!(main_db.database, "erp");
+    assert_eq!(main_db.endpoint, "10.0.0.8:3306");
+    assert_eq!(main_db.driver, "com.mysql.cj.jdbc.Driver");
+    assert_eq!(added.model.project.group_count, 1);
+    assert_eq!(added.model.databases[0].detail.groups[0].name, "默认分组");
+
+    let generic = store
+        .add_database_with_info(
+            &pid,
+            &DatabaseInfoUpdate {
+                name: "逻辑库".into(),
+                engine_key: Some("generic".into()),
+                host: Some("ignored".into()),
+                port: Some(Some(3306)),
+                database: Some("ignored".into()),
+                driver: Some("ignored.Driver".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(generic.model.databases.len(), 2);
+    let logical = &generic.model.databases[1].summary;
+    assert_eq!(logical.engine, "逻辑模型");
+    assert_eq!(logical.engine_key, "generic");
+    assert_eq!(logical.host, "");
+    assert_eq!(logical.port, None);
+    assert_eq!(logical.database, "");
+    assert_eq!(logical.driver, "");
+    // Existing project groups are kept; no second default group is added.
+    assert_eq!(generic.model.project.group_count, 1);
+
+    assert!(matches!(
+        store
+            .add_database_with_info(
+                &pid,
+                &DatabaseInfoUpdate {
+                    name: "坏引擎".into(),
+                    engine_key: Some("unknown-engine".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .add_database_with_info(
+                &pid,
+                &DatabaseInfoUpdate {
+                    name: "主库".into(),
+                    engine_key: Some("generic".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+        DatabaseEditError::Invalid(_)
+    ));
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let view = reopened.get(&pid).unwrap();
+    assert_eq!(view.model.databases.len(), 2);
+    assert_eq!(view.model.databases[0].summary.engine, "MySQL");
+    assert_eq!(view.model.databases[0].summary.endpoint, "10.0.0.8:3306");
+    assert_eq!(view.model.databases[1].summary.engine_key, "generic");
+
+    let exported = reopened.export_project(&pid).unwrap().unwrap();
+    let export_dir = temp_store_dir("add-db-info-export");
+    let export_store = ProjectStore::open(&export_dir).unwrap();
+    let reimported = export_store
+        .import_str("导出的项目.json", &exported)
+        .unwrap();
+    let after = reimported.view();
+    assert_eq!(after.model.databases.len(), 2);
+    assert_eq!(after.model.databases[0].summary.engine, "MySQL");
+    assert_eq!(
+        after.model.databases[0].summary.driver,
+        "com.mysql.cj.jdbc.Driver"
+    );
+    assert_eq!(after.model.databases[0].summary.host, "10.0.0.8");
+    assert_eq!(after.model.databases[0].summary.port, Some(3306));
+    assert_eq!(after.model.databases[0].summary.database, "erp");
+    assert_eq!(after.model.databases[1].summary.engine_key, "generic");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn manages_relations_and_exports() {
+    let dir = temp_store_dir("relations");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+
+    let initial = store.get(&pid).unwrap();
+    let db_detail = &initial.model.databases[0].detail;
+    assert_eq!(db_detail.relations.len(), 4);
+    let raw_relation = db_detail.relations[0].clone();
+    let deleted_relation_id = db_detail.relations[1].id.clone();
+
+    let added = store
+        .add_relation(
+            &pid,
+            &RelationEdit {
+                relation: "1:1".into(),
+                diagram: "巡检关系图".into(),
+                source_table: "inspection_line".into(),
+                source_field: "ID".into(),
+                target_table: "inspection_map_data".into(),
+                target_field: "ID".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(added.model.project.relation_count, 5);
+    let added_relation = added.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .find(|relation| {
+            relation.source_table == "inspection_line"
+                && relation.target_table == "inspection_map_data"
+        })
+        .unwrap()
+        .clone();
+    assert_eq!(added_relation.relation, "1:1");
+    assert_eq!(added_relation.diagram, "巡检关系图");
+    assert!(added_relation.id.starts_with("dbManer-rel-"));
+    assert!(!added_relation.source_table_name.is_empty());
+    assert!(!added_relation.target_table_name.is_empty());
+    let added_id = added_relation.id.clone();
+
+    let updated = store
+        .update_relation(
+            &pid,
+            &added_id,
+            &RelationEdit {
+                relation: "n:m".into(),
+                diagram: "自定义关系图".into(),
+                source_table: "inspection_line".into(),
+                source_field: "LINE_NAME".into(),
+                target_table: "inspection_map_data".into(),
+                target_field: "POINT_NAME".into(),
+            },
+        )
+        .unwrap();
+    let updated_relation = updated.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .find(|relation| relation.id == added_id)
+        .unwrap();
+    assert_eq!(updated_relation.relation, "n:m");
+    assert_eq!(updated_relation.diagram, "自定义关系图");
+    assert_eq!(updated_relation.source_field, "LINE_NAME");
+    assert_eq!(updated_relation.target_field, "POINT_NAME");
+
+    let updated_raw = store
+        .update_relation(
+            &pid,
+            &raw_relation.id,
+            &RelationEdit {
+                relation: "n:m".into(),
+                diagram: raw_relation.diagram.clone(),
+                source_table: raw_relation.source_table.clone(),
+                source_field: raw_relation.source_field.clone(),
+                target_table: raw_relation.target_table.clone(),
+                target_field: raw_relation.target_field.clone(),
+            },
+        )
+        .unwrap();
+    let raw_after_update = updated_raw.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .find(|relation| relation.id == raw_relation.id)
+        .unwrap();
+    assert_eq!(raw_after_update.relation, "n:m");
+
+    assert!(matches!(
+        store
+            .add_relation(
+                &pid,
+                &RelationEdit {
+                    relation: "1:n".into(),
+                    diagram: "图".into(),
+                    source_table: "inspection_line".into(),
+                    source_field: "NO_SUCH_FIELD".into(),
+                    target_table: "inspection_map_data".into(),
+                    target_field: "ID".into(),
+                },
+            )
+            .unwrap_err(),
+        TableEditError::Invalid(message) if message.contains("源字段")
+    ));
+    assert_eq!(
+        store
+            .update_relation(
+                &pid,
+                "missing-relation",
+                &RelationEdit {
+                    relation: "1:n".into(),
+                    diagram: "图".into(),
+                    source_table: "inspection_line".into(),
+                    source_field: "ID".into(),
+                    target_table: "inspection_map_data".into(),
+                    target_field: "ID".into(),
+                },
+            )
+            .unwrap_err(),
+        TableEditError::RelationNotFound
+    );
+
+    // Renaming the target table/field keeps editable relations in sync.
+    let map_group = store.get(&pid).unwrap().model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .find(|group| {
+            group
+                .tables
+                .iter()
+                .any(|table| table.key == "inspection_map_data")
+        })
+        .unwrap()
+        .id
+        .clone();
+    store
+        .update_table(
+            &pid,
+            "inspection_map_data",
+            "map_rel",
+            "地图关联",
+            &map_group,
+        )
+        .unwrap();
+    let renamed_field = store
+        .update_field(
+            &pid,
+            "map_rel",
+            "POINT_NAME",
+            &FieldEdit {
+                key: "MAP_PK".into(),
+                name: "地图主键".into(),
+                data_type: "VARCHAR".into(),
+                length: "32".into(),
+                primary_key: true,
+                not_null: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let synced_relation = renamed_field.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .find(|relation| relation.id == added_id)
+        .unwrap();
+    assert_eq!(synced_relation.target_table, "map_rel");
+    assert_eq!(synced_relation.target_field, "MAP_PK");
+    assert_eq!(synced_relation.target_table_name, "地图关联");
+
+    // A second custom relation can be deleted cleanly.
+    let extra = store
+        .add_relation(
+            &pid,
+            &RelationEdit {
+                relation: "1:n".into(),
+                diagram: "自定义关系图".into(),
+                source_table: "inspection_line".into(),
+                source_field: "ID".into(),
+                target_table: "map_rel".into(),
+                target_field: "RECORD_ID".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(extra.model.project.relation_count, 6);
+    let extra_id = extra.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .find(|relation| {
+            relation.source_table == "inspection_line"
+                && relation.target_table == "map_rel"
+                && relation.target_field == "RECORD_ID"
+        })
+        .unwrap()
+        .id
+        .clone();
+    let after_extra_delete = store.remove_relation(&pid, &extra_id).unwrap();
+    assert_eq!(after_extra_delete.model.project.relation_count, 5);
+    assert!(after_extra_delete.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .all(|relation| relation.id != extra_id));
+
+    // Delete a raw relation.
+    let after_raw_delete = store.remove_relation(&pid, &deleted_relation_id).unwrap();
+    assert_eq!(after_raw_delete.model.project.relation_count, 4);
+    assert!(after_raw_delete
+        .model
+        .schema_overrides
+        .deleted_relations
+        .iter()
+        .any(|id| id == &deleted_relation_id));
+    assert!(after_raw_delete.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .all(|relation| relation.id != deleted_relation_id));
+
+    let exported = store.export_project(&pid).unwrap().unwrap();
+    assert!(exported.contains("自定义关系图"));
+    assert!(exported.contains("n:m"));
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let view = reopened.get(&pid).unwrap();
+    assert_eq!(view.model.project.relation_count, 4);
+    assert!(view.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .all(|relation| relation.id != deleted_relation_id));
+    assert_eq!(
+        view.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| relation.id == raw_relation.id)
+            .unwrap()
+            .relation,
+        "n:m"
+    );
+
+    let export_dir = temp_store_dir("relations-export");
+    let export_store = ProjectStore::open(&export_dir).unwrap();
+    let reimported = export_store
+        .import_str("导出的项目.json", &exported)
+        .unwrap();
+    let after = reimported.view();
+    assert_eq!(after.model.project.relation_count, 4);
+    let reimported_custom = after.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .find(|relation| {
+            relation.source_table == "inspection_line"
+                && relation.target_table == "map_rel"
+                && relation.source_field == "LINE_NAME"
+                && relation.target_field == "MAP_PK"
+        })
+        .expect("custom relation should survive export/reimport");
+    assert_eq!(reimported_custom.relation, "n:m");
+    assert_eq!(reimported_custom.diagram, "自定义关系图");
+    assert!(after.model.databases[0]
+        .detail
+        .relations
+        .iter()
+        .all(|relation| relation.id != deleted_relation_id));
+    assert_eq!(
+        after.model.databases[0]
+            .detail
+            .relations
+            .iter()
+            .find(|relation| relation.id == raw_relation.id)
+            .unwrap()
+            .relation,
+        "n:m"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn renames_groups_and_persists() {
+    let dir = temp_store_dir("rename-groups");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+
+    let renamed_raw = store.rename_group(&pid, "sl", "  水利业务  ").unwrap();
+    assert_eq!(renamed_raw.model.project.group_count, 2);
+    for db in &renamed_raw.model.databases {
+        let group = db
+            .detail
+            .groups
+            .iter()
+            .find(|group| group.id == "sl")
+            .unwrap();
+        assert_eq!(group.name, "水利业务");
+    }
+    let map_table = renamed_raw.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .find(|group| group.id == "sl")
+        .unwrap()
+        .tables
+        .iter()
+        .find(|table| table.key == "inspection_map_data")
+        .unwrap();
+    assert_eq!(map_table.group_name, "水利业务");
+
+    let with_added = store.add_group(&pid, "临时分组").unwrap();
+    let added_id = with_added.model.databases[0]
+        .detail
+        .groups
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let renamed_added = store.rename_group(&pid, &added_id, "新分组").unwrap();
+    assert!(renamed_added.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .any(|group| group.id == added_id && group.name == "新分组"));
+
+    assert!(matches!(
+        store.rename_group(&pid, "sl", "水利水电").unwrap_err(),
+        TableEditError::Invalid(message) if message.contains("已存在同名分组")
+    ));
+    assert!(matches!(
+        store.rename_group(&pid, "sl", "  ").unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert!(matches!(
+        store
+            .rename_group(&pid, "sl", &"组".repeat(MAX_GROUP_NAME_CHARS + 1))
+            .unwrap_err(),
+        TableEditError::Invalid(_)
+    ));
+    assert_eq!(
+        store
+            .rename_group(&pid, "missing-group", "名称")
+            .unwrap_err(),
+        TableEditError::GroupNotFound
+    );
+
+    let exported = store.export_project(&pid).unwrap().unwrap();
+    assert!(exported.contains("水利业务"));
+    assert!(exported.contains("新分组"));
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let view = reopened.get(&pid).unwrap();
+    assert_eq!(
+        view.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .find(|group| group.id == "sl")
+            .unwrap()
+            .name,
+        "水利业务"
+    );
+
+    let export_dir = temp_store_dir("rename-groups-export");
+    let export_store = ProjectStore::open(&export_dir).unwrap();
+    let reimported = export_store
+        .import_str("导出的项目.json", &exported)
+        .unwrap();
+    let after = reimported.view();
+    assert_eq!(after.model.project.group_count, 3);
+    assert!(after.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .any(|group| group.name == "水利业务"));
+    assert!(after.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .any(|group| group.name == "新分组"));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn export_strips_unknown_credential_fields_and_protects_raw_files() {
+    let dir = temp_store_dir("export-sanitize");
+    let store = ProjectStore::open(&dir).unwrap();
+    let mut root: serde_json::Value = serde_json::from_str(&sample_source()).unwrap();
+    root.as_object_mut().unwrap().insert(
+        "legacyConnection".to_string(),
+        serde_json::json!({
+            "username": "sa",
+            "password": "super-secret",
+            "apiKey": "key-123",
+            "secret_key": "sk-456",
+            "host": "db.internal",
+        }),
+    );
+    root.as_object_mut().unwrap().insert(
+        "customMeta".to_string(),
+        serde_json::json!({ "note": "keep-me" }),
+    );
+    let source = serde_json::to_string(&root).unwrap();
+    let created = store.import_str("sanitize.json", &source).unwrap();
+    let id = created.view().id.clone();
+    let exported = store.export_project(&id).unwrap().unwrap();
+    for secret in [
+        "super-secret",
+        "key-123",
+        "sk-456",
+        "\"sa\"",
+        "username",
+        "password",
+    ] {
+        assert!(!exported.contains(secret), "export leaked {secret}");
+    }
+    assert!(exported.contains("db.internal"));
+    assert!(exported.contains("keep-me"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("models").join(format!("{id}.json")))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_unsupported_index_versions() {
+    let dir = temp_store_dir("bad-index-version");
+    fs::create_dir_all(dir.join("models")).unwrap();
+    fs::write(dir.join("index.json"), r#"{"version": 99, "projects": []}"#).unwrap();
+    let error = match ProjectStore::open(&dir) {
+        Ok(_) => panic!("expected unsupported index version to be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.contains("版本"), "unexpected error: {error}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn table_lookup_and_duplicate_checks_share_case_semantics() {
+    let dir = temp_store_dir("table-case");
+    let store = ProjectStore::open(&dir).unwrap();
+    let project = store.create_project("大小写项目", "").unwrap();
+    let pid = project.id.clone();
+    let with_db = store.add_database(&pid, "库").unwrap();
+    let db_id = with_db.model.databases[0].summary.id.clone();
+    let added = store
+        .add_table(
+            &pid,
+            "Foo",
+            "Foo 表",
+            &with_db.model.databases[0].detail.groups[0].id,
+        )
+        .unwrap();
+    assert!(added.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .flat_map(|group| group.tables.iter())
+        .any(|table| table.key == "Foo"));
+    // Same table in different case is rejected by the duplicate check.
+    let duplicate = store.add_table(&pid, "foo", "小写", "").unwrap_err();
+    assert!(duplicate.message().contains("已存在同名数据表"));
+
+    // Lookup accepts a different case and resolves to the canonical key.
+    let renamed = store
+        .update_table(&pid, "foo", "Foo2", "Foo2 表", "")
+        .unwrap();
+    assert!(renamed.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .flat_map(|group| group.tables.iter())
+        .any(|table| table.key == "Foo2"));
+    // Case-only rename is allowed and persisted.
+    let cased = store
+        .update_table(&pid, "FOO2", "foo2", "foo2 表", "")
+        .unwrap();
+    assert!(cased.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .flat_map(|group| group.tables.iter())
+        .any(|table| table.key == "foo2"));
+    let removed = store.remove_table(&pid, "Foo2").unwrap();
+    assert!(!removed.model.databases[0]
+        .detail
+        .groups
+        .iter()
+        .flat_map(|group| group.tables.iter())
+        .any(|table| table.key == "foo2"));
+    let _ = db_id;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exported_logical_and_new_engines_roundtrip() {
+    let dir = temp_store_dir("engine-roundtrip");
+    let export_dir = temp_store_dir("engine-roundtrip-import");
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.create_project("引擎往返", "").unwrap();
+    let pid = created.id.clone();
+    let with_db = store.add_database(&pid, "逻辑库").unwrap();
+    let db_id = with_db.model.databases[0].summary.id.clone();
+    let logical = store
+        .update_database_info(
+            &pid,
+            &db_id,
+            &DatabaseInfoUpdate {
+                name: "逻辑库".to_string(),
+                engine_key: Some("generic".to_string()),
+                host: Some("ignored.example".to_string()),
+                port: Some(Some(3306)),
+                database: Some("ignored".to_string()),
+                driver: Some("ignored.Driver".to_string()),
+            },
+        )
+        .unwrap();
+    assert_eq!(logical.model.databases[0].summary.engine_key, "generic");
+    assert!(logical.model.databases[0].summary.host.is_empty());
+
+    let doris = store
+        .update_database_info(
+            &pid,
+            &db_id,
+            &DatabaseInfoUpdate {
+                name: "分析库".to_string(),
+                engine_key: Some("doris".to_string()),
+                host: Some("10.0.0.8".to_string()),
+                port: Some(Some(9030)),
+                database: Some("analytics".to_string()),
+                driver: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(doris.model.databases[0].summary.engine_key, "doris");
+    assert_eq!(doris.model.databases[0].summary.engine, "Apache Doris");
+    assert_eq!(
+        doris.model.databases[0].summary.driver,
+        "com.mysql.cj.jdbc.Driver"
+    );
+
+    let exported = store.export_project(&pid).unwrap().unwrap();
+    drop(store);
+    let imported_store = ProjectStore::open(&export_dir).unwrap();
+    let reimported = imported_store
+        .import_str("引擎往返.json", &exported)
+        .unwrap();
+    let db = &reimported.view().model.databases[0];
+    assert_eq!(db.summary.engine_key, "doris");
+    assert_eq!(db.summary.engine, "Apache Doris");
+    assert_eq!(db.summary.host, "10.0.0.8");
+    assert_eq!(db.summary.port, Some(9030));
+    assert_eq!(db.summary.database, "analytics");
+    drop(imported_store);
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&export_dir);
+}
+
+#[test]
+fn rejects_second_process_opening_same_store() {
+    let dir = temp_store_dir("single-instance");
+    let first = ProjectStore::open(&dir).unwrap();
+    let second = ProjectStore::open(&dir);
+    assert!(second.is_err(), "second store instance must be rejected");
+    drop(first);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recovers_logged_state_after_lock_poisoning() {
+    let dir = temp_store_dir("lock-poison");
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("poison.json", &sample_source()).unwrap();
+    let id = created.view().id.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = store.projects.write().unwrap();
+        panic!("simulate poisoned writer");
+    }));
+    assert!(result.is_err());
+    assert!(store.projects.is_poisoned());
+    assert_eq!(store.count(), 1);
+    assert_eq!(store.list_summaries().len(), 1);
+    assert!(store.get(&id).is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitizes_display_file_names() {
+    assert_eq!(sanitize_filename("../../模型.json"), "模型.json");
+    assert_eq!(sanitize_filename("C:\\temp\\模型.json"), "模型.json");
+    assert_eq!(sanitize_filename("   "), DEFAULT_FILENAME);
+}
+
+#[test]
+fn skips_corrupt_entries_on_open_without_affecting_others() {
+    let dir = temp_store_dir("corrupt");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("ok.json", &source).unwrap();
+    let broken_id = created.view().id.clone();
+    let kept = store.create_project("保留项目", "仍然可读").unwrap();
+    drop(store);
+
+    // Corrupt one project's raw model and register two more broken shards:
+    // a missing model file and a state whose internal id does not match.
+    fs::write(
+        dir.join("models").join(format!("{broken_id}.json")),
+        "{ broken",
+    )
+    .unwrap();
+    let stale_dir = dir.join("projects").join("p-stale");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(
+        stale_dir.join("state.json"),
+        r#"{"version":1,"entry":{"id":"p-stale","fileName":"stale.json","importedAtMs":1}}"#,
+    )
+    .unwrap();
+    let mismatch_dir = dir.join("projects").join("p-mismatch");
+    fs::create_dir_all(&mismatch_dir).unwrap();
+    fs::write(
+        mismatch_dir.join("state.json"),
+        r#"{"version":1,"entry":{"id":"p-other","fileName":"other.json","importedAtMs":2}}"#,
+    )
+    .unwrap();
+
+    let reopened = ProjectStore::open(&dir).unwrap();
+    assert_eq!(reopened.count(), 1);
+    assert!(reopened.get(&kept.id).is_some());
+    assert!(reopened.get(&broken_id).is_none());
+    assert!(reopened.get("p-stale").is_none());
+    // The healthy shard is still on disk and untouched.
+    assert!(dir
+        .join("projects")
+        .join(&kept.id)
+        .join("state.json")
+        .exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_legacy_index_json_layout() {
+    let dir = temp_store_dir("legacy-index");
+    fs::create_dir_all(dir.join("models")).unwrap();
+    let legacy_id = "p-legacy1";
+    let mut root: serde_json::Value = serde_json::from_str(&sample_source()).unwrap();
+    root["name"] = serde_json::Value::String("旧项目".to_string());
+    let source = serde_json::to_string(&root).unwrap();
+    fs::write(
+        dir.join("models").join(format!("{legacy_id}.json")),
+        &source,
+    )
+    .unwrap();
+    let legacy_index = format!(
+        r#"{{
+              "version": 1,
+              "projects": [
+                {{"id": "{legacy_id}", "fileName": "legacy.json", "importedAtMs": 1}}
+              ]
+            }}"#
+    );
+    fs::write(dir.join("index.json"), legacy_index).unwrap();
+
+    let store = ProjectStore::open(&dir).unwrap();
+    assert_eq!(store.count(), 1);
+    let restored = store.get(legacy_id).unwrap();
+    assert_eq!(restored.model.project.name, "旧项目");
+    assert!(dir
+        .join("projects")
+        .join(legacy_id)
+        .join("state.json")
+        .exists());
+    assert!(!dir.join("index.json").exists());
+    assert!(dir.join("index.json.migrated").exists());
+    drop(store);
+
+    let reopened = ProjectStore::open(&dir).unwrap();
+    assert_eq!(reopened.count(), 1);
+    assert_eq!(
+        reopened.get(legacy_id).unwrap().model.project.name,
+        "旧项目"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

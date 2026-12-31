@@ -78,6 +78,8 @@ jobs:
         run: echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
       - name: Build release binary
+        env:
+          DBMANER_BUILD_VERSION: ${{ github.ref_name }}
         run: cargo build --release --locked --bin dbManer --target ${{ matrix.target }}
 
       - name: Package (Unix)

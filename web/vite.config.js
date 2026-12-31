@@ -13,6 +13,9 @@ export default defineConfig({
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
+        // Single-file bundle: src/server.rs embeds exactly app.js and app.css,
+        // so dynamic chunks must never be emitted.
+        inlineDynamicImports: true,
         entryFileNames: 'assets/app.js',
         chunkFileNames: 'assets/app-[name].js',
         assetFileNames: (assetInfo) =>

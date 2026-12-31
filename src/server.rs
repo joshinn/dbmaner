@@ -951,4 +951,191 @@ mod tests {
         );
         assert!(is_json_content_type(&headers));
     }
+
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tower::ServiceExt;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn test_app(label: &str) -> (Router, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "dbmaner-server-{label}-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ProjectStore::open(&dir).unwrap();
+        (router(AppState::new(store)), dir)
+    }
+
+    async fn send(app: &Router, request: Request<Body>) -> Response {
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn serves_home_meta_and_security_headers() {
+        let (app, dir) = test_app("home");
+        let response = send(
+            &app,
+            Request::builder().uri("/").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert!(headers
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+        assert!(headers.contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(headers.get(header::X_FRAME_OPTIONS).unwrap(), "DENY");
+        assert_eq!(headers.get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+
+        let meta = send(
+            &app,
+            Request::builder()
+                .uri("/api/meta")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(meta.status(), StatusCode::OK);
+        let meta_json = json_body(meta).await;
+        assert!(meta_json["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|engine| engine["key"] == "generic" && engine["label"] == "逻辑模型"));
+        assert_eq!(meta_json["limits"]["projectName"], 80);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn project_api_lifecycle_and_error_statuses() {
+        let (app, dir) = test_app("lifecycle");
+        let create = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::HOST, "127.0.0.1:3860")
+                .body(Body::from(r#"{"name":"接口项目","description":"描述"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let created = json_body(create).await;
+        let id = created["project"]["id"].as_str().unwrap().to_string();
+
+        let list = send(
+            &app,
+            Request::builder()
+                .uri("/api/projects")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(list.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(list).await["projects"].as_array().unwrap().len(),
+            1
+        );
+
+        // Validation errors stay 400.
+        let invalid = send(
+            &app,
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/projects/{id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"   "}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let remove = send(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/projects/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(remove.status(), StatusCode::OK);
+
+        let missing = send(
+            &app,
+            Request::builder()
+                .uri(format!("/api/projects/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn import_checks_content_type_and_origin() {
+        let (app, dir) = test_app("import");
+        let payload = r#"{"name":"导入项目","describe":"","dbConn":[],"dbConns":[],"entities":[],"viewGroups":[]}"#;
+
+        let wrong_type = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects/import?filename=demo.json")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let cross_origin = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects/import?filename=demo.json")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::HOST, "127.0.0.1:3860")
+                .header(header::ORIGIN, "http://evil.example")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+
+        let ok = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects/import?filename=demo.json")
+                .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                .header(header::HOST, "127.0.0.1:3860")
+                .header(header::ORIGIN, "http://127.0.0.1:3860")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        let json = json_body(ok).await;
+        assert_eq!(json["created"], true);
+        assert_eq!(json["project"]["name"], "导入项目");
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
