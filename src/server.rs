@@ -152,7 +152,9 @@ async fn origin_guard(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://api.github.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+/// GitHub repository used for update checks (`/releases/latest`).
+const UPDATE_REPOSITORY: &str = "joshinn/dbmaner";
 
 async fn security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
@@ -260,6 +262,8 @@ async fn meta() -> Response {
         })
         .collect();
     json_no_store(json!({
+        "version": env!("DBMANER_VERSION"),
+        "repository": UPDATE_REPOSITORY,
         "engines": engines,
         "limits": {
             "filename": MAX_FILENAME_CHARS,
@@ -1071,6 +1075,7 @@ mod tests {
     fn security_policy_blocks_framing_and_external_scripts() {
         assert!(CONTENT_SECURITY_POLICY.contains("frame-ancestors 'none'"));
         assert!(CONTENT_SECURITY_POLICY.contains("script-src 'self'"));
+        assert!(CONTENT_SECURITY_POLICY.contains("connect-src 'self' https://api.github.com"));
         assert!(!CONTENT_SECURITY_POLICY.contains("script-src 'self' 'unsafe-inline'"));
     }
 
@@ -1150,6 +1155,8 @@ mod tests {
             .iter()
             .any(|engine| engine["key"] == "generic" && engine["label"] == "逻辑模型"));
         assert_eq!(meta_json["limits"]["projectName"], 80);
+        assert_eq!(meta_json["repository"], "joshinn/dbmaner");
+        assert!(!meta_json["version"].as_str().unwrap_or("").is_empty());
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }

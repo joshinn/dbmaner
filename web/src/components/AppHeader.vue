@@ -1,6 +1,7 @@
 <script setup>
 import { DatabaseOutlined, ArrowLeftOutlined, AppstoreOutlined } from '@ant-design/icons-vue';
 import { dbUrl, projectUrl } from '../utils';
+import UpdateButton from './UpdateButton.vue';
 
 const props = defineProps({
   mode: { type: String, default: 'site' }, // site | simple | detail
@@ -29,6 +30,7 @@ const props = defineProps({
         <span v-if="projectCount !== null" class="header-count" :title="`本地已保存 ${projectCount} 个项目`">
           {{ projectCount }} 个项目
         </span>
+        <UpdateButton />
       </div>
     </div>
   </header>

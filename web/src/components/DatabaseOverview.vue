@@ -50,7 +50,7 @@ function firstTableKey() {
 </script>
 
 <template>
-  <div class="overview">
+  <div class="overview" :class="`engine--${db.engineKey || 'generic'}`">
     <div class="page-kicker">
       <span>Database Overview</span><span class="sep">/</span><span class="kicker-cn">数据库概览</span>
     </div>
@@ -60,11 +60,10 @@ function firstTableKey() {
           <span class="engine-mark"><DatabaseOutlined /></span>
           <div class="overview-title">
             <h1>{{ db.name }}</h1>
+            <div v-if="db.database" class="overview-db-name" :title="db.database">{{ db.database }}</div>
             <div class="overview-sub">
+              <span class="overview-endpoint-text" :title="endpointText">{{ endpointText }}</span>
               <span class="engine-pill"><span class="dot"></span>{{ db.engine }}</span>
-              <code>{{ endpointText }}</code>
-              <span v-if="db.database">·</span>
-              <span v-if="db.database">{{ db.database }}</span>
             </div>
           </div>
         </div>

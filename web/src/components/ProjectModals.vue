@@ -452,18 +452,18 @@ function submitActive() {
         <p class="dbmaner-modal-desc">
           {{
             modal.mode === 'add'
-              ? '填写数据库名称、引擎与连接信息。字段类型会按所选引擎映射；选择「逻辑模型」时不绑定真实连接。'
-              : '修改数据库名称、引擎与连接信息。字段类型会按所选引擎重新映射；选择「逻辑模型」时不绑定真实连接。'
+              ? '填写数据库、引擎与连接信息。字段类型会按所选引擎映射；选择「逻辑模型」时不绑定真实连接。'
+              : '修改数据库、引擎与连接信息。字段类型会按所选引擎重新映射；选择「逻辑模型」时不绑定真实连接。'
           }}
         </p>
         <a-form layout="vertical" @submit.prevent="submitActive">
           <div class="modal-form-grid">
-            <a-form-item label="数据库名称" required>
+            <a-form-item label="数据库" required>
               <a-input
                 v-model:value="modal.name"
                 autofocus
                 :maxlength="LIMITS.databaseName"
-                placeholder="输入数据库名称"
+                placeholder="输入数据库"
                 :disabled="modal.busy"
                 @input="clearError"
               />

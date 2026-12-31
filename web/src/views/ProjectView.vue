@@ -24,7 +24,6 @@ import {
   loadHome,
   loadProject,
   openAddDatabaseModal,
-  openDatabaseFormModal,
   openDeleteDatabaseModal,
   openDeleteProjectModal,
   startRename,
@@ -86,7 +85,7 @@ function beginEdit() {
 
 function endpointText(db) {
   if (db.host && db.host.trim()) {
-    return `${db.host}${db.port != null ? `:${db.port}` : ''}${db.database ? ` / ${db.database}` : ''}`;
+    return `${db.host}${db.port != null ? `:${db.port}` : ''}`;
   }
   return db.engineKey === 'generic' ? '逻辑数据库 · 未绑定连接' : '未配置连接地址';
 }
@@ -392,11 +391,16 @@ function onDatabaseDeleted(targetPid) {
                 >
                   <div class="db-card-top">
                     <span class="engine-mark"><DatabaseOutlined /></span>
-                    <span class="engine-pill"><span class="dot"></span>{{ db.engine }}</span>
+                    <div class="db-card-title" :class="{ 'is-single': !db.database }">
+                      <h3 :title="db.name">{{ db.name }}</h3>
+                      <span v-if="db.database" class="db-card-dbname" :title="db.database">{{ db.database }}</span>
+                    </div>
                   </div>
                   <div class="db-card-body">
-                    <h3>{{ db.name }}</h3>
-                    <p class="db-endpoint">{{ endpointText(db) }}</p>
+                    <p class="db-endpoint">
+                      <span class="db-endpoint-text" :title="endpointText(db)">{{ endpointText(db) }}</span>
+                      <span class="engine-pill"><span class="dot"></span>{{ db.engine }}</span>
+                    </p>
                   </div>
                   <div class="db-card-metrics">
                     <div class="db-metric"><strong>{{ formatCount(db.tableCount) }}</strong><span>数据表</span></div>
@@ -412,15 +416,6 @@ function onDatabaseDeleted(targetPid) {
                   </div>
                 </router-link>
                 <div class="db-card-actions">
-                  <a-tooltip title="编辑数据库名称">
-                    <a-button
-                      size="small"
-                      :aria-label="`编辑数据库名称 ${db.name}`"
-                      @click="openDatabaseFormModal('edit', project.id, db.id, db.name)"
-                    >
-                      <template #icon><EditOutlined /></template>
-                    </a-button>
-                  </a-tooltip>
                   <a-tooltip title="删除数据库">
                     <a-button
                       size="small"

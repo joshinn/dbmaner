@@ -31,6 +31,10 @@ const router = useRouter();
 const searchInput = ref(null);
 
 const searching = computed(() => isSearching());
+const rootDatabaseName = computed(() => String(props.db.database || '').trim());
+const rootName = computed(() =>
+  rootDatabaseName.value ? `${props.db.name} [${rootDatabaseName.value}]` : props.db.name
+);
 const collapseSet = computed(() =>
   searching.value ? store.ui.searchCollapsedGroups : store.ui.collapsedGroups
 );
@@ -148,7 +152,9 @@ function openTable(tableKey) {
               <RightOutlined class="tree-chevron" :class="{ 'is-open': !rootCollapsed }" />
               <span class="tree-root-icon"><DatabaseOutlined /></span>
               <span class="tree-root-text">
-                <span class="tree-root-name">{{ db.name }}</span>
+                <span class="tree-root-name" :title="rootName">
+                  {{ db.name }}<span v-if="rootDatabaseName" class="tree-root-db-name"> [{{ rootDatabaseName }}]</span>
+                </span>
                 <span class="tree-root-meta">
                   {{ searching ? `筛选出 ${shownCount} / ${db.tableCount} 张表` : `数据库 · 共 ${db.tableCount} 张表` }}
                 </span>

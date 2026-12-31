@@ -10,6 +10,7 @@
 - 项目概览可编辑项目名称 / describe（描述）、导出与 JSON 导入格式一致的项目文件、对数据库做新增 / 删除 / 改名。
 - 数据库详情页可编辑完整**数据库信息**（名称、引擎、主机、端口、数据库名、JDBC 驱动）；左侧树可新建 / 重命名分组、新建 / 删除 / 编辑表；右侧可编辑表名 / 显示名称 / 分组、增删改字段（字段名、中文名称、数据类型、约束、默认值、备注）以及增删改关联关系。
 - 交付单个可执行文件：`target/release/dbManer`。HTML / CSS / JS 通过 `include_str!` 嵌入；默认监听 `127.0.0.1`（可用 `--host 0.0.0.0` 显式允许局域网访问）并自动打开浏览器首页。
+- 首页顶部右侧有版本号边框按钮（`v{版本}`，版本来自 `GET /api/meta` 的 `version`；同一响应还返回 `repository: joshinn/dbmaner`）；点击后浏览器直接请求 GitHub `releases/latest` 与当前版本做数值比较，有新版本时弹出更新提示，确认后按浏览器平台与 CPU 架构选择 release 资产（Windows `.exe`、macOS `.dmg`、Linux `.tar.gz`，均区分 `x86_64` / `arm64`）并触发下载，找不到匹配资产时给出发布页入口。`Content-Security-Policy` 的 `connect-src` 仅额外放行 `https://api.github.com`。
 - 原始 JSON 文件不改写；所有界面编辑以覆盖数据形式持久化在本地项目索引中；导出时再合并为与导入文件同结构的完整 JSON。
 
 ## 2. 技术约束
