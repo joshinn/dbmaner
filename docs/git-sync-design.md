@@ -1,69 +1,64 @@
-# dbManer 多用户 Git 数据同步方案
+# dbManer 多用户 Git 数据同步方案（v2）
 
-> 状态：方案草案（2026-12-31）。目标读者：dbManer 维护者 / 部署管理员。
-> 前提：每个用户独立安装 dbManer 客户端，客户端之间不直连；用一个 Git 仓库作为共享数据仓库。
+> 状态：方案 v2（2026-12-31），已按本文落地实现；实现与草案的差异见文末「§14 实现说明」。
+> 目标读者：dbManer 维护者。前提：每个用户独立安装 dbManer 客户端、各自维护本地项目库，使用一个（或多个）Git 仓库作为共享数据仓库。
 
-## 1. 背景与约束
+## 1. 需求与验收口径
 
-现有存储模型（见 `HANDOFF.md`、`src/store.rs`）：
+1. Git 仓库可以存放**多个项目**。
+2. 用户在**首页（项目库）点击「同步」**：
+   - 客户端拉取 Git 仓库中的数据，与本地项目对比；
+   - **内容不一样的项目**用弹窗列出来，由用户勾选哪些项目同步到本地；
+   - 与本地**有冲突**的项目在弹窗中有明显提示；
+   - 点击「确定」后，被勾选同步的项目出现在首页「我的项目」列表；
+   - 仍有冲突的项目在列表卡片上有冲突提示。
+3. 点击某个项目进入**项目概览页**：
+   - 若该项目存在冲突，**自动弹出冲突提示/处理弹窗**，由用户选择处理方式；
+   - 处理完成后**自动同步到 Git 仓库**，冲突状态清除。
+
+对照上一版（v1）方案的核心变化：
+
+| 维度 | v1 草案 | v2 方案 |
+| --- | --- | --- |
+| 拉取时机 | 启动 / 定时 / 写后自动 pull 并强制 rebase | **用户点击「同步」触发拉取**，对比后由用户勾选要同步的项目 |
+| 冲突处理 | git rebase 文本冲突，`--ours/--theirs` 命令行处理 | **应用内冲突弹窗**；按项目粒度识别与展示，用户在项目页二选一处理，处理完自动回写 Git |
+| 冲突判定 | 依赖 git 文本合并结果 | 基于**本地基线**的指纹三路比较（L / R / B），冲突判定确定、可解释 |
+| 定向补齐 | 全量工作区 pull | **按项目选择性拉取**，不勾选的项目本地完全不动 |
+| 设置 | 仅 localStorage 一个仓库地址 | 全局仓库（首页）+ 项目级「全局 / 自定义」仓库；配置需要落到服务端供同步引擎使用 |
+
+## 2. 总体架构
+
+沿用 v1 的总体形态：**每个用户客户端的 `<store>` 目录就是一个 Git 数据仓库的本地 clone**，dbManer 进程内新增同步引擎调用系统 `git` CLI（不引新依赖、保持单二进制）。
 
 ```
-<store>/
-  projects/<projectId>/state.json    # 项目元数据 + 覆盖（databases / schema）
-  models/<projectId>.json            # 原始导入的模型 JSON（原文保存）
-  .dbmaner.lock                      # 跨进程单实例锁
-  .<name>.tmp-<pid>-<nonce>          # atomic_write 临时文件
-```
-
-关键约束（直接决定方案设计）：
-
-1. **原始模型可能含凭据**：`models/<id>.json` 原样保存导入文件，其中的 `dbConn` 等字段可能含 JDBC 用户名 / 密码；HANDOFF 已明确提示"纳入版本控制前需清理原始文件或加密"。
-2. **存储目录有单实例文件锁**：同一路径同时只允许一个 dbManer 进程；Git 操作不得依赖该文件被同步。
-3. **进程内缓存**：`ProjectStore` 在启动时一次性把 `projects/*/state.json` + `models/*.json` 读入内存；外部（如 `git pull`）改了磁盘文件后，必须重载才能生效。
-4. **接口只返回整项目结构**：并发修改的冲突粒度实际是"单个项目"。
-5. **项目采用分片存储**：每个项目独立目录 + 独立模型文件，不同项目的修改天然互不冲突 —— 这是能直接用 Git 同步的基础。
-6. **保持单二进制、纯 Rust、无新重依赖**：倾向调用系统 `git` CLI，而不是引入 libgit2 / reqwest + TLS。
-
-## 2. 推荐方案（方案 A）：存储目录即 Git 工作区 + 客户端内置同步器
-
-每个用户的 `<store>` 目录就是共享数据仓库的一个本地 clone：
-
-```
-Git 私有仓库 dbmaner-data（GitHub / GitLab / 自建 Gitea）
-        ▲ push / pull（HTTPS 或 SSH）
+Git 私有仓库（多项目，每个项目一个目录）
+        ▲ fetch / push（HTTPS 或 SSH）
         │
-   ┌────┴─────────────┐            ┌──────────────────┐
-   │ 用户 A 的客户端    │            │ 用户 B 的客户端    │
-   │ dbManer.exe       │            │ dbManer.exe       │
-   │ <store>=clone 目录 │            │ <store>=clone 目录 │
-   │ 同步器(git CLI)    │            │ 同步器(git CLI)    │
-   └───────────────────┘            └──────────────────┘
+   ┌────┴──────────────┐         ┌──────────────────┐
+   │ 用户 A 客户端       │         │ 用户 B 客户端     │
+   │ dbManer.exe         │         │ dbManer.exe       │
+   │ <store>=clone 工作区 │         │ <store>=clone 工作区│
+   │ 本地项目库数据       │         │ 本地项目库数据     │
+   │ .dbmaner/sync/ 基线 │         │ .dbmaner/sync/ 基线│
+   └─────────────────────┘         └──────────────────┘
 ```
 
-同步器与 Web 服务跑在同一个进程内（tokio 后台任务）：
-
-- **写后推**：任何写接口成功落盘后，通知同步器；防抖 300–800 ms 后 `git add` 受管路径 → `commit` → `pull --rebase --autostash` → `push`。
-- **启动拉 & 定时拉**：进程启动、打开 store 之前先 `pull`；运行中每 60 s（可配置）以及用户点击"同步"时 `pull`。
-- **热重载**：`pull` 到新提交（HEAD 变化）后调用 `ProjectStore::reload_from_disk()`，在写锁内重建内存项目列表，前端刷新。
-- **离线可用**：无网络时本地提交保留在本地分支，恢复后自动 push；界面显示"待推送 N 个提交"。
-
-### 2.1 仓库布局与 Git 配置
-
-数据仓库与代码仓库分开（代码仓库可能是公开的，数据必须私有）：
+### 2.1 仓库布局
 
 ```
 dbmaner-data/
   .gitignore
   .gitattributes
   README.md
-  projects/<projectId>/state.json
-  models/<projectId>.json
+  projects/<projectId>/state.json     # 项目元数据 + databases / schema 覆盖
+  models/<projectId>.json             # 脱敏后的原始模型
 ```
 
-`.gitignore`（仓库根目录）：
+- 一个项目 = `projects/<id>/state.json` + `models/<id>.json` 两个文件（沿用现有分片存储布局，不改存储格式）。
+- 项目 ID（如 `p-1a2cc9c378b-0`）就是目录名；重命名项目不改 ID；不同项目天然是独立文件，互不影响。
+- 仓库根目录 `.gitignore`（**Git 本身不跟踪任何本地运行态**）：
 
 ```gitignore
-# 客户端本地运行态，不参与同步
 .dbmaner.lock
 .*.tmp-*
 .dbmaner/
@@ -71,151 +66,270 @@ dbmaner-data/
 Thumbs.db
 ```
 
-`.gitattributes`：
+- `.gitattributes`：
 
 ```gitattributes
 * text=auto eol=lf
 *.json text eol=lf
 ```
 
-配套的写入侧小改动：
+- 写入侧配套：`state.json` 与脱敏模型统一以 LF、pretty JSON、末尾换行写出，保证跨平台内容指纹稳定（指纹按规范化字节计算，不依赖 git 的换行转换）。
 
-- `state.json` 与脱敏后的 `models/*.json` 统一以 LF、pretty JSON、末尾换行写出，保证各平台 diff 稳定、行级 3-way merge 可用。
-- 项目 ID 是目录名 / 文件名，重命名项目不改 ID，Git 中表现为同路径内容修改，不产生重命名冲突。
+### 2.2 安全前提（P0，仍然必须先行）
 
-### 2.2 安全设计（必须先落地）
+- `models/<id>.json` 原样保存导入文件时可能含 JDBC 用户名/密码 → **导入落盘前**复用 `src/model/export.rs` 的 `strip_sensitive_fields()` 脱敏（提取为公共函数），保证凭据不进入本地磁盘，更不会进入 Git 历史。
+- 仓库必须私有；每人最小权限凭据（fine-grained PAT 或 SSH key），凭据放系统凭据管理器 / 环境变量，不写入仓库。
+- `state.json` 只含结构元数据（主机、端口、库名、表结构、驱动），无密码，但仍属敏感信息 → 私有仓库 + 禁止 force push。
+- 同步配置（仓库地址、本地状态、基线、冲突快照）全部放在 `.dbmaner/` 下并被 gitignore，**绝不提交**。
 
-1. **导入即脱敏**：在原始模型落盘前，复用 `src/model/export.rs` 的 `strip_sensitive_fields()`（目前为私有函数，提取为 `pub(crate)` 放到 `model` 模块）清洗 `models/<id>.json`。导出回环测试已证明脱敏后的 JSON 能正常解析和重建模型；JDBC 用户名 / 密码不再进入磁盘，也就永远不会进入 Git 历史。
-   - 与"原始 JSON 不改写"的旧约束冲突：需更新 HANDOFF / README 为"本地保留脱敏后的原始模型；导出同样不含凭据"。若业务上必须留未脱敏原文件，只能存放在 `local/` 之类被 `.gitignore` 的本地目录，不参与同步。
-2. **仓库私有 + 最小权限**：每个用户一个 fine-grained PAT（仅对该数据仓库 `Contents: Read and write`）或各自 SSH key；Token 放系统凭据管理器或环境变量 `DBMANER_GIT_TOKEN`，不写入仓库内配置，不打印到日志。
-3. **`state.json` 仅含结构元数据**（数据库名 / 主机 / 端口 / 驱动 / 表结构），无密码；但主机名、库名、表结构仍属敏感信息，因此仓库必须私有。
-4. **仓库保护**：开启"禁止 force push / 禁止删除分支"，保留完整提交历史（Git 本身就是审计日志：谁在何时改了哪个项目）。
-5. 可选增强：对 `models/` 额外做客户端加密（age / git-crypt）——密钥分发与冲突处理复杂，除非合规强制，不建议一期做。
+## 3. 本地同步状态（客户端独有）
 
-### 2.3 提交规范
-
-- 一次写操作（或同一项目 800 ms 内的连续写）合并为一次 commit；只 stage `projects/`、`models/`，不 stage 其他路径。
-- 作者身份来自本机配置：`user.name = "张三 (dbManer)"`、`user.email = zhangsan@corp`。
-- 提交信息模板：
-  ```
-  dbManer: 修改项目「订单系统」 (p-xxxx)
-  action: update-table
-  device: DESKTOP-ABC / 张三
-  ```
-- 可通过 `git log -- projects/<id>/state.json` 精确追溯单个项目历史与回滚。
-
-### 2.4 同步算法
+在 `<store>/.dbmaner/sync/` 下保存本地同步元数据（不属于项目数据、不参与提交）：
 
 ```
-onMutation(projectId):
-    enqueue(projectId) → debounce → commit local changes
-    → pushWithRebase()
-
-pushWithRebase():
-    for attempt in 1..=3:
-        run: git pull --rebase --autostash   (先 rebase 到 origin/main)
-        if rebase conflict:
-            git rebase --abort
-            writeConflictStatus(files)
-            keep local commits; notify UI; return Conflict
-        run: git push
-        if ok: writeSyncStatus(ok); if HEAD changed since load → reload store
-        else: backoff(2^attempt * 1s); continue
+.dbmaner/sync/
+  config.json                     # 本机同步配置（全局仓库、用户身份等）
+  state.json                      # 最近一次 fetch / push 时间与结果（本地状态展示用）
+  base/<projectId>/
+    meta.json                     # 基线指纹 baseHash、对应远端 commit、同步时间
+    state.json                    # 基线快照（用于将来差异展示 / 字段级合并）
+    model.json
+  conflicts/<projectId>/
+    meta.json                     # localHash、remoteHash、detectedAt、远端 commit/作者/时间、来源
+    remote/state.json             # 冲突时远端版本的完整快照（若远端已删除则为 tombstone 标记）
+    remote/model.json
 ```
 
-各场景行为：
+### 3.1 项目内容指纹
 
-| 场景 | 结果 |
-|---|---|
-| A、B 改不同项目 | 不同文件 → rebase 自动干净合并，双双推送成功 |
-| A、B 改同一项目的不同表/字段/数据库 | `state.json` pretty JSON 行级三路合并，多数情况自动合并成功 |
-| A、B 改同一项目的同一行/同一数组邻近位置 | Git 文本冲突 → 中止 rebase、保留本地提交与远端提交，进入"冲突"状态，等待用户选择 |
-| 离线修改 | 本地提交排队，联网后自动 `pull --rebase && push` |
-| 远端删除项目 | `pull` 后目录/文件消失 → 重载后项目从列表移除 |
-| 项目被重命名 | ID 不变，路径不变，正常合并 |
+- 对每个项目计算 `hash = SHA-256(state.json 字节 + "\0" + models/<id>.json 字节)`；指纹计算前先做规范化（JSON 键排序、LF 换行），二者缺一视为项目不存在。
+- 分别得到：
+  - `L`：本地工作区当前指纹；
+  - `R`：远端 `origin/<branch>` 上该项目的指纹（通过 `git ls-tree` + `git cat-file` 读取，**无需先把远端内容合并或写入工作区**）；
+  - `B`：本地基线指纹（`base/<id>/meta.json`，没有则视为「无基线」）。
+- 本地删除项目后，基线中仍保留墓碑记录（`state.json` 的 `deletedProjects`），否则本地删除后无法与远端比较。
 
-### 2.5 冲突处理与用户体验
+## 4. 对比分类（同步状态机）
 
-- 冲突不是错误丢数据：本地提交保留、远端提交在 `origin/main`，仅暂停自动同步。写 `.dbmaner/sync-status.json`（本地，不同步）记录：`state: "conflict" | "ok" | "pending" | "offline"`、冲突文件列表、本地/远端 SHA、最近同步时间。
-- 前端顶部状态条展示同步状态（绿点：已同步；黄点：待推送/离线；红点：冲突），点击可"立即同步"。
-- 冲突二选一（不需要用户会 Git）：
-  - "以我的为准"：`git checkout --ours` 冲突文件 → 继续 rebase → push（会覆盖对方在该文件的修改，需二次确认）；
-  - "以远端为准"：`git checkout --theirs` → 继续 rebase → push；
-  - "稍后处理"：保持冲突状态，应用仍可本地只读/继续编辑（继续编辑会累积本地提交）。
-- 可选进阶（二期）：项目级租约 `locks/<projectId>.lock`，编辑前先 push 空提交占锁、TTL 过期释放，减少同项目并发冲突；对内部小团队可先不做。
+用 `L / R / B` 三路指纹（不存在用 `∅` 表示）判定每个项目：
 
-### 2.6 客户端配置与命令
+| 本地 L | 远端 R | 基线 B | 分类 | 是否出现在首页同步弹窗 | 确认后的动作 |
+| --- | --- | --- | --- | --- | --- |
+| `∅` | 有 | `∅` | 远端新增 | ✅ 可勾选 | 拉取到本地 |
+| 有 | 有 | `∅`，且 L == R | 一致 | ❌ | 仅补基线 |
+| 有 | 有 | `∅`，且 L != R | **冲突（无共同基线）** | ✅ 带冲突提示 | 标记冲突，保留本地原样 |
+| L == B | R == B | 有 | 一致 | ❌ | 无 |
+| L == B | R != B（有） | 有 | 远端更新（本地未改） | ✅ 可勾选，默认勾选 | 覆盖本地为远端版本 |
+| L != B | R == B（有） | 有 | 本地已修改，待上传 | ❌（不参与拉取弹窗） | 尝试上传到 Git（见 §7） |
+| L != B | R != B，L != R | 有 | **冲突** | ✅ 带冲突提示 | 标记冲突，保留本地原样 |
+| L != B | R != B，L == R | 有 | 双方改成一样 | ❌ | 补基线 |
+| L == B（有） | `∅` | 有 | 远端已删除 | ✅ 可勾选（默认不勾选） | 从本地移除并更新基线 |
+| L != B（有） | `∅` | 有 | **冲突（远端删除 vs 本地修改）** | ✅ 带冲突提示 | 标记冲突；远端侧为「已删除」 |
+| `∅`（本地删过） | R != B（有） | 有 | **冲突（本地删除 vs 远端修改）** | ✅ 带冲突提示 | 标记冲突；本地侧为「已删除」 |
+| `∅`（本地删过） | R == B（有） | 有 | 本地已删除，待上传 | ❌ | 上传删除（见 §7） |
+| `∅` | `∅` | 有 | 双方都删 | ❌ | 清理基线 |
 
-本机配置文件（不在数据仓库内）：
+要点：
 
-- macOS：`~/Library/Application Support/dbManer/sync.json`
-- Windows：`%APPDATA%\dbManer\sync.json`
-- Linux：`$XDG_CONFIG_HOME/dbManer/sync.json`
+- **「不一样」不等于「冲突」**：只有本地和远端相对基线都发生变化且结果不同，才是冲突；本地没改、远端更新属于安全更新。这样首页弹窗可以直接用「安全同步 / 冲突」两种视觉区分。
+- 保守规则：双方都无基线且内容不同 → 一律按冲突处理，不静默覆盖。
+- 冲突判定是**项目级**的（当前存储切分和接口返回都按项目粒度）。同一个项目两人改了不同表也会判为冲突（应用内暂不做字段级合并，列为后续增强）。
 
-```json
-{
-  "repo": "git@github.com:org/dbmaner-data.git",
-  "branch": "main",
-  "userName": "张三",
-  "userEmail": "zhangsan@corp",
-  "pollIntervalSecs": 60
-}
+## 5. 首页「同步」完整流程
+
+```
+用户点击首页「同步」
+  1. 读取设置：全局仓库 / 项目自定义仓库 → 同步引擎执行 git fetch
+     （所有用到的仓库去重；网络失败 → toast 报错，不改任何本地数据）
+  2. 扫描本地 projects/* 与 origin/main 对应路径，按 §4 计算分类
+  3. 打开「同步」弹窗：
+       - 列出所有「R 与本地不一致」的项目：
+           标签：远端新增 / 远端更新 / 远端已删除 / 冲突
+           冲突项：红色警示图标 + 文案「本地与远端均有修改，勾选后需打开项目处理冲突」
+           辅助信息：项目名、远端提交作者/时间/提交信息摘要（git log -1）
+       - 勾选规则：远端新增 / 远端更新 默认勾选；冲突项默认不勾选；
+                  远端已删除默认不勾选（删除需用户主动选择）
+       - 无差异项时：toast「项目库已是最新」，不弹窗
+       - （可选第二区块）「本地待上传」项目：本地新增 / 本地修改 / 本地删除
+         默认勾选，确认后随本次同步上传到 Git
+  4. 用户勾选后点「确定」：
+     再次 fetch 校验所选项目的远端指纹是否变化；若变了 → 回到步骤 2 重新对比并提示
+     对每个选中项目：
+        - 远端新增 / 远端更新：把该项目的两个文件从 origin/main 原子写入本地工作区，
+          写 base 基线 → 项目出现在首页「我的项目」列表
+        - 冲突（用户明确勾选）：不覆盖本地文件；保存 conflicts/<id>/ 快照 + meta，
+          项目标记为冲突 → 首页卡片显示「有冲突」提示（仍展示本地内容）
+        - 远端已删除（用户勾选）：移除本地项目两个文件并清理冲突/基线
+     对「本地待上传」项：按 §7 尝试 commit + push；若期间远端该项目也变了 → 转为冲突
+  5. 重载内存项目库（ProjectStore::reload_from_disk）并刷新首页列表
 ```
 
-CLI 设计（挂在现有 `dbManer` 可执行文件上）：
+- 未勾选的项目（包括未勾选的冲突项）：本地不做任何改动。
+- 拉取下来的项目文件由引擎按 `atomic_write` 的临时文件 + 重命名方式写入，避免半写文件被界面读到。
+- 弹窗中冲突项即使不勾选，用户也已经从提示中知道远端有冲突；若希望「只要检测到冲突就长期显示徽标」，可在第 4 步对冲突项无论是否勾选都写入一条「远端有冲突」的提示记录——**待产品确认**（默认按「勾选才进入本地冲突状态」实现，范围更小）。
 
-```bash
-dbManer sync init --repo <url> --name 张三          # 新用户：clone 到默认 store 并写配置
-dbManer sync init --repo <url> --name 张三 --store D:/data/dbmaner   # 指定目录
-dbManer --sync                                      # 启动服务并启用自动同步（启动先 pull）
-dbManer sync status                                 # 查看状态/冲突
-dbManer sync now                                    # 立即 pull + push
-dbManer sync resolve --ours | --theirs              # 解决冲突
+### 5.1 首页卡片冲突提示
+
+- `GET /api/projects` 的每个项目增加字段 `syncState`（`null | "conflict"`）与可选 `syncDetail`（远端作者/时间/来源）。
+- 首页项目卡片在冲突时显示红色「有冲突」角标/标签，鼠标悬停显示「本地与远端均修改，进入项目处理」。
+
+## 6. 项目概览页冲突处理与自动回写 Git
+
+```
+进入 /projects/:pid（或刷新、处理完成后返回该页）
+  1. 查询该项目 syncState：
+       - "conflict" → 自动弹出「同步冲突」弹窗（每次进入若有冲突都自动弹出；
+         关闭后页面顶部保留常驻冲突条「存在同步冲突，点击处理」，可再次打开）
+  2. 冲突弹窗内容：
+       - 项目名称、冲突类型（双方修改 / 远端删除 / 本地删除）
+       - 对比信息：本地版本（上次同步/修改时间）、远端版本（提交作者、时间、提交信息）
+       - 可选「查看差异」：展示两版本 state.json 的差异摘要（项目名、数据库数、表数、
+         字段/关系覆盖数等）或文本 diff（一期可只做摘要）
+       - 处理方式（二选一，必须显式选择）：
+           ○ 保留本地版本：以本地内容为准覆盖远端该项目的文件
+           ○ 采用远端版本：用冲突快照覆盖本地项目（本地修改将被丢弃，需确认文案）
+       - 按钮：「稍后处理」「确定」
+  3. 用户选择并「确定」：
+       a. 再次 fetch，校验冲突快照对应的远端 commit 是否仍是 origin/main 上该项目的版本
+          - 若远端又变了 → 更新冲突快照，重新弹出冲突弹窗（不静默覆盖）
+       b. 选择「采用远端版本」：
+          用 conflicts/<id>/remote/ 快照覆盖本地工作区两个文件（或按墓碑删除本地项目）
+          写基线为远端指纹、清除 conflicts/<id>/ → 无需 push（远端未变）
+       c. 选择「保留本地版本」：
+          git add projects/<id>/state.json models/<id>.json
+          git commit -m "dbManer: 解决冲突，保留本地版本 <项目名> (<id>)"
+          git pull --rebase --autostash（只应作用于已跟踪路径）
+          若 rebase 因同一项目产生文本冲突 → 取本地该文件（checkout --ours）继续 rebase
+          git push
+          若 push 被拒 → 重新 fetch 并回到 a.
+          写基线为本地指纹、清除 conflicts/<id>/、清除本地删除墓碑
+       d. 成功后：toast「冲突已解决并同步到 Git」，重新加载项目库，
+          首页冲突徽标消失，页面恢复正常状态
+       e. 失败（网络/鉴权/push 被拒）：保留冲突状态与已选结果，toast 报错并提供重试；
+          不丢失本地与远端任何一方数据
 ```
 
-前置依赖：客户端机器需有 `git`（macOS 随 Xcode CLT、Linux 装 git、Windows 可随安装包附带便携版 MinGit，约 50 MB，或要求用户自行安装 Git）。同步器只做 `git` CLI 调用，不新增 Rust 依赖，二进制体积不变。
+补充规则：
 
-### 2.7 HTTP API 与前端
+- 「保留本地版本」在「冲突=远端删除」时语义为**恢复并保留本地项目**：用本地两个文件重新创建远端项目并 push。
+- 「采用远端版本」在「冲突=本地删除 vs 远端修改」时语义为**恢复远端项目到本地**。
+- 冲突解决后**自动提交并推送**，不需要用户再去点首页「同步」。
+- 后续增强：冲突弹窗内提供字段级/表级选择合并（利用 `base/` 快照做三路合并），一期只做整项目二选一。
 
-- `GET /api/sync/status` → `{ enabled, state, pendingCommits, lastPullAt, lastPushAt, conflictFiles, remote }`
-- `POST /api/sync/now` → 立即执行一次 pull + push，返回结果
-- `POST /api/sync/resolve`（`{ choice: "ours" | "theirs" }`）→ 仅冲突状态可用
-- 前端在顶栏显示状态点 / 冲突横幅；冲突时弹窗三选一。
+## 7. 本地编辑如何进入 Git（正常路径）
 
-## 3. 代码改动清单
+为了让「远端新增/更新」有来源，也为了让冲突有明确的产生路径，本地编辑需要有上传通道：
+
+- **本地写操作成功落盘后**（现有 store 写锁外落盘完成），通知同步引擎：
+  1. 若该项目当前已是 conflict 状态 → 不推送（等待用户在项目页处理；顶部保留冲突提示）。
+  2. 引擎 `git fetch` 后比较该项目：远端指纹 `R` 与基线 `B` 相同 → 正常提交并推送：
+     `git add` 该项目两个文件 → `git commit -m "dbManer: <动作> 项目 <项目名> (<id>)"` →
+     `git pull --rebase --autostash`（仅当需要）→ `git push` → 更新基线 `base/<id>/`。
+  3. 若远端 `R != B`（别人也改了该项目）→ **不提交/不覆盖**，直接进入冲突：保存 `conflicts/<id>/remote/` 快照 + meta，标记冲突，首页与项目页按 §5.1 / §6 提示。
+  4. push 被拒（期间远端前进了）：重新 fetch 再判定；若涉及同一项目 → 转冲突；否则 rebase 后重试（最多 3 次，指数退避）。
+  5. 离线/网络失败：本地修改保留在工作区（未提交），打上「待上传」状态；首页「同步」或网络恢复后重试；重试时仍按 2/3 判定。
+- 正常推送采用**防抖合并**：同一项目 500–800 ms 内的多次编辑合并为一个 commit。
+- 本地新增项目（无基线、远端无此 ID）→ 首次上传时 `git add` 两个文件提交推送并写基线。
+- 本地删除项目（无冲突）→ 删除提交 + push，清理基线；若期间远端该项目有改动 → 转冲突。
+- git 身份：本机配置 `user.name = "<用户名> (dbManer)"`、`user.email`；commit message 带动作与项目 ID，便于追溯。
+
+> 说明：需求只规定了「拉取对比勾选」和「冲突处理完自动同步」；本地修改的上传是数据能双向流动的必要补充。若产品希望本地编辑不自动推送、统一在首页同步时上传，可把 §7 的第 2 步挪到首页「同步」确认之后（作为弹窗的「本地待上传」区块），引擎、冲突判定与冲突弹窗完全复用。
+
+## 8. 设置与多仓库
+
+现有页面设置已经具备：
+
+- **首页同步设置**：全局 Git 仓库地址（`dbmaner.sync.settings`）。
+- **项目概览页同步设置**：「全局 / 自定义」单选。全局时输入框禁用并显示全局仓库地址；自定义时可编辑、默认空，按项目保存（`dbmaner.sync.project.<pid>`）。
+
+设计约定：
+
+1. **仓库归属规则**：项目未设自定义 → 使用全局仓库；设置了自定义且非空 → 使用自定义仓库。一个本地项目库因此可以对接多个数据仓库（同一仓库内项目 ID 全局唯一，不同仓库之间若出现同 ID 冲突按两个独立来源处理/拒绝，待实现时确认）。
+2. **配置落到服务端**：同步由后台引擎执行，不能只读浏览器 localStorage。新增 `GET/PUT /api/sync/settings`（全局）与项目级同步配置接口，写入 `<store>/.dbmaner/sync/config.json`（本地、gitignore）；前端现有 localStorage 逻辑改为调用 API（保留旧 localStorage 值作为迁移来源）。凭据（token / SSH key）不写入该文件，交给 `git` 的 credential helper / SSH agent。
+3. 首页「同步」聚合本次涉及的仓库：全局仓库 + 本地已有项目配置的自定义仓库（去重后逐一 fetch/compare）；弹窗按仓库分组或带仓库标签展示。
+
+## 9. 接口与前端改动
+
+新增/调整 API（草案）：
+
+| 方法 | 路径 | 作用 |
+| --- | --- | --- |
+| GET | `/api/sync/status` | 返回同步配置、最近 fetch/push 时间、冲突项目列表、并发状态 |
+| POST | `/api/sync/compare` | fetch + 全量对比，返回差异项目列表（含分类、冲突标记、远端提交信息、默认建议勾选），**不改本地数据** |
+| POST | `/api/sync/apply` | 入参 `{ sync: [projectIds], upload: [projectIds] }`；执行选择性拉取 / 冲突标记 / 上传，返回最新项目列表与结果 |
+| POST | `/api/projects/{id}/conflict/resolve` | 入参 `{ choice: "local" \| "remote" }`；解决冲突并自动回写 Git，返回结果 |
+| GET/PUT | `/api/sync/settings` | 读写全局同步设置（落 `.dbmaner/sync/config.json`） |
+
+前端：
+
+- 首页「同步」按钮：调用 `compare` → 差异弹窗（复用 Ant Design 组件：列表/复选框/标签/警示/项目名+提交信息）→ 确认调用 `apply` → 用返回值刷新项目列表与冲突徽标。
+- 首页项目卡片：`syncState === "conflict"` 时显示红色「有冲突」标签。
+- 项目概览页：进入时若 conflict 则自动弹出冲突处理弹窗（可关闭，顶部保留冲突条）；「保留本地版本 / 采用远端版本」二选一 → 调用 `resolve` → 成功后刷新页面与徽标；失败保留状态并可重试。
+- `SyncSettingsModal`：保留现有首页/项目两种形态，改为「读取全局地址显示」+「保存调用 API」。
+
+## 10. 代码改动清单
 
 | 模块 | 改动 |
-|---|---|
-| `src/model/export.rs` / `src/model.rs` | 暴露 `strip_sensitive_fields` 或新增 `sanitize_model_json(&str) -> Result<String>` 供导入与导出共用 |
-| `src/store.rs` | ① 导入时把脱敏后的原文写入 `models/<id>.json`；② JSON 输出加尾随换行；③ 新增 `reload_from_disk()`（重建内存列表，保留单实例锁）；④ 写操作完成回调 / Notify 钩子供同步器监听 |
-| `src/sync.rs`（新增） | 配置读写、`git` CLI 封装（add/commit/pull --rebase/push/status/冲突检测/abort/checkout ours|theirs）、防抖合并、重试退避、状态文件写入、后台 tokio 定时任务 |
-| `src/main.rs` | 新增 `sync` 子命令与 `--sync` 参数；启动顺序：读配置 → pull（必要时）→ `ProjectStore::open` → 启动 server + 同步任务 |
-| `src/server.rs` | `/api/sync/*` 路由；`AppState` 持有同步器句柄 |
-| `web/src/` | 顶栏同步状态组件、冲突提示条与解决弹窗、手动同步按钮 |
-| 文档 | README 增加"多用户 Git 同步"章节与初始仓库创建步骤；HANDOFF 更新存储说明（脱敏原文、同步器、热重载） |
-| 测试 | 用临时裸仓库（`file://`）做集成测试：两用户改不同项目自动合并；同项目冲突检测与 `--ours/--theirs` 解决；离线提交后补推；远端删除传播；导入文件脱敏断言（Git 历史中无 password/username 键） |
+| --- | --- |
+| `src/model/export.rs` / `src/model.rs` | 导出脱敏函数供导入使用；导入落盘前清洗 `models/<id>.json`（P0） |
+| `src/store.rs` | ① 脱敏写入；② 写入后触发同步通知（hook/Notify）；③ `reload_from_disk()`；④ 本地删除记录墓碑；⑤ 项目摘要附带 `syncState`（读 `.dbmaner/sync/conflicts`） |
+| `src/sync.rs`（新增） | SyncEngine：配置读写、仓库解析、`git fetch`、远端树读取（ls-tree/cat-file）、指纹计算与分类、选择性拉取应用（原子写 + 基线）、冲突快照与状态、解决冲突（local：commit+rebase+push；remote：覆盖本地）、本地变更自动提交推送与防抖、重试/退避、后台状态与并发保护（同一时刻只跑一个同步任务） |
+| `src/server.rs` | 新增 `/api/sync/*` 与冲突解决路由；`AppState` 持有 `SyncEngine`；写接口成功后通知引擎 |
+| `src/main.rs` | 启动时初始化同步引擎（读取 config；后台推送任务）；`--sync` 可选开关（默认开启，配置为空时不执行任何 git 操作） |
+| `web/src/` | 首页同步差异弹窗组件、卡片冲突徽标；项目页冲突处理弹窗与自动弹出逻辑、顶部冲突条；设置弹窗改为调用 API |
+| 文档 | README/HANDOFF 更新同步流程、仓库初始化方式、冲突处理说明 |
+| 测试 | 临时裸仓库（`file://`）双客户端集成测试，见 §12 |
 
-### 分期建议
+## 11. 分期建议
 
-- **P0（安全前置，独立可交付）**：导入脱敏 + 尾随换行 + `reload_from_disk()`；即使不上同步器也建议先做。
-- **P1（手动同步闭环）**：仓库布局、配置、`sync init/now/status`、启动前 pull；用户可半手动使用（改完点同步）。
-- **P2（自动同步 + 热重载）**：写后防抖推送、定时拉取、状态 API 与前端状态条。
-- **P3（体验强化）**：冲突二选一 UI、项目级租约、历史回溯页面。
+- **P0 安全与基础设施**：导入脱敏；JSON 输出 LF + 尾随换行；`reload_from_disk()`；`.gitignore`/`.gitattributes` 约定；`config.json` 配置落盘。
+- **P1 同步对比引擎**：fetch、远端快照读取、指纹与 §4 分类、`/api/sync/compare` 与 `/api/sync/status`；只读不写。
+- **P2 首页选择性同步**：差异弹窗 + 勾选 + `/api/sync/apply`（拉取/标记冲突/上传）+ 卡片冲突徽标 + 列表刷新。
+- **P3 冲突处理与自动同步**：项目页冲突自动弹窗、保留本地/采用远端、`/api/projects/{id}/conflict/resolve`、自动 commit/rebase/push 与竞态重检。
+- **P4 增强**：本地编辑自动推送队列（按 §7）、多仓库分组、差异摘要/文本 diff、字段级合并、冲突弹窗内「稍后处理」列表入口。
 
-## 4. 备选方案
+## 12. 测试场景
 
-**方案 B：以"导出 JSON"为同步单元**
-同步仓库里每个项目只存一个文件 `projects/<id>.json`（`export_model_json` 的产物，天然脱敏、与导入格式一致）；另用 `index.json` 记录项目 ID 映射。
-优点：仓库里完全没有原始模型、diff 更干净、与现有导入导出逻辑一致；缺点：每次修改都重写整个项目文件（大模型 diff 大）、同项目并发必然整文件冲突、需要处理稳定 ID 映射与本地 schema 覆盖层。适合安全要求高、并发写少的场景。
+用两个临时 store（各自 clone 同一裸仓库）+ 同步引擎测试：
 
-**方案 C：纯 GitHub API（不装 Git）**
-用 GitHub Git Data API（blobs/trees/commits/refs）在 Rust 内直接读写仓库，以 ref 的 SHA 做乐观锁。优点：用户零 Git 依赖；缺点：新增 HTTP+TLS 依赖（二进制变大）、只支持 GitHub、需要自己实现 rebase/合并逻辑。作为 P3 可选的"无 Git 客户端"形态。
+1. 远端新增项目 → 首页 compare 列表出现「远端新增」→ 勾选 apply → 本地列表出现该项目。
+2. 远端更新、本地未改 → 分类「远端更新」，apply 后本地内容变为远端版本。
+3. 双方修改同一项目 → 分类「冲突」；不勾选时本地不变；勾选 apply 后首页卡片有冲突标识。
+4. 冲突项目进入概览页自动弹窗；选「采用远端版本」→ 本地变远端、冲突清除、徽标消失；另一客户端 fetch 结果一致。
+5. 选「保留本地版本」→ 自动产生提交并 push 到裸仓库；另一客户端 fetch 后拿到本地版本；冲突清除。
+6. 解决期间远端再次前进 → 重新提示冲突，不静默覆盖。
+7. 远端删除（本地未改）可选择性删除；远端删除 vs 本地修改 → 冲突；本地删除 vs 远端修改 → 冲突。
+8. 无共同基线、同 ID 不同内容 → 冲突。
+9. 离线编辑后恢复：本地修改自动上传；期间远端同项目改动 → 转冲突。
+10. 凭据脱敏断言：导入含用户名/密码的 JSON 后，`git log -p` 中不出现任何凭据键或值。
+11. 多仓库：全局仓库 + 某项目自定义仓库，首页同步聚合两个仓库且互不干扰。
 
-## 5. 风险与边界
+## 13. 风险、边界与待确认项
 
-- **仓库体积**：GitHub 单文件上限 100 MB，导入文件上限 32 MB，够用；但每次编辑产生新 blob，长期历史会膨胀，建议每年归档/重建历史或定期 `git gc`；不建议用 Git LFS（会增加客户端配置与合并复杂度）。
-- **同项目高频并发**：文本三路合并可能把两边对同一数组的追加做成冲突；内部小团队可约定"同一时间只让一个人编辑某个项目"，或启用租约机制。
-- **权限粒度只有仓库级**：Git 方案无法做到"某用户只能看某项目"；若后续需要项目级 ACL，需改用带服务端的方案（Git 仓库仍可作为备份/审计）。
-- **网络可达性**：国内访问 GitHub 可能不稳定，可换 Gitee / 自建 Gitea / GitLab；同步器只依赖标准 `git` 命令，切换远端只改配置。
-- **冲突误操作**："以我的为准"会覆盖他人修改，必须二次确认；被覆盖内容仍可从 Git 历史找回（若尚未被 force push 清除）。
-- **单实例锁与同步**：`.dbmaner.lock` 属于本地运行态，已在 `.gitignore` 排除；不要在客户端之间同步该文件。
+- **冲突判定粒度是项目级**：同项目两人改不同表也会冲突；一期整项目二选一，字段级合并列为后续。
+- **Git 文本合并不参与判定**：只在「保留本地版本」push 时用 rebase 处理多客户端提交顺序问题；同一项目冲突文件取本地版本（`--ours`），不会产生需要用户手工解决的 git 冲突。
+- **仓库体积**：GitHub 单文件 100 MB、模型上限 32 MB；每次编辑新增 blob，长期历史膨胀，建议定期 `git gc`；不使用 Git LFS。
+- **权限只有仓库级**：无法限制「某用户只能看某项目」；需项目级 ACL 时应改为服务端方案（Git 仍可作备份）。
+- **未勾选冲突项是否也持久化冲突提示**（§5 末尾）——建议默认仅勾选后标记，避免未同步项目长期带红点；待产品确认。
+- **本地编辑上传时机**（自动推送 vs 统一在首页同步时上传）——§7 两种都兼容，建议自动推送以保证多端及时可见。
+- **内容指纹规范化**：需固定 JSON 序列化顺序（`serde_json` 默认 Map 保序依赖输入；建议指纹前对 JSON 做键排序规范化，避免仅键顺序不同被误判为不同/冲突）。
+- **多仓库同项目 ID**：概率极低（随机 ID），实现时若发现同 ID 来自不同仓库应提示并拒绝覆盖。
+- **单实例锁**：`.dbmaner.lock` 属于本地运行态，已被 gitignore；不与同步文件混合。
+
+
+## 14. 实现说明（已落地，与草案的差异）
+
+- **Git 缓存方式**：实现没有让本地 `<store>` 自身成为 Git 工作区，而是在 `<store>/.dbmaner/sync/repos/<repoKey>/` 下按仓库 URL 维护独立的 cache clone；远端读取用 `git ls-tree` + `git show`，推送时在 cache 工作区基于 `origin/<branch>` 重放该项目提交（`push HEAD:refs/heads/<branch>`），不触碰本地项目目录与 `.dbmaner.lock`，并天然支持多个仓库（全局 + 项目自定义）。
+- **本地修改的上传时机**：采用 §7 末尾给出的兼容变体——本地编辑不自动推送；首页「同步」对比时把本地新增/修改/删除作为 `localChanges` 返回，在同一个同步弹窗的「本地修改（勾选后上传到 Git 仓库）」区块中默认勾选，用户确定后随本次同步上传。冲突解决完成后仍按需求自动 commit + push。
+- **对比与规范化**：L/R/B 比较使用 JSON 解析后的规范化字节（键排序、去除仅格式差异），基线/冲突快照仍保存原始字节用于覆盖。指纹为规范化字节的 FNV-1a 64 位（仅用于元数据展示与冲突远端是否变化的校验）。
+- **接口实际形态**：
+  - `GET /api/sync/settings` → `{ globalRepo, projects: { <pid>: { mode, repo } } }`；`PUT /api/sync/settings` body `{ target: "global", repo }` 或 `{ target: "project", projectId, mode, repo }`。
+  - `GET /api/sync/status` → `{ configured, globalRepo, conflicts: [ConflictMeta] }`。
+  - `POST /api/sync/compare` → `{ repos, remoteChanges: SyncItem[], localChanges: SyncItem[] }`。
+  - `POST /api/sync/apply` → `{ synced, uploaded, conflicts, skipped }`。
+  - `POST /api/projects/{id}/conflict/resolve` → `{ resolved: true }` 或错误（远端已变化时刷新冲突快照并提示重新处理）。
+  - 项目列表 `/api/projects` 每项附加 `syncState`（`conflict` / `synced`）与冲突时的 `syncConflict`；项目详情 `/api/projects/{id}` 顶层附加同样的字段。
+- **多仓库归属**：项目自定义仓库生效时，拉取/上传后会自动在 `config.json` 的 `projects` 中记录 `{ mode: "custom", repo }`，保证后续同步仍走该仓库。
+- **冲突处理**：冲突弹窗提供整项目二选一（保留本地版本 / 采用远端版本）；处理前会重新 `fetch` 校验远端是否仍等于冲突快照，若已变化则刷新快照并要求重新处理。选择「保留本地」会先提交本地该项目文件并推送，推送被拒时重新校验并更新冲突信息。
+- **设置持久化**：同步设置已从浏览器 localStorage 迁移到后端 `.dbmaner/sync/config.json`，前端设置弹窗通过 `/api/sync/settings` 读写。
+- **已验证**：本地裸仓库三客户端端到端（28 项断言，覆盖远端新增/更新/勾选拉取/双方冲突/保留本地自动推送/采用远端/远端删除/自定义仓库）；真实仓库 `git@github.com:joshinn/dbvData.git` 推送、拉取、删除回写验证（8 项断言，测试项目已从远端清理）；浏览器端 UI 端到端（首页同步弹窗、冲突行警示、卡片冲突徽标、进入项目自动弹冲突弹窗并保留本地后自动推送、设置读写）。

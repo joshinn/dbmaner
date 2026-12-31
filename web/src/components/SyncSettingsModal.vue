@@ -1,10 +1,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
-import { SettingOutlined } from '@ant-design/icons-vue';
+import { apiGet, apiJson, errorMessage } from '../api';
 import { toastSuccess } from '../toast';
-
-const GLOBAL_SETTINGS_KEY = 'dbmaner.sync.settings';
-const PROJECT_SETTINGS_PREFIX = 'dbmaner.sync.project.';
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -18,6 +15,8 @@ const globalRepo = ref('');
 const mode = ref('global');
 const customRepo = ref('');
 const error = ref('');
+const loading = ref(false);
+const saving = ref(false);
 
 const isProject = computed(() => props.target === 'project');
 const repoDisabled = computed(() => isProject.value && mode.value === 'global');
@@ -32,27 +31,26 @@ const repo = computed({
   },
 });
 
-function readJson(key) {
-  try {
-    const value = JSON.parse(localStorage.getItem(key) || 'null');
-    return value && typeof value === 'object' ? value : null;
-  } catch {
-    return null;
-  }
-}
-
-function loadSettings() {
-  const globalSaved = readJson(GLOBAL_SETTINGS_KEY);
-  globalRepo.value = typeof globalSaved?.repo === 'string' ? globalSaved.repo : '';
-  if (isProject.value) {
-    const projectSaved = readJson(`${PROJECT_SETTINGS_PREFIX}${props.projectId}`);
-    mode.value = projectSaved?.mode === 'custom' ? 'custom' : 'global';
-    customRepo.value = mode.value === 'custom' && typeof projectSaved?.repo === 'string' ? projectSaved.repo : '';
-  } else {
-    mode.value = 'global';
-    customRepo.value = '';
-  }
+async function loadSettings() {
+  loading.value = true;
   error.value = '';
+  try {
+    const data = await apiGet('/api/sync/settings');
+    globalRepo.value = typeof data.globalRepo === 'string' ? data.globalRepo : '';
+    const saved = isProject.value ? data.projects?.[props.projectId] : null;
+    if (isProject.value) {
+      mode.value = saved?.mode === 'custom' ? 'custom' : 'global';
+      customRepo.value =
+        mode.value === 'custom' && typeof saved?.repo === 'string' ? saved.repo : '';
+    } else {
+      mode.value = 'global';
+      customRepo.value = '';
+    }
+  } catch (err) {
+    error.value = errorMessage(err, '读取同步设置失败。');
+  } finally {
+    loading.value = false;
+  }
 }
 
 watch(
@@ -67,27 +65,33 @@ watch(mode, () => {
   error.value = '';
 });
 
-function save() {
+async function save() {
+  if (saving.value || loading.value) return;
   const value = repo.value.trim();
   if (!repoDisabled.value && !value) {
     error.value = '请输入 Git 仓库地址。';
     return;
   }
+  saving.value = true;
+  error.value = '';
   try {
-    if (isProject.value) {
-      localStorage.setItem(
-        `${PROJECT_SETTINGS_PREFIX}${props.projectId}`,
-        JSON.stringify({ mode: mode.value, repo: mode.value === 'custom' ? value : '' })
-      );
-    } else {
-      localStorage.setItem(GLOBAL_SETTINGS_KEY, JSON.stringify({ repo: value }));
-    }
-  } catch {
-    // 存储不可用时保留在内存中。
+    const payload = isProject.value
+      ? {
+          target: 'project',
+          projectId: props.projectId,
+          mode: mode.value,
+          repo: mode.value === 'custom' ? value : '',
+        }
+      : { target: 'global', repo: value };
+    await apiJson('PUT', '/api/sync/settings', payload);
+    emit('update:open', false);
+    emit('saved', { target: props.target, mode: mode.value, repo: value });
+    toastSuccess('同步设置已保存');
+  } catch (err) {
+    error.value = errorMessage(err, '保存同步设置失败。');
+  } finally {
+    saving.value = false;
   }
-  emit('update:open', false);
-  emit('saved', { target: props.target, mode: mode.value, repo: value });
-  toastSuccess('同步设置已保存');
 }
 </script>
 
@@ -98,6 +102,8 @@ function save() {
     :footer="null"
     :width="520"
     :destroy-on-close="true"
+    :mask-closable="!saving"
+    :closable="!saving"
     centered
     @cancel="emit('update:open', false)"
   >
@@ -112,7 +118,7 @@ function save() {
       </p>
       <a-form layout="vertical" @submit.prevent="save">
         <a-form-item v-if="isProject" label="仓库范围" required>
-          <a-radio-group v-model:value="mode" class="sync-settings-mode">
+          <a-radio-group v-model:value="mode" class="sync-settings-mode" :disabled="loading || saving">
             <a-radio-button value="global">全局</a-radio-button>
             <a-radio-button value="custom">自定义</a-radio-button>
           </a-radio-group>
@@ -120,10 +126,12 @@ function save() {
         <a-form-item label="Git 仓库地址" required>
           <a-input
             v-model:value="repo"
-            :disabled="repoDisabled"
+            :disabled="repoDisabled || loading || saving"
             :placeholder="
               repoDisabled
-                ? '未设置（请在首页的同步设置中填写）'
+                ? loading
+                  ? '正在读取全局仓库地址…'
+                  : '未设置（请在首页的同步设置中填写）'
                 : 'https://github.com/org/dbmaner-data.git'
             "
             :aria-label="'Git 仓库地址'"
@@ -140,8 +148,8 @@ function save() {
           <div v-if="error" class="sync-settings-error">{{ error }}</div>
         </a-form-item>
         <div class="sync-settings-actions">
-          <a-button @click="emit('update:open', false)">取消</a-button>
-          <a-button type="primary" @click="save">保存</a-button>
+          <a-button :disabled="saving" @click="emit('update:open', false)">取消</a-button>
+          <a-button type="primary" :loading="saving" :disabled="loading" @click="save">保存</a-button>
         </div>
       </a-form>
     </div>

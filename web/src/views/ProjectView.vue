@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
+import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router';
 import {
   ArrowRightOutlined,
   ContainerOutlined,
@@ -13,12 +13,15 @@ import {
   PlusOutlined,
   ReloadOutlined,
   AlertOutlined,
+  ExclamationCircleOutlined,
 } from '@ant-design/icons-vue';
 import AppHeader from '../components/AppHeader.vue';
+import GlobalSyncLoading from '../components/GlobalSyncLoading.vue';
 import StatCards from '../components/StatCards.vue';
 import SyncControls from '../components/SyncControls.vue';
 import {
   cancelRename,
+  loadHome,
   loadProject,
   openAddDatabaseModal,
   openDatabaseFormModal,
@@ -28,7 +31,7 @@ import {
   store,
   submitRename,
 } from '../store';
-import { apiDownload, errorMessage } from '../api';
+import { apiDownload, apiJson, errorMessage } from '../api';
 import { toastError, toastSuccess } from '../toast';
 import { dbUrl, formatCount, formatDate, formatTimestamp, LIMITS } from '../utils';
 
@@ -88,9 +91,109 @@ function endpointText(db) {
   return db.engineKey === 'generic' ? '逻辑数据库 · 未绑定连接' : '未配置连接地址';
 }
 
-// 同步入口：目前先重新加载当前项目，接入 Git 同步后改为调用同步接口。
-function handleSync() {
-  loadProject(pid.value);
+// 项目概览页的「同步」只同步当前这一个项目：
+//   远端新增 / 更新 / 删除 → 拉取到本地；本地新增 / 修改 / 删除 → 上传到 Git；
+//   双方均有修改 → 仅标记冲突，随后自动弹出冲突处理弹窗。
+const syncingProject = ref(false);
+
+// 同步进行中禁止离开当前页面，防止用户跳转到其他页面。
+onBeforeRouteLeave(() => !syncingProject.value);
+
+async function handleSync() {
+  const projectId = pid.value;
+  if (!projectId || syncingProject.value) return;
+  syncingProject.value = true;
+  try {
+    const plan = await apiJson('POST', '/api/sync/compare', {});
+    const remoteItem = (plan.remoteChanges || []).find((item) => item.projectId === projectId);
+    const localItem = (plan.localChanges || []).find((item) => item.projectId === projectId);
+    const syncIds = remoteItem ? [projectId] : [];
+    const uploadIds = localItem ? [projectId] : [];
+    if (!syncIds.length && !uploadIds.length) {
+      toastSuccess('当前项目已是最新');
+      await loadProject(projectId);
+      return;
+    }
+    const result = await apiJson('POST', '/api/sync/apply', { sync: syncIds, uploads: uploadIds });
+    const hasConflict = (result.conflicts || []).some((item) => item.projectId === projectId);
+    if (hasConflict) {
+      toastError('当前项目与远端存在冲突，请处理');
+    } else if (uploadIds.length) {
+      toastSuccess('已上传当前项目到 Git 仓库');
+    } else {
+      toastSuccess('已同步当前项目');
+    }
+    await loadProject(projectId);
+    await loadHome();
+  } catch (error) {
+    toastError(errorMessage(error, '同步失败，请稍后重试。'));
+  } finally {
+    syncingProject.value = false;
+  }
+}
+
+// Sync conflict handling (auto popup when the project is in conflict).
+const syncConflict = computed(() => payload.value?.syncConflict || null);
+const conflictKindLabel = computed(() => {
+  const labels = {
+    'both-modified': '本地与远端均有修改',
+    'remote-deleted': '远端已删除，本地有修改',
+    'local-deleted': '本地已删除，远端有修改',
+    'no-base': '本地与远端内容不同',
+  };
+  return labels[syncConflict.value?.kind] || '本地与远端存在冲突';
+});
+const conflictModalOpen = ref(false);
+const conflictChoice = ref('local');
+const conflictBusy = ref(false);
+const conflictError = ref('');
+
+function openConflictModal() {
+  conflictError.value = '';
+  conflictChoice.value = 'local';
+  conflictModalOpen.value = true;
+}
+
+watch(
+  syncConflict,
+  (meta) => {
+    if (meta) openConflictModal();
+    else {
+      conflictModalOpen.value = false;
+      conflictError.value = '';
+    }
+  },
+  { immediate: true }
+);
+
+function formatConflictTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
+
+async function resolveConflict() {
+  if (!syncConflict.value || conflictBusy.value) return;
+  conflictBusy.value = true;
+  conflictError.value = '';
+  const choice = conflictChoice.value;
+  try {
+    await apiJson(
+      'POST',
+      `/api/projects/${encodeURIComponent(pid.value)}/conflict/resolve`,
+      { choice }
+    );
+    conflictModalOpen.value = false;
+    toastSuccess(choice === 'local' ? '已保留本地版本并同步到 Git' : '已采用远端版本');
+    await loadProject(pid.value);
+    await loadHome();
+  } catch (error) {
+    conflictError.value = errorMessage(error, '冲突处理失败，请稍后重试。');
+    await loadProject(pid.value);
+  } finally {
+    conflictBusy.value = false;
+  }
 }
 
 function exportTimestamp(date) {
@@ -149,6 +252,15 @@ function onDatabaseDeleted(targetPid) {
 
     <main id="main-content" class="content project-page">
       <div class="content-inner">
+        <div
+          v-if="syncConflict && !conflictModalOpen"
+          class="sync-conflict-banner"
+          role="alert"
+        >
+          <ExclamationCircleOutlined />
+          <span>该项目与 Git 仓库存在同步冲突（{{ conflictKindLabel }}），请先处理冲突。</span>
+          <a-button size="small" danger @click="openConflictModal">处理冲突</a-button>
+        </div>
         <a-skeleton v-if="store.project.status === 'loading' || store.project.status === 'idle'" active :rows="8" />
 
         <div v-else-if="store.project.status === 'notFound'" class="state-card">
@@ -234,7 +346,12 @@ function onDatabaseDeleted(targetPid) {
               </div>
             </div>
             <div class="project-head-actions">
-              <SyncControls target="project" :project-id="pid" @sync="handleSync" />
+              <SyncControls
+                target="project"
+                :project-id="pid"
+                :busy="syncingProject"
+                @sync="handleSync"
+              />
               <a-button :loading="exporting" @click="exportProject">
                 <template #icon><DownloadOutlined /></template>
                 导出
@@ -320,5 +437,54 @@ function onDatabaseDeleted(targetPid) {
         </template>
       </div>
     </main>
+
+    <GlobalSyncLoading
+      :open="syncingProject"
+      title="正在同步"
+      message="正在与 Git 仓库同步当前项目，请稍候…"
+    />
+
+    <a-modal
+      v-model:open="conflictModalOpen"
+      :title="null"
+      :footer="null"
+      :width="560"
+      :mask-closable="!conflictBusy"
+      :closable="!conflictBusy"
+      centered
+    >
+      <div v-if="syncConflict" class="sync-settings-modal conflict-modal">
+        <h2 class="dbmaner-modal-title">同步冲突</h2>
+        <p class="dbmaner-modal-desc">
+          项目「{{ project?.name || syncConflict.name }}」在本地与 Git 仓库中的内容不一致，请选择处理方式。
+        </p>
+        <div class="conflict-info">
+          <div><span>冲突类型</span><strong>{{ conflictKindLabel }}</strong></div>
+          <div v-if="syncConflict.remoteAuthor">
+            <span>远端提交者</span><strong>{{ syncConflict.remoteAuthor }}</strong>
+          </div>
+          <div v-if="syncConflict.remoteTime">
+            <span>远端提交时间</span><strong>{{ formatConflictTime(syncConflict.remoteTime) }}</strong>
+          </div>
+          <div v-if="syncConflict.remoteMessage">
+            <span>远端提交说明</span><strong>{{ syncConflict.remoteMessage }}</strong>
+          </div>
+        </div>
+        <a-radio-group
+          v-model:value="conflictChoice"
+          :disabled="conflictBusy"
+          class="conflict-choice"
+        >
+          <a-radio value="local">保留本地版本（覆盖 Git 仓库中的该项目）</a-radio>
+          <a-radio value="remote">采用远端版本（覆盖本地项目内容）</a-radio>
+        </a-radio-group>
+        <div class="sync-settings-hint">处理完成后会自动提交并同步到 Git 仓库。</div>
+        <div v-if="conflictError" class="sync-settings-error">{{ conflictError }}</div>
+        <div class="sync-settings-actions">
+          <a-button :disabled="conflictBusy" @click="conflictModalOpen = false">稍后处理</a-button>
+          <a-button type="primary" :loading="conflictBusy" @click="resolveConflict">确定</a-button>
+        </div>
+      </div>
+    </a-modal>
   </div>
 </template>

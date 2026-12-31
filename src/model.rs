@@ -1431,7 +1431,7 @@ fn engine_definition_by_support(support_key: &str) -> Option<&'static EngineDefi
 
 mod export;
 
-pub use export::export_model_json;
+pub use export::{export_model_json, sanitize_model_json};
 
 /// Derive the initial database list from the raw `dbConn` / `dbConns` entries.
 fn default_database_specs(raw: &RawModel) -> Vec<DatabaseSpec> {

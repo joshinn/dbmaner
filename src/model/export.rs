@@ -31,6 +31,22 @@ pub fn export_model_json(
     serde_json::to_string_pretty(&root).map_err(|err| err.to_string())
 }
 
+/// Strip credential-like fields from an imported model before it is stored on
+/// disk.  Imported JSON files can carry JDBC usernames / passwords in
+/// `dbConn` or third-party extra fields; those must never reach the local
+/// model file (which may later be shared through Git).
+pub fn sanitize_model_json(source: &str) -> Result<String, String> {
+    let mut root: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))
+        .map_err(|err| format!("JSON 格式不正确：{err}"))?;
+    if !root.is_object() {
+        return Err("JSON 根节点必须是一个对象（包含项目与数据表的模型文件）。".to_string());
+    }
+    strip_sensitive_fields(&mut root);
+    let mut text = serde_json::to_string_pretty(&root).map_err(|err| err.to_string())?;
+    text.push('\n');
+    Ok(text)
+}
+
 /// Remove credential-like fields anywhere in an exported document.  Known
 /// connection properties are already rebuilt from scratch, but third-party
 /// models can carry credentials in unknown extra fields; those must never be

@@ -20,6 +20,8 @@
 - 启动参数：`--store <DIR>`、`--data <PATH>`（可多次）、`--host <ADDR>`、`--port <PORT>`、`--no-open`、`-h` / `--help`、`-V` / `--version`；同时支持 `--key=value` 写法。
 - 存储目录优先级：`--store` > 环境变量 `DBMANER_DATA_DIR` > 系统应用数据目录（macOS 为 `~/Library/Application Support/dbManer`，Windows 为 `%APPDATA%\dbManer`，Linux 为 `$XDG_DATA_HOME/dbManer` 或 `~/.local/share/dbManer`）> `./.dbManer-data`。
 - 存储结构：`projects/<projectId>/state.json`（单项目状态分片）+ `models/<projectId>.json` + `.dbmaner.lock` 单实例文件锁；写入使用临时文件 + `fsync` + 重命名 + 目录 `fsync`。内部生成的实体 / 字段 / 关系 / 关系图 / 类型支持 ID 使用 `dbManer-` 前缀。
+- 导入的模型在落盘前先经 `sanitize_model_json` 脱敏（剔除凭据类字段），因此 `models/<projectId>.json` 不再包含导入文件原有的 JDBC 用户名 / 密码。
+- Git 同步本地元数据全部位于 `<store>/.dbmaner/sync/`（不属于项目数据、不提交到 Git）：`config.json`（全局仓库 / 项目级全局或自定义仓库设置）、`base/<projectId>/`（上次同步基线快照）、`conflicts/<projectId>/`（冲突元数据与远端快照）、`repos/<key>/`（按仓库 URL 建立的 Git 缓存 clone）。
 - 上传限制：单个 JSON 最大 32 MB；仅接受 UTF-8 JSON，根节点必须是对象。
 - 安全：模型中的 JDBC 用户名 / 密码在解析后丢弃，不进入任何 API 响应或页面；导出的 JSON 只保留 `driver_class_name` / `url` 并递归清除未知字段中的凭据类键名；原始模型文件在 Unix 上以 `0600` 权限保存；默认仅本机监听；写接口校验 `Origin` 同源，导入接口要求 `Content-Type: application/json`；响应带 CSP / `X-Frame-Options: DENY` / `Referrer-Policy`。`PDManer` 不在页面 / 二进制中出现。
 - 质量门槛：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cd web && npm ci && npm run build && npm test`；由 `.github/workflows/ci.yml` 在 push / PR 执行，`release.yml` 依赖该检查通过。
@@ -27,15 +29,16 @@
 
 ## 3. 当前代码状态
 
-- Git 最新代码提交：`19dd547 添加多平台发布工作流并更新说明文档`；当前工作区未提交改动为发布工作流 macOS 改用 `.dmg`、新增 `packaging/macos/Info.plist`、README / HANDOFF 更新。
+- Git 最新代码提交：`19dd547 添加多平台发布工作流并更新说明文档`；工作区当前包含未提交改动：Git 同步功能（后端 `src/sync.rs`、API、前端同步弹窗/冲突处理/设置落库）、`docs/git-sync-design.md` v2 方案、macOS `.dmg` 发布工作流与 `packaging/macos/Info.plist`、README / HANDOFF 更新。
 - 可执行文件：`target/release/dbManer`（约 3.1 MB，已编译最新版本）。
 - 模块：
   - `src/main.rs`：CLI、存储初始化、启动、自动打开浏览器、优雅退出；帮助与版本输出均为 `dbManer`。
   - `src/model.rs`：JSON 解析；统一引擎目录 `ENGINE_DEFINITIONS`；`DatabaseSpec` 数据库列表；`SchemaOverrides`（表增删改与字段覆盖、新建 / 重命名分组、关联关系删除与新增 / 编辑）；按引擎的数据域类型映射；分组、索引、关系图解析；重命名时同步映射索引、关联关系。
   - `src/model/export.rs`：项目 JSON 导出合并、数据库 / 结构覆盖写回、凭据字段清洗。
   - `src/store.rs`：项目库持久化（单项目 `state.json` 分片、单实例文件锁、fsync 原子写、写锁外磁盘 I/O）；新建空项目；项目名称 / describe 编辑；数据库增删改与完整信息编辑（新增数据库同样支持完整字段）；分组新建 / 重命名；表新建 / 删除 / 编辑（表名、显示名称、分组，查找与重名检查统一大小写不敏感）；字段增删改；关联关系增删改与重命名同步 / 删除清理；项目导出；损坏分片跳过与隔离。
+  - `src/sync.rs`：Git 多用户同步引擎（配置读写、按仓库 URL 缓存的 Git cache clone、`git ls-tree`/`git show` 读取远端快照、规范化内容指纹与 L/R/B 三路分类、选择性拉取/上传、冲突快照记录与解决（保留本地自动 commit/rebase/push 或采用远端覆盖本地）、项目级全局/自定义仓库解析；含分类矩阵与规范化相等单元测试）。
   - `src/store/tests.rs`：存储层、锁、导出回环单元测试。
-  - `src/server.rs`：内嵌资源、JSON API、`GET /api/meta`（引擎目录与长度上限）、上传大小限制、导出下载响应、Origin 同源校验、安全响应头与 HTTP 集成测试。
+  - `src/server.rs`：内嵌资源、JSON API、`GET /api/meta`（引擎目录与长度上限）、上传大小限制、导出下载响应、Origin 同源校验、安全响应头、`/api/sync/*` 与冲突解决接口、列表/详情附带 `syncState` / `syncConflict`，以及 HTTP 集成测试。
   - `build.rs`：校验 `web/dist` 三个内嵌产物存在；从 `DBMANER_BUILD_VERSION`（release tag）注入 `DBMANER_VERSION`。
   - `web/src/`：Vue 3 + Ant Design Vue 单页应用（首页项目库、项目概览、数据库详情、弹窗与移动端抽屉）；`web/dist/` 为构建产物，由 `src/server.rs` 内嵌。
   - `.github/workflows/release.yml`：推送任意 tag 自动构建前端 + Linux / Windows / macOS 的 x86_64 与 ARM64 产物并发布 GitHub Release；Windows 直接提供独立 `.exe`，macOS 打包 `dbManer.app` 并生成包含 `Applications` 快捷方式的 `.dmg`，临时签名后上传。
@@ -53,7 +56,9 @@
   - `POST /api/projects/{id}/tables`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}`
   - `POST /api/projects/{id}/tables/{tableKey}/fields`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}`
   - `POST /api/projects/{id}/relations`、`PATCH / DELETE /api/projects/{id}/relations/{relationId}`
-- 当前测试：43 个 Rust 测试通过（含 server HTTP 集成测试与存储分片/锁测试），clippy / fmt 干净，`npm run build` 与 `npm test` 通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
+  - `POST /api/projects/{id}/conflict/resolve`（`{ choice: "local" | "remote" }`，解决同步冲突并自动回写 Git）
+  - `GET /api/sync/status`、`POST /api/sync/compare`（fetch + 三路对比，返回远端差异 `remoteChanges` 与本地待上传 `localChanges`，不改本地数据）、`POST /api/sync/apply`（`{ sync, uploads }` 选择性拉取/标记冲突/上传）、`GET / PUT /api/sync/settings`（全局仓库与项目级全局/自定义设置，落 `.dbmaner/sync/config.json`）
+- 当前测试：44 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试与 sync 分类/规范化测试），clippy / fmt 干净，`npm run build` 与 `npm test` 通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
 
 ## 4. 已确认结论
 
@@ -82,7 +87,8 @@
 - 如果某个项目的原始数据类型映射缺少所选引擎的映射 ID，数据域继承字段会退回逻辑类型名（显式声明的字段类型不受影响）。
 - 数据库信息编辑只改模型配置，不会连接真实数据库验证主机 / 端口 / 驱动是否可用（产品定位为本地结构浏览器）。
 - 项目库已有跨进程单实例文件锁（Unix `flock`、Windows `share_mode(0)`），第二个进程打开同一 `--store` 目录会直接报错退出。
-- 原始导入的模型 JSON 仍按原样保存在 `models/<projectId>.json`，其中可能包含导入文件原有的 JDBC 用户名 / 密码；这些内容不会出现在任何 API 响应、页面或导出的 JSON 中，但若要把存储目录纳入版本控制 / 共享，需要先清理原始文件或加密。
+- 原始导入的模型 JSON 在落盘前已按导出同款规则递归剔除凭据类字段（`username` / `password` 等），存储目录可安全纳入版本控制 / 共享；但 `state.json` 与模型中的主机、端口、库名、表结构仍属敏感信息，数据仓库应保持私有。
+- Git 同步行为约定（详见 `docs/git-sync-design.md`）：首页「同步」拉取并弹出差异项目列表由用户勾选；冲突项默认不勾选，勾选后仅标记冲突并保留本地内容；项目概览页有冲突时自动弹出冲突处理弹窗，选择保留本地或采用远端，完成后自动提交/推送到 Git；本地新增/修改/删除在首页同步弹窗的「本地修改」区块中勾选后上传。同步依赖本机安装 `git` 并具备仓库读写凭据（SSH key 或 HTTPS 令牌），同步算法为项目级冲突判定，暂不支持字段级合并。
 - 导出合并会尝试从当前模型重建连接 URL 与类型支持；对非常规第三方模型字段或缺失字段 ID 的极端文件，导出后重新导入可能存在细微差异。
 - 浏览器 E2E 脚本未提交到仓库，目前仓库内自动化仅 Rust 单元测试；后续可补 Playwright 用例。
 - 项目状态已分片为 `projects/<projectId>/state.json`，单项目损坏不会影响其他项目；每次编辑只重写目标项目分片并在写锁外落盘。

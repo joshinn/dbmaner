@@ -1,6 +1,7 @@
 mod model;
 mod server;
 mod store;
+mod sync;
 
 use std::env;
 use std::fs;

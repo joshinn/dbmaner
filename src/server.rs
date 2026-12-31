@@ -15,7 +15,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary, ENGINE_DEFINITIONS};
 use crate::store::{
@@ -27,6 +27,7 @@ use crate::store::{
     MAX_RELATION_DIAGRAM_CHARS, MAX_RELATION_LABEL_CHARS, MAX_TABLE_KEY_CHARS,
     MAX_TABLE_NAME_CHARS,
 };
+use crate::sync::{self, ApplyRequest, SettingsUpdate};
 
 pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
 pub const STYLES_CSS: &str = include_str!("../web/dist/assets/app.css");
@@ -38,13 +39,21 @@ pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<ProjectStore>,
+    sync_lock: Arc<Mutex<()>>,
 }
 
 impl AppState {
     pub fn new(store: ProjectStore) -> Self {
         Self {
             store: Arc::new(store),
+            sync_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    fn lock_sync(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.sync_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -96,6 +105,17 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}/relations/{relation_id}",
             axum::routing::patch(update_relation).delete(delete_relation),
+        )
+        .route(
+            "/api/projects/{id}/conflict/resolve",
+            post(resolve_conflict),
+        )
+        .route("/api/sync/status", get(sync_status))
+        .route("/api/sync/compare", post(sync_compare))
+        .route("/api/sync/apply", post(sync_apply))
+        .route(
+            "/api/sync/settings",
+            get(get_sync_settings).put(update_sync_settings),
         )
         .layer(middleware::from_fn(origin_guard))
         .layer(middleware::from_fn(security_headers))
@@ -270,15 +290,33 @@ async fn health(State(state): State<AppState>) -> Response {
     }))
 }
 
-#[derive(Serialize)]
-struct ProjectsResponse {
-    projects: Vec<ProjectSummary>,
-}
-
 async fn list_projects(State(state): State<AppState>) -> Response {
-    json_no_store(ProjectsResponse {
-        projects: state.store.list_summaries(),
-    })
+    let conflicts = sync::conflict_map(state.store.dir());
+    let projects: Vec<Value> = state
+        .store
+        .list_summaries()
+        .into_iter()
+        .map(|summary| {
+            let mut value = serde_json::to_value(summary).unwrap_or_else(|_| json!({}));
+            if let Some(object) = value.as_object_mut() {
+                let conflict =
+                    conflicts.get(object.get("id").and_then(Value::as_str).unwrap_or(""));
+                object.insert(
+                    "syncState".to_string(),
+                    json!(if conflict.is_some() {
+                        "conflict"
+                    } else {
+                        "synced"
+                    }),
+                );
+                if let Some(meta) = conflict {
+                    object.insert("syncConflict".to_string(), json!(meta));
+                }
+            }
+            value
+        })
+        .collect();
+    json_no_store(json!({ "projects": projects }))
 }
 
 #[derive(Serialize)]
@@ -292,10 +330,26 @@ async fn get_project(State(state): State<AppState>, Path(id): Path<String>) -> R
     match state.store.get(&id) {
         Some(view) => {
             let databases = view.model.databases.iter().map(|db| &db.detail).collect();
-            json_no_store(ProjectResponse {
+            let payload = ProjectResponse {
                 project: &view.model.project,
                 databases,
-            })
+            };
+            let conflict = sync::conflict_map(state.store.dir()).remove(&id);
+            let mut value = serde_json::to_value(payload).unwrap_or_else(|_| json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "syncState".to_string(),
+                    json!(if conflict.is_some() {
+                        "conflict"
+                    } else {
+                        "synced"
+                    }),
+                );
+                if let Some(meta) = conflict {
+                    object.insert("syncConflict".to_string(), json!(meta));
+                }
+            }
+            json_no_store(value)
         }
         None => json_error(
             StatusCode::NOT_FOUND,
@@ -881,6 +935,72 @@ async fn delete_relation(
     match state.store.remove_relation(&project_id, &relation_id) {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
         Err(error) => table_error_response(error),
+    }
+}
+
+async fn sync_status(State(state): State<AppState>) -> Response {
+    let _guard = state.lock_sync();
+    json_no_store(sync::status(&state.store))
+}
+
+async fn sync_compare(State(state): State<AppState>) -> Response {
+    let _guard = state.lock_sync();
+    match sync::compare(&state.store) {
+        Ok(result) => json_no_store(result),
+        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+async fn sync_apply(
+    State(state): State<AppState>,
+    payload: Result<Json<ApplyRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let _guard = state.lock_sync();
+    match sync::apply(&state.store, &payload) {
+        Ok(result) => json_no_store(result),
+        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+async fn get_sync_settings(State(state): State<AppState>) -> Response {
+    json_no_store(sync::read_config(state.store.dir()))
+}
+
+async fn update_sync_settings(
+    State(state): State<AppState>,
+    payload: Result<Json<SettingsUpdate>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let _guard = state.lock_sync();
+    match sync::update_settings(&state.store, payload) {
+        Ok(config) => json_no_store(config),
+        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResolveConflictRequest {
+    #[serde(default)]
+    choice: String,
+}
+
+async fn resolve_conflict(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    payload: Result<Json<ResolveConflictRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let _guard = state.lock_sync();
+    match sync::resolve_conflict(&state.store, &id, payload.choice.trim()) {
+        Ok(()) => json_no_store(json!({ "resolved": true, "id": id })),
+        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
     }
 }
 

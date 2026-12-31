@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue';
+import { onBeforeRouteLeave } from 'vue-router';
 import {
   ArrowRightOutlined,
   ContainerOutlined,
@@ -14,8 +15,10 @@ import {
   ReloadOutlined,
   TableOutlined,
   AlertOutlined,
+  ExclamationCircleOutlined,
 } from '@ant-design/icons-vue';
 import AppHeader from '../components/AppHeader.vue';
+import GlobalSyncLoading from '../components/GlobalSyncLoading.vue';
 import ImportBanner from '../components/ImportBanner.vue';
 import SyncControls from '../components/SyncControls.vue';
 import {
@@ -25,6 +28,8 @@ import {
   openProjectFormModal,
   store,
 } from '../store';
+import { apiJson, errorMessage } from '../api';
+import { toastError, toastSuccess } from '../toast';
 import { dbUrl, formatCount, formatTimestamp, projectUrl } from '../utils';
 
 const fileInput = ref(null);
@@ -52,9 +57,114 @@ function onFilesChange(event) {
   if (files.length) importFiles(files);
 }
 
-// 同步入口：目前先刷新本地项目库，接入 Git 同步后改为调用同步接口。
-function handleSync() {
-  loadHome();
+// 首页同步：拉取远端并对比，弹窗让用户选择要同步到本地 / 上传到 Git 的项目。
+const syncBusy = ref(false);
+const syncDialogOpen = ref(false);
+const syncApplying = ref(false);
+const syncDialogError = ref('');
+const syncRemoteItems = ref([]);
+const syncLocalItems = ref([]);
+
+const REMOTE_KIND_LABELS = {
+  new: '远端新增',
+  updated: '远端更新',
+  deleted: '远端已删除',
+  conflict: '有冲突',
+};
+const LOCAL_KIND_LABELS = {
+  'local-new': '本地新增',
+  'local-updated': '本地修改',
+  'local-deleted': '本地删除',
+};
+const CONFLICT_TYPE_LABELS = {
+  'both-modified': '本地与远端均有修改',
+  'remote-deleted': '远端已删除，本地有修改',
+  'local-deleted': '本地已删除，远端有修改',
+  'no-base': '本地与远端内容不同',
+};
+
+function remoteKindLabel(kind) {
+  return REMOTE_KIND_LABELS[kind] || kind;
+}
+
+function localKindLabel(kind) {
+  return LOCAL_KIND_LABELS[kind] || kind;
+}
+
+function conflictTypeLabel(kind) {
+  return CONFLICT_TYPE_LABELS[kind] || '本地与远端存在冲突';
+}
+
+function formatRemoteTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
+
+// 同步进行中禁止离开首页，防止用户跳转到其他页面。
+onBeforeRouteLeave(() => !(syncBusy.value || syncApplying.value));
+
+async function handleSync() {
+  if (syncBusy.value || syncApplying.value) return;
+  syncBusy.value = true;
+  try {
+    const result = await apiJson('POST', '/api/sync/compare', {});
+    const remote = Array.isArray(result.remoteChanges) ? result.remoteChanges : [];
+    const local = Array.isArray(result.localChanges) ? result.localChanges : [];
+    if (!remote.length && !local.length) {
+      toastSuccess('项目库已是最新');
+      return;
+    }
+    syncRemoteItems.value = remote.map((item) => ({
+      ...item,
+      selected: Boolean(item.defaultSelected),
+    }));
+    syncLocalItems.value = local.map((item) => ({
+      ...item,
+      selected: Boolean(item.defaultSelected),
+    }));
+    syncDialogError.value = '';
+    syncDialogOpen.value = true;
+  } catch (error) {
+    toastError(errorMessage(error, '同步失败，请稍后重试。'));
+  } finally {
+    syncBusy.value = false;
+  }
+}
+
+async function confirmSync() {
+  if (syncApplying.value) return;
+  const syncIds = syncRemoteItems.value
+    .filter((item) => item.selected)
+    .map((item) => item.projectId);
+  const uploads = syncLocalItems.value
+    .filter((item) => item.selected)
+    .map((item) => item.projectId);
+  if (!syncIds.length && !uploads.length) {
+    syncDialogError.value = '请至少选择一个要同步的项目。';
+    return;
+  }
+  syncApplying.value = true;
+  syncDialogError.value = '';
+  try {
+    const result = await apiJson('POST', '/api/sync/apply', { sync: syncIds, uploads });
+    syncDialogOpen.value = false;
+    await loadHome();
+    const parts = [];
+    const synced = (result.synced || []).length;
+    const uploaded = (result.uploaded || []).length;
+    const conflicts = (result.conflicts || []).length;
+    if (synced) parts.push(`同步 ${synced} 个项目`);
+    if (uploaded) parts.push(`上传 ${uploaded} 个项目`);
+    if (conflicts) parts.push(`${conflicts} 个项目存在冲突`);
+    toastSuccess(parts.length ? `同步完成：${parts.join('，')}` : '同步完成');
+  } catch (error) {
+    syncDialogError.value = errorMessage(error, '同步失败，请稍后重试。');
+    await loadHome();
+  } finally {
+    syncApplying.value = false;
+  }
 }
 </script>
 
@@ -135,7 +245,16 @@ function handleSync() {
               <router-link class="project-card-title-link" :to="projectUrl(project.id)">
                 <span class="project-icon"><ContainerOutlined /></span>
                 <span class="project-title">
-                  <span class="project-name">{{ project.name }}</span>
+                  <span class="project-name-row">
+                    <span class="project-name">{{ project.name }}</span>
+                    <span
+                      v-if="project.syncState === 'conflict'"
+                      class="project-conflict-badge"
+                      title="该项目与 Git 仓库存在同步冲突，进入项目处理"
+                    >
+                      有冲突
+                    </span>
+                  </span>
                   <span class="project-desc">{{ project.description || '暂无项目描述' }}</span>
                 </span>
               </router-link>
@@ -216,5 +335,88 @@ function handleSync() {
         <span>支持导入多个 JSON 项目</span>
       </footer>
     </main>
+
+    <GlobalSyncLoading
+      :open="syncBusy || syncApplying"
+      :title="syncApplying ? '正在应用同步结果' : '正在同步'"
+      :message="
+        syncApplying
+          ? '正在同步项目并上传到 Git 仓库，请稍候…'
+          : '正在拉取 Git 仓库并与本地项目对比，请稍候…'
+      "
+    />
+
+    <a-modal
+      v-model:open="syncDialogOpen"
+      :title="null"
+      :footer="null"
+      :width="680"
+      :destroy-on-close="true"
+      :mask-closable="!syncApplying"
+      :closable="!syncApplying"
+      centered
+    >
+      <div class="sync-dialog">
+        <h2 class="dbmaner-modal-title">同步项目</h2>
+        <p class="dbmaner-modal-desc">
+          已拉取 Git 仓库数据并与本地项目对比。请选择需要同步到本地的项目；本地有未上传的修改时，也会列出供选择上传。
+        </p>
+
+        <div v-if="syncRemoteItems.length" class="sync-section">
+          <div class="sync-section-title">远端有差异的项目（勾选后同步到本地）</div>
+          <div class="sync-list">
+            <label
+              v-for="item in syncRemoteItems"
+              :key="item.projectId"
+              class="sync-row"
+              :class="{ 'is-conflict': item.conflict }"
+            >
+              <a-checkbox v-model:checked="item.selected" :disabled="syncApplying" />
+              <div class="sync-row-body">
+                <div class="sync-row-head">
+                  <span class="sync-row-name">{{ item.name }}</span>
+                  <span class="sync-kind" :class="`sync-kind--${item.kind}`">
+                    {{ remoteKindLabel(item.kind) }}
+                  </span>
+                </div>
+                <div v-if="item.conflict" class="sync-row-conflict">
+                  <ExclamationCircleOutlined />
+                  {{ conflictTypeLabel(item.conflictType) }}；勾选后该项目会标记为冲突，需进入项目概览页处理。
+                </div>
+                <div
+                  v-if="item.remoteAuthor || item.remoteTime || item.remoteMessage"
+                  class="sync-row-meta"
+                >
+                  <span v-if="item.remoteAuthor">{{ item.remoteAuthor }}</span>
+                  <span v-if="item.remoteTime">{{ formatRemoteTime(item.remoteTime) }}</span>
+                  <span v-if="item.remoteMessage">{{ item.remoteMessage }}</span>
+                </div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div v-if="syncLocalItems.length" class="sync-section">
+          <div class="sync-section-title">本地修改（勾选后上传到 Git 仓库）</div>
+          <div class="sync-list">
+            <label v-for="item in syncLocalItems" :key="item.projectId" class="sync-row">
+              <a-checkbox v-model:checked="item.selected" :disabled="syncApplying" />
+              <div class="sync-row-body">
+                <div class="sync-row-head">
+                  <span class="sync-row-name">{{ item.name }}</span>
+                  <span class="sync-kind sync-kind--local">{{ localKindLabel(item.kind) }}</span>
+                </div>
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div v-if="syncDialogError" class="sync-settings-error">{{ syncDialogError }}</div>
+        <div class="sync-settings-actions">
+          <a-button :disabled="syncApplying" @click="syncDialogOpen = false">取消</a-button>
+          <a-button type="primary" :loading="syncApplying" @click="confirmSync">确定</a-button>
+        </div>
+      </div>
+    </a-modal>
   </div>
 </template>

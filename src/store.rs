@@ -14,9 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    build_model, build_model_with_overrides, engine_definition, export_model_json, AddedFieldSpec,
-    AddedGroupSpec, AddedTableSpec, DatabaseSpec, Field, FieldOverrideSpec, GroupOverrideSpec,
-    ModelData, ProjectSummary, RelationSpec, SchemaOverrides, TableOverrideSpec,
+    build_model, build_model_with_overrides, engine_definition, export_model_json,
+    sanitize_model_json, AddedFieldSpec, AddedGroupSpec, AddedTableSpec, DatabaseSpec, Field,
+    FieldOverrideSpec, GroupOverrideSpec, ModelData, ProjectSummary, RelationSpec, SchemaOverrides,
+    TableOverrideSpec,
 };
 
 const INDEX_VERSION: u32 = 1;
@@ -266,73 +267,7 @@ impl ProjectStore {
             )
         })?;
         let lock = acquire_store_lock(&dir)?;
-
-        let mut projects = Vec::new();
-        let mut project_dirs: Vec<PathBuf> = fs::read_dir(&projects_dir)
-            .map_err(|err| {
-                format!(
-                    "无法读取项目状态目录 {}：{err}",
-                    projects_dir.as_path().display()
-                )
-            })?
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        project_dirs.sort();
-
-        for project_dir in project_dirs {
-            let Some(dir_name) = project_dir.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if !is_safe_id(dir_name) {
-                eprintln!(
-                    "提示：跳过非法项目状态目录 {}。",
-                    project_dir.as_path().display()
-                );
-                continue;
-            }
-            let state_path = project_dir.join("state.json");
-            let text = match fs::read_to_string(&state_path) {
-                Ok(text) => text,
-                Err(err) => {
-                    eprintln!(
-                        "提示：跳过无法读取的项目状态文件 {}（{err}）。",
-                        state_path.as_path().display()
-                    );
-                    continue;
-                }
-            };
-            let state = match serde_json::from_str::<ProjectStateFile>(&text) {
-                Ok(state) => state,
-                Err(err) => {
-                    eprintln!(
-                        "提示：跳过已损坏的项目状态文件 {}（{err}）。",
-                        state_path.as_path().display()
-                    );
-                    continue;
-                }
-            };
-            if state.version != 0 && state.version != INDEX_VERSION {
-                eprintln!(
-                    "提示：跳过不受支持的项目状态版本 {}（{}）。",
-                    state.version,
-                    state_path.as_path().display()
-                );
-                continue;
-            }
-            if state.entry.id != dir_name {
-                eprintln!(
-                    "提示：跳过项目状态目录 {}（内部 ID 不匹配）。",
-                    project_dir.as_path().display()
-                );
-                continue;
-            }
-            if let Some(view) = load_project_from_entry(&models_dir, state.entry) {
-                projects.push(view);
-            }
-        }
-        sort_newest_first(&mut projects);
+        let projects = scan_projects(&models_dir, &projects_dir)?;
 
         Ok(Self {
             dir,
@@ -393,6 +328,76 @@ impl ProjectStore {
             .cloned()
     }
 
+    /// Rebuild the in-memory project list from disk.  Used by the sync engine
+    /// after pulling / removing project files written by another client.
+    pub fn reload_from_disk(&self) -> Result<(), String> {
+        let _mutation = self.lock_mutations()?;
+        let projects = scan_projects(&self.models_dir, &self.projects_dir)?;
+        let mut guard = self.write_projects()?;
+        *guard = projects;
+        Ok(())
+    }
+
+    /// Atomically replace one project's persisted state shard and model file
+    /// (used when syncing remote project data into the local library).
+    pub fn write_project_files_raw(
+        &self,
+        id: &str,
+        state_json: &[u8],
+        model_json: &[u8],
+    ) -> Result<ProjectView, String> {
+        if !is_safe_id(id) {
+            return Err("项目 ID 不合法。".to_string());
+        }
+        let _mutation = self.lock_mutations()?;
+        let models_dir = self.models_dir.clone();
+        let projects_dir = self.projects_dir.clone();
+        fs::create_dir_all(&projects_dir).map_err(|err| format!("无法创建项目状态目录：{err}"))?;
+        let model_path = models_dir.join(format!("{id}.json"));
+        let state_dir = projects_dir.join(id);
+        fs::create_dir_all(&state_dir).map_err(|err| format!("无法创建项目状态目录：{err}"))?;
+        atomic_write(&model_path, model_json).map_err(|err| format!("无法写入项目模型：{err}"))?;
+        if let Err(err) = atomic_write(&state_dir.join("state.json"), state_json) {
+            let _ = fs::remove_file(&model_path);
+            return Err(format!("无法写入项目状态：{err}"));
+        }
+        let projects = scan_projects(&models_dir, &projects_dir)?;
+        let view = projects
+            .iter()
+            .find(|project| project.id == id)
+            .cloned()
+            .ok_or_else(|| "同步下来的项目文件无法解析，已跳过。".to_string())?;
+        let mut guard = self.write_projects()?;
+        *guard = projects;
+        Ok(view)
+    }
+
+    /// Remove one project's persisted files even if it is not currently in
+    /// memory (remote deletion / conflict resolution).
+    pub fn delete_project_files_raw(&self, id: &str) -> Result<bool, String> {
+        if !is_safe_id(id) {
+            return Err("项目 ID 不合法。".to_string());
+        }
+        let _mutation = self.lock_mutations()?;
+        let model_path = self.models_dir.join(format!("{id}.json"));
+        let project_dir = self.projects_dir.join(id);
+        let existed = model_path.exists() || project_dir.exists();
+        match fs::remove_file(&model_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("无法删除项目模型文件：{err}")),
+        }
+        match fs::remove_dir_all(&project_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("无法删除项目状态目录：{err}")),
+        }
+        let projects = scan_projects(&self.models_dir, &self.projects_dir)?;
+        let mut guard = self.write_projects()?;
+        *guard = projects;
+        Ok(existed)
+    }
+
     /// Build a downloadable JSON document for a project with all edits merged
     /// into the original imported model structure.
     pub fn export_project(&self, id: &str) -> Result<Option<String>, String> {
@@ -424,18 +429,22 @@ impl ProjectStore {
             ));
         }
         let file_name = sanitize_filename(filename);
-        let model = build_model(source, &file_name).map_err(ProjectEditError::Invalid)?;
+        // Imported models can carry JDBC credentials; strip them before they
+        // are stored anywhere on disk (the store directory may later be shared
+        // through Git).
+        let sanitized = sanitize_model_json(source).map_err(ProjectEditError::Invalid)?;
+        let model = build_model(&sanitized, &file_name).map_err(ProjectEditError::Invalid)?;
 
         let _mutation = self.lock_mutations().map_err(ProjectEditError::Storage)?;
         if let Some(existing) = self
             .read_projects()
             .iter()
-            .find(|project| project.source.as_str() == source)
+            .find(|project| project.source.as_str() == sanitized.as_str())
         {
             return Ok(ImportOutcome::Duplicate(existing.clone()));
         }
 
-        let view = self.persist_new_project(file_name, source.to_string(), model)?;
+        let view = self.persist_new_project(file_name, sanitized, model)?;
         Ok(ImportOutcome::Created(view))
     }
 
@@ -2114,8 +2123,74 @@ fn write_project_state(projects_dir: &Path, project: &ProjectView) -> Result<(),
         version: INDEX_VERSION,
         entry: index_entry_for(project),
     };
-    let bytes = serde_json::to_vec_pretty(&state).map_err(|err| err.to_string())?;
+    let mut bytes = serde_json::to_vec_pretty(&state).map_err(|err| err.to_string())?;
+    bytes.push(b'\n');
     atomic_write(&dir.join("state.json"), &bytes).map_err(|err| err.to_string())
+}
+
+fn scan_projects(models_dir: &Path, projects_dir: &Path) -> Result<Vec<ProjectView>, String> {
+    let mut projects = Vec::new();
+    let mut project_dirs: Vec<PathBuf> = fs::read_dir(projects_dir)
+        .map_err(|err| format!("无法读取项目状态目录 {}：{err}", projects_dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    project_dirs.sort();
+
+    for project_dir in project_dirs {
+        let Some(dir_name) = project_dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !is_safe_id(dir_name) {
+            eprintln!(
+                "提示：跳过非法项目状态目录 {}。",
+                project_dir.as_path().display()
+            );
+            continue;
+        }
+        let state_path = project_dir.join("state.json");
+        let text = match fs::read_to_string(&state_path) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!(
+                    "提示：跳过无法读取的项目状态文件 {}（{err}）。",
+                    state_path.as_path().display()
+                );
+                continue;
+            }
+        };
+        let state = match serde_json::from_str::<ProjectStateFile>(&text) {
+            Ok(state) => state,
+            Err(err) => {
+                eprintln!(
+                    "提示：跳过已损坏的项目状态文件 {}（{err}）。",
+                    state_path.as_path().display()
+                );
+                continue;
+            }
+        };
+        if state.version != 0 && state.version != INDEX_VERSION {
+            eprintln!(
+                "提示：跳过不受支持的项目状态版本 {}（{}）。",
+                state.version,
+                state_path.as_path().display()
+            );
+            continue;
+        }
+        if state.entry.id != dir_name {
+            eprintln!(
+                "提示：跳过项目状态目录 {}（内部 ID 不匹配）。",
+                project_dir.as_path().display()
+            );
+            continue;
+        }
+        if let Some(view) = load_project_from_entry(models_dir, state.entry) {
+            projects.push(view);
+        }
+    }
+    sort_newest_first(&mut projects);
+    Ok(projects)
 }
 
 fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<ProjectView> {
@@ -2210,7 +2285,7 @@ fn try_lock_exclusive(file: &fs::File) -> std::io::Result<()> {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径缺少父目录"))?;
