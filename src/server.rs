@@ -93,6 +93,23 @@ impl AppState {
     }
 }
 
+/// Runs a synchronous sync task on Tokio's blocking pool while holding the
+/// process-wide sync lock.  Git subprocesses are blocking calls, so running
+/// them directly inside an async handler would stall a runtime worker.
+async fn run_locked_sync<T, F>(state: &AppState, task: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> T + Send + 'static,
+{
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _guard = state.lock_sync();
+        task(&state)
+    })
+    .await
+    .map_err(|err| format!("同步任务执行中断：{err}"))
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
@@ -1540,15 +1557,17 @@ async fn delete_view(
 }
 
 async fn sync_status(State(state): State<AppState>) -> Response {
-    let _guard = state.lock_sync();
-    json_no_store(sync::status(&state.store))
+    match run_locked_sync(&state, |state| sync::status(&state.store)).await {
+        Ok(result) => json_no_store(result),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }
 
 async fn sync_compare(State(state): State<AppState>) -> Response {
-    let _guard = state.lock_sync();
-    match sync::compare(&state.store) {
-        Ok(result) => json_no_store(result),
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    match run_locked_sync(&state, |state| sync::compare(&state.store)).await {
+        Ok(Ok(result)) => json_no_store(result),
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
@@ -1559,10 +1578,10 @@ async fn sync_apply(
     let Ok(Json(payload)) = payload else {
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
-    let _guard = state.lock_sync();
-    match sync::apply(&state.store, &payload) {
-        Ok(result) => json_no_store(result),
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    match run_locked_sync(&state, move |state| sync::apply(&state.store, &payload)).await {
+        Ok(Ok(result)) => json_no_store(result),
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
@@ -1577,18 +1596,29 @@ async fn update_sync_settings(
     let Ok(Json(payload)) = payload else {
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
-    let _guard = state.lock_sync();
-    match sync::update_settings(&state.store, payload) {
-        Ok(config) => json_no_store(config),
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    match run_locked_sync(&state, move |state| {
+        sync::update_settings(&state.store, payload)
+    })
+    .await
+    {
+        Ok(Ok(config)) => json_no_store(config),
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
 async fn compare_conflict(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let _guard = state.lock_sync();
-    match sync::compare_conflict(&state.store, &id) {
-        Ok(result) => json_no_store(result),
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    let result = {
+        let id = id.clone();
+        run_locked_sync(&state, move |state| {
+            sync::compare_conflict(&state.store, &id)
+        })
+        .await
+    };
+    match result {
+        Ok(Ok(result)) => json_no_store(result),
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
@@ -1607,15 +1637,19 @@ async fn resolve_conflict(
     let Ok(Json(payload)) = payload else {
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
-    let _guard = state.lock_sync();
-    match sync::resolve_conflict(
-        &state.store,
-        &id,
-        payload.choice.trim(),
-        &payload.selections,
-    ) {
-        Ok(()) => json_no_store(json!({ "resolved": true, "id": id })),
-        Err(message) => json_error(StatusCode::BAD_REQUEST, message),
+    let choice = payload.choice.trim().to_string();
+    let selections = payload.selections;
+    let result = {
+        let id = id.clone();
+        run_locked_sync(&state, move |state| {
+            sync::resolve_conflict(&state.store, &id, &choice, &selections)
+        })
+        .await
+    };
+    match result {
+        Ok(Ok(())) => json_no_store(json!({ "resolved": true, "id": id })),
+        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 

@@ -2746,3 +2746,43 @@ fn manages_dicts_domains_datatypes_views_and_field_bindings() {
     assert_eq!(reopened.get(&pid).unwrap().model.views.len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn failed_raw_write_rolls_back_state_without_deleting_model() {
+    let dir = temp_store_dir("raw-write-rollback");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let imported = store.import_str("回滚测试.json", &source).unwrap();
+    let id = imported.view().id.clone();
+    let model_path = dir.join("models").join(format!("{id}.json"));
+    let state_path = dir.join("projects").join(&id).join("state.json");
+    let original_model = fs::read(&model_path).unwrap();
+    let original_state = fs::read(&state_path).unwrap();
+
+    // Force the model write to fail by occupying its path with a directory.
+    fs::remove_file(&model_path).unwrap();
+    fs::create_dir_all(&model_path).unwrap();
+
+    let err = store
+        .write_project_files_raw(&id, br#"{"tampered":true}"#, &original_model)
+        .expect_err("model write must fail when the target is a directory");
+    assert!(err.contains("无法写入项目模型"), "unexpected error: {err}");
+    assert_eq!(fs::read(&state_path).unwrap(), original_state);
+    assert!(
+        model_path.is_dir(),
+        "existing model path must not be removed"
+    );
+
+    // A brand-new id whose model write fails must not leave a state shard behind.
+    let fresh_id = "freshproject";
+    let fresh_model_path = dir.join("models").join(format!("{fresh_id}.json"));
+    fs::create_dir_all(&fresh_model_path).unwrap();
+    let fresh_state_path = dir.join("projects").join(fresh_id).join("state.json");
+    let err = store
+        .write_project_files_raw(fresh_id, &original_state, &original_model)
+        .expect_err("model write must fail for the fresh id");
+    assert!(err.contains("无法写入项目模型"), "unexpected error: {err}");
+    assert!(!fresh_state_path.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}

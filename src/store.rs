@@ -465,10 +465,21 @@ impl ProjectStore {
         let model_path = models_dir.join(format!("{id}.json"));
         let state_dir = projects_dir.join(id);
         fs::create_dir_all(&state_dir).map_err(|err| format!("无法创建项目状态目录：{err}"))?;
-        atomic_write(&model_path, model_json).map_err(|err| format!("无法写入项目模型：{err}"))?;
-        if let Err(err) = atomic_write(&state_dir.join("state.json"), state_json) {
-            let _ = fs::remove_file(&model_path);
-            return Err(format!("无法写入项目状态：{err}"));
+        let state_path = state_dir.join("state.json");
+        // Keep the previous state so a failed model write restores the old
+        // pair instead of deleting the existing project's model file.
+        let previous_state = fs::read(&state_path).ok();
+        atomic_write(&state_path, state_json).map_err(|err| format!("无法写入项目状态：{err}"))?;
+        if let Err(err) = atomic_write(&model_path, model_json) {
+            match previous_state {
+                Some(bytes) => {
+                    let _ = atomic_write(&state_path, &bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&state_path);
+                }
+            }
+            return Err(format!("无法写入项目模型：{err}"));
         }
         let projects = scan_projects(&models_dir, &projects_dir)?;
         let view = projects
