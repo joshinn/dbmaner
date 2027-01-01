@@ -317,6 +317,25 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// JSON body extractor that maps every malformed payload to the API's
+/// uniform 400 response instead of repeating the check in each handler.
+struct JsonBody<T>(T);
+
+impl<S, T> axum::extract::FromRequest<S> for JsonBody<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(_) => Err(json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。")),
+        }
+    }
+}
+
 async fn index() -> Response {
     html_response()
 }
@@ -645,11 +664,8 @@ struct CreateProjectRequest {
 
 async fn create_project(
     State(state): State<AppState>,
-    payload: Result<Json<CreateProjectRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<CreateProjectRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let description = payload.description.or(payload.describe).unwrap_or_default();
     match state.store.create_project(&payload.name, &description) {
         Ok(view) => {
@@ -768,12 +784,8 @@ struct UpdateProjectRequest {
 async fn update_project(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    payload: Result<Json<UpdateProjectRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<UpdateProjectRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
-
     match state
         .store
         .update_details(&id, &payload.name, payload.description.as_deref())
@@ -826,11 +838,8 @@ fn database_error_response(error: DatabaseEditError) -> Response {
 async fn create_database(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<DatabaseInfoRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DatabaseInfoRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let port = match parse_port_update(payload.port.as_ref()) {
         Ok(port) => port,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
@@ -852,11 +861,8 @@ async fn create_database(
 async fn update_database(
     State(state): State<AppState>,
     Path((project_id, database_id)): Path<(String, String)>,
-    payload: Result<Json<DatabaseNameRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DatabaseNameRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     match state
         .store
         .update_database(&project_id, &database_id, &payload.name)
@@ -917,11 +923,8 @@ fn parse_port_update(value: Option<&Value>) -> Result<Option<Option<u16>>, Strin
 async fn update_database_info(
     State(state): State<AppState>,
     Path((project_id, database_id)): Path<(String, String)>,
-    payload: Result<Json<DatabaseInfoRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DatabaseInfoRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let port = match parse_port_update(payload.port.as_ref()) {
         Ok(port) => port,
         Err(message) => return json_error(StatusCode::BAD_REQUEST, message),
@@ -1023,11 +1026,8 @@ struct CreateGroupRequest {
 async fn create_group(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<CreateGroupRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<CreateGroupRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     match state.store.add_group(&project_id, &payload.name) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
         Err(error) => table_error_response(error),
@@ -1037,11 +1037,8 @@ async fn create_group(
 async fn rename_group(
     State(state): State<AppState>,
     Path((project_id, group_id)): Path<(String, String)>,
-    payload: Result<Json<CreateGroupRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<CreateGroupRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     match state
         .store
         .rename_group(&project_id, &group_id, &payload.name)
@@ -1072,11 +1069,8 @@ fn table_details_edit(payload: CreateTableRequest) -> TableDetailsEdit {
 async fn create_table(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<CreateTableRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<CreateTableRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     match state
         .store
         .add_table_with_details(&project_id, &table_details_edit(payload))
@@ -1089,11 +1083,8 @@ async fn create_table(
 async fn update_table(
     State(state): State<AppState>,
     Path((project_id, table_key)): Path<(String, String)>,
-    payload: Result<Json<CreateTableRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<CreateTableRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     match state
         .store
         .update_table_details(&project_id, &table_key, &table_details_edit(payload))
@@ -1116,11 +1107,8 @@ async fn delete_table(
 async fn create_field(
     State(state): State<AppState>,
     Path((project_id, table_key)): Path<(String, String)>,
-    payload: Result<Json<FieldRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<FieldRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let update = FieldEdit::from(payload);
     match state.store.add_field(&project_id, &table_key, &update) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
@@ -1131,11 +1119,8 @@ async fn create_field(
 async fn update_field(
     State(state): State<AppState>,
     Path((project_id, table_key, field_key)): Path<(String, String, String)>,
-    payload: Result<Json<FieldRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<FieldRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let update = FieldEdit::from(payload);
     match state
         .store
@@ -1186,11 +1171,8 @@ impl From<RelationRequest> for RelationEdit {
 async fn create_relation(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<RelationRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<RelationRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let update = RelationEdit::from(payload);
     match state.store.add_relation(&project_id, &update) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
@@ -1201,11 +1183,8 @@ async fn create_relation(
 async fn update_relation(
     State(state): State<AppState>,
     Path((project_id, relation_id)): Path<(String, String)>,
-    payload: Result<Json<RelationRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<RelationRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let update = RelationEdit::from(payload);
     match state
         .store
@@ -1265,11 +1244,8 @@ impl From<IndexRequest> for IndexEdit {
 async fn create_index(
     State(state): State<AppState>,
     Path((project_id, table_key)): Path<(String, String)>,
-    payload: Result<Json<IndexRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<IndexRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = IndexEdit::from(payload);
     match state.store.add_index(&project_id, &table_key, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
@@ -1280,11 +1256,8 @@ async fn create_index(
 async fn update_index(
     State(state): State<AppState>,
     Path((project_id, table_key, index_key)): Path<(String, String, String)>,
-    payload: Result<Json<IndexRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<IndexRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = IndexEdit::from(payload);
     match state
         .store
@@ -1383,11 +1356,8 @@ impl From<DictRequest> for DictEdit {
 async fn create_dict(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<DictRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DictRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = DictEdit::from(payload);
     match state.store.add_dict(&project_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
@@ -1398,11 +1368,8 @@ async fn create_dict(
 async fn update_dict(
     State(state): State<AppState>,
     Path((project_id, dict_id)): Path<(String, String)>,
-    payload: Result<Json<DictRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DictRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = DictEdit::from(payload);
     match state.store.update_dict(&project_id, &dict_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
@@ -1445,11 +1412,8 @@ impl From<DomainRequest> for DomainEdit {
 async fn create_domain(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<DomainRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DomainRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = DomainEdit::from(payload);
     match state.store.add_domain(&project_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
@@ -1460,11 +1424,8 @@ async fn create_domain(
 async fn update_domain(
     State(state): State<AppState>,
     Path((project_id, domain_id)): Path<(String, String)>,
-    payload: Result<Json<DomainRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DomainRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = DomainEdit::from(payload);
     match state.store.update_domain(&project_id, &domain_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
@@ -1503,11 +1464,8 @@ impl From<DataTypeRequest> for DataTypeEdit {
 async fn create_data_type(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<DataTypeRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DataTypeRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = DataTypeEdit::from(payload);
     match state.store.add_data_type(&project_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
@@ -1518,11 +1476,8 @@ async fn create_data_type(
 async fn update_data_type(
     State(state): State<AppState>,
     Path((project_id, type_id)): Path<(String, String)>,
-    payload: Result<Json<DataTypeRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<DataTypeRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = DataTypeEdit::from(payload);
     match state.store.update_data_type(&project_id, &type_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
@@ -1583,11 +1538,8 @@ impl From<ViewRequest> for ViewEdit {
 async fn create_view(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
-    payload: Result<Json<ViewRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<ViewRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = ViewEdit::from(payload);
     match state.store.add_view(&project_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
@@ -1598,11 +1550,8 @@ async fn create_view(
 async fn update_view(
     State(state): State<AppState>,
     Path((project_id, view_id)): Path<(String, String)>,
-    payload: Result<Json<ViewRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<ViewRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let edit = ViewEdit::from(payload);
     match state.store.update_view(&project_id, &view_id, &edit) {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
@@ -1620,6 +1569,17 @@ async fn delete_view(
     }
 }
 
+/// Maps a sync failure to its HTTP status: validation problems are 400,
+/// Git/filesystem failures are 500 so the UI can suggest retrying.
+fn sync_error_response(error: sync::SyncError) -> Response {
+    match error {
+        sync::SyncError::Invalid(message) => json_error(StatusCode::BAD_REQUEST, message),
+        sync::SyncError::Internal(message) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, message)
+        }
+    }
+}
+
 async fn sync_status(State(state): State<AppState>) -> Response {
     match run_locked_sync(&state, |state| sync::status(&state.store)).await {
         Ok(result) => json_no_store(result),
@@ -1630,21 +1590,18 @@ async fn sync_status(State(state): State<AppState>) -> Response {
 async fn sync_compare(State(state): State<AppState>) -> Response {
     match run_locked_sync(&state, |state| sync::compare(&state.store)).await {
         Ok(Ok(result)) => json_no_store(result),
-        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
 async fn sync_apply(
     State(state): State<AppState>,
-    payload: Result<Json<ApplyRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<ApplyRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     match run_locked_sync(&state, move |state| sync::apply(&state.store, &payload)).await {
         Ok(Ok(result)) => json_no_store(result),
-        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
@@ -1655,18 +1612,15 @@ async fn get_sync_settings(State(state): State<AppState>) -> Response {
 
 async fn update_sync_settings(
     State(state): State<AppState>,
-    payload: Result<Json<SettingsUpdate>, JsonRejection>,
+    JsonBody(payload): JsonBody<SettingsUpdate>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     match run_locked_sync(&state, move |state| {
         sync::update_settings(&state.store, payload)
     })
     .await
     {
         Ok(Ok(config)) => json_no_store(config),
-        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
@@ -1681,7 +1635,7 @@ async fn compare_conflict(State(state): State<AppState>, Path(id): Path<String>)
     };
     match result {
         Ok(Ok(result)) => json_no_store(result),
-        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
@@ -1696,11 +1650,8 @@ struct ResolveConflictRequest {
 async fn resolve_conflict(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    payload: Result<Json<ResolveConflictRequest>, JsonRejection>,
+    JsonBody(payload): JsonBody<ResolveConflictRequest>,
 ) -> Response {
-    let Ok(Json(payload)) = payload else {
-        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
-    };
     let choice = payload.choice.trim().to_string();
     let selections = payload.selections;
     let result = {
@@ -1712,7 +1663,7 @@ async fn resolve_conflict(
     };
     match result {
         Ok(Ok(())) => json_no_store(json!({ "resolved": true, "id": id })),
-        Ok(Err(message)) => json_error(StatusCode::BAD_REQUEST, message),
+        Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
@@ -2162,5 +2113,58 @@ mod tests {
         drop(app);
         assert!(ProjectStore::open(&dir).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_errors_distinguish_validation_from_runtime_failures() {
+        let (app, dir) = test_app("sync-errors");
+
+        let malformed = send(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri("/api/sync/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(malformed).await["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("请求内容格式不正确"));
+
+        let invalid_repo = send(
+            &app,
+            Request::builder()
+                .method("PUT")
+                .uri("/api/sync/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"target":"global","repo":"-uhttp://evil"}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(invalid_repo.status(), StatusCode::BAD_REQUEST);
+
+        let missing = dir.join("no-such-repo");
+        let config = sync::SyncConfig {
+            global_repo: missing.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        sync::write_config(&dir, &config).unwrap();
+        let compare = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/sync/compare")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(compare.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -130,6 +130,51 @@ pub struct StatusResult {
     pub conflicts: Vec<ConflictMeta>,
 }
 
+/// Error returned by the sync API.  Validation and user-actionable problems
+/// map to HTTP 400, while Git/filesystem/network failures map to 500 so the
+/// client can tell "fix your input" from "retry later".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    Invalid(String),
+    Internal(String),
+}
+
+impl SyncError {
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::Invalid(message.into())
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::Internal(message.into())
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Invalid(message) | Self::Internal(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<String> for SyncError {
+    fn from(message: String) -> Self {
+        Self::Internal(message)
+    }
+}
+
+impl From<&str> for SyncError {
+    fn from(message: &str) -> Self {
+        Self::Internal(message.to_string())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Internal data types
 // ---------------------------------------------------------------------------
@@ -381,22 +426,25 @@ pub fn status(store: &ProjectStore) -> StatusResult {
     }
 }
 
-pub fn update_settings(store: &ProjectStore, update: SettingsUpdate) -> Result<SyncConfig, String> {
+pub fn update_settings(
+    store: &ProjectStore,
+    update: SettingsUpdate,
+) -> Result<SyncConfig, SyncError> {
     let dir = store.dir();
     let mut config = read_config(dir);
     match update.target.as_deref().unwrap_or("global") {
         "global" => {
-            config.global_repo = validate_repo_url(&update.repo)?;
+            config.global_repo = validate_repo_url(&update.repo).map_err(SyncError::invalid)?;
         }
         "project" => {
             let id = update.project_id.unwrap_or_default();
             if !is_safe_id(id.trim()) {
-                return Err("缺少有效的项目 ID。".to_string());
+                return Err(SyncError::invalid("缺少有效的项目 ID。"));
             }
             let id = id.trim().to_string();
             let mode = update.mode.unwrap_or_else(|| "global".to_string());
             if mode == "custom" {
-                let repo = validate_repo_url(&update.repo)?;
+                let repo = validate_repo_url(&update.repo).map_err(SyncError::invalid)?;
                 config.projects.insert(
                     id,
                     ProjectRepoSettings {
@@ -408,7 +456,7 @@ pub fn update_settings(store: &ProjectStore, update: SettingsUpdate) -> Result<S
                 config.projects.remove(&id);
             }
         }
-        _ => return Err("无效的设置类型。".to_string()),
+        _ => return Err(SyncError::invalid("无效的设置类型。")),
     }
     write_config(dir, &config)?;
     Ok(config)
@@ -1220,7 +1268,7 @@ fn sync_item_from_conflict(meta: &ConflictMeta) -> SyncItem {
     }
 }
 
-pub fn compare(store: &ProjectStore) -> Result<CompareResult, String> {
+pub fn compare(store: &ProjectStore) -> Result<CompareResult, SyncError> {
     let fetched = fetch_all(store)?;
     let plan = build_plan(store, &fetched)?;
     let mut repos = plan.repos.clone();
@@ -1400,7 +1448,7 @@ fn push_project_change(
 // Apply (selective pull / upload / conflict marking)
 // ---------------------------------------------------------------------------
 
-pub fn apply(store: &ProjectStore, request: &ApplyRequest) -> Result<ApplyResult, String> {
+pub fn apply(store: &ProjectStore, request: &ApplyRequest) -> Result<ApplyResult, SyncError> {
     let dir = store.dir().to_path_buf();
     let root = sync_root(&dir);
     let fetched = fetch_all(store)?;
@@ -1506,7 +1554,10 @@ pub fn apply(store: &ProjectStore, request: &ApplyRequest) -> Result<ApplyResult
             continue;
         };
         let Some(cache) = fetched.caches.get(&item.repo) else {
-            return Err(format!("未找到仓库 {} 的本地缓存。", item.repo));
+            return Err(SyncError::internal(format!(
+                "未找到仓库 {} 的本地缓存。",
+                item.repo
+            )));
         };
         let message = match item.kind {
             LocalKind::New => format!("dbManer: 新增项目 {} ({id})", item.name),
@@ -3014,13 +3065,16 @@ fn build_conflict_items(
     }
 }
 
-pub fn compare_conflict(store: &ProjectStore, id: &str) -> Result<ConflictCompareResult, String> {
+pub fn compare_conflict(
+    store: &ProjectStore,
+    id: &str,
+) -> Result<ConflictCompareResult, SyncError> {
     if !is_safe_id(id) {
-        return Err("项目 ID 不合法。".to_string());
+        return Err(SyncError::invalid("项目 ID 不合法。"));
     }
     let root = sync_root(store.dir());
-    let (meta, remote_snapshot) =
-        read_conflict(&root, id).ok_or_else(|| "该项目没有待处理的同步冲突。".to_string())?;
+    let (meta, remote_snapshot) = read_conflict(&root, id)
+        .ok_or_else(|| SyncError::invalid("该项目没有待处理的同步冲突。"))?;
     let local = read_local_files(store.dir(), id);
     let items = build_conflict_items(local.as_ref(), remote_snapshot.as_ref());
     Ok(ConflictCompareResult {
@@ -3830,17 +3884,17 @@ pub fn resolve_conflict(
     id: &str,
     choice: &str,
     selections: &[ConflictSelection],
-) -> Result<(), String> {
+) -> Result<(), SyncError> {
     if !is_safe_id(id) {
-        return Err("项目 ID 不合法。".to_string());
+        return Err(SyncError::invalid("项目 ID 不合法。"));
     }
     let dir = store.dir().to_path_buf();
     let root = sync_root(&dir);
-    let (meta, remote_snapshot) =
-        read_conflict(&root, id).ok_or_else(|| "该项目没有待处理的同步冲突。".to_string())?;
+    let (meta, remote_snapshot) = read_conflict(&root, id)
+        .ok_or_else(|| SyncError::invalid("该项目没有待处理的同步冲突。"))?;
     let repo = meta.repo.trim().to_string();
     if repo.is_empty() {
-        return Err("冲突记录缺少 Git 仓库信息，无法处理。".to_string());
+        return Err(SyncError::internal("冲突记录缺少 Git 仓库信息，无法处理。"));
     }
     let cache = ensure_repo(&dir, &repo)?;
     let branch = cache.branch.clone();
@@ -3871,7 +3925,9 @@ pub fn resolve_conflict(
             current_remote.as_ref(),
             commit.as_ref(),
         )?;
-        return Err("远端内容已更新，冲突信息已刷新，请重新处理。".to_string());
+        return Err(SyncError::invalid(
+            "远端内容已更新，冲突信息已刷新，请重新处理。",
+        ));
     }
 
     match choice {
@@ -3927,7 +3983,9 @@ pub fn resolve_conflict(
                         remote.as_ref(),
                         commit.as_ref(),
                     )?;
-                    Err("远端内容已更新，冲突信息已刷新，请重新处理。".to_string())
+                    Err(SyncError::invalid(
+                        "远端内容已更新，冲突信息已刷新，请重新处理。",
+                    ))
                 }
             }
         }
@@ -4000,11 +4058,13 @@ pub fn resolve_conflict(
                         remote.as_ref(),
                         commit.as_ref(),
                     )?;
-                    Err("远端内容已更新，冲突信息已刷新，请重新处理。".to_string())
+                    Err(SyncError::invalid(
+                        "远端内容已更新，冲突信息已刷新，请重新处理。",
+                    ))
                 }
             }
         }
-        _ => Err("无效的冲突处理方式。".to_string()),
+        _ => Err(SyncError::invalid("无效的冲突处理方式。")),
     }
 }
 
@@ -4542,12 +4602,14 @@ mod p1_tests {
         for bad in ["../escape", "a/b", "a\\b", "", "x y"] {
             assert!(read_local_files(store.dir(), bad).is_none());
             assert!(read_conflict(&sync_root(store.dir()), bad).is_none());
-            let err = compare_conflict(&store, bad).unwrap_err();
+            let err = compare_conflict(&store, bad).unwrap_err().to_string();
             assert!(
                 err.contains("不合法"),
                 "unexpected error for {bad:?}: {err}"
             );
-            let err = resolve_conflict(&store, bad, "local", &[]).unwrap_err();
+            let err = resolve_conflict(&store, bad, "local", &[])
+                .unwrap_err()
+                .to_string();
             assert!(
                 err.contains("不合法"),
                 "unexpected error for {bad:?}: {err}"
