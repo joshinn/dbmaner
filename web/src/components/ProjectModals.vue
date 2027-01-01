@@ -4,20 +4,28 @@ import { useRoute, useRouter } from 'vue-router';
 import { InfoCircleOutlined, DeleteOutlined } from '@ant-design/icons-vue';
 import {
   closeModal,
+  confirmDeleteAsset,
   confirmDeleteDatabase,
   confirmDeleteField,
+  confirmDeleteIndex,
   confirmDeleteProject,
   confirmDeleteRelation,
   confirmDeleteTable,
+  projectModelData,
   store,
+  submitDataTypeForm,
   submitDatabaseForm,
   submitDatabaseInfo,
+  submitDictForm,
+  submitDomainForm,
   submitFieldForm,
   submitGroupForm,
+  submitIndexForm,
   submitProjectForm,
   submitRelationForm,
   submitTableEdit,
   submitTableForm,
+  submitViewForm,
 } from '../store';
 import {
   dbUrl,
@@ -190,6 +198,132 @@ const engineOptions = computed(() => {
   return options.map((option) => ({ value: option.key, label: option.label }));
 });
 
+const modelData = computed(() => projectModelData());
+const domainOptions = computed(() =>
+  modelData.value.domains.map((domain) => ({
+    value: domain.id,
+    label: domain.defName
+      ? `${domain.defKey} · ${domain.defName}`
+      : domain.defKey || domain.id,
+  }))
+);
+const dictOptions = computed(() =>
+  modelData.value.dictionaries.map((dict) => ({
+    value: dict.id,
+    label: dict.defName ? `${dict.defKey} · ${dict.defName}` : dict.defKey || dict.id,
+  }))
+);
+const dataTypeOptions = computed(() =>
+  modelData.value.dataTypes.map((item) => ({
+    value: item.id,
+    label: item.defName ? `${item.defKey} · ${item.defName}` : item.defKey,
+  }))
+);
+const typeSupports = computed(() => modelData.value.typeSupports || []);
+const indexTable = computed(() => {
+  if (!modal.value || modal.value.type !== 'index-form') return null;
+  const db = store.project.data?.databases?.find((item) => item.id === modal.value.databaseId);
+  for (const group of db?.groups || []) {
+    for (const table of group.tables || []) {
+      if (table.key === modal.value.tableKey) return table;
+    }
+  }
+  return null;
+});
+const indexFieldOptions = computed(() =>
+  (indexTable.value?.fields || []).map((field) => ({
+    value: field.key,
+    label: field.name ? `${field.key} · ${field.name}` : field.key,
+  }))
+);
+const viewTables = computed(() => {
+  const db = store.project.data?.databases?.[0];
+  const tables = [];
+  for (const group of db?.groups || []) {
+    for (const table of group.tables || []) tables.push(table);
+  }
+  return tables;
+});
+const viewTableOptions = computed(() =>
+  viewTables.value.map((table) => ({
+    value: table.key,
+    label: table.name ? `${table.key} · ${table.name}` : table.key,
+  }))
+);
+function viewFieldOptions(tableKey) {
+  const table = viewTables.value.find((item) => item.key === tableKey);
+  return (table?.fields || []).map((field) => ({
+    value: field.key,
+    label: field.name ? `${field.key} · ${field.name}` : field.key,
+  }));
+}
+
+function addIndexField() {
+  const m = store.modal;
+  if (!m || m.type !== 'index-form') return;
+  m.fields.push({ key: '', order: 'A' });
+  m.error = '';
+}
+
+function removeIndexField(index) {
+  const m = store.modal;
+  if (!m || m.type !== 'index-form') return;
+  m.fields.splice(index, 1);
+  m.error = '';
+}
+
+function addDictItem() {
+  const m = store.modal;
+  if (!m || m.type !== 'dict-form') return;
+  m.items.push({
+    id: '',
+    defKey: '',
+    defName: '',
+    parentKey: '',
+    sort: '',
+    intro: '',
+    enabled: true,
+    attr1: '',
+    attr2: '',
+    attr3: '',
+  });
+  m.error = '';
+}
+
+function removeDictItem(index) {
+  const m = store.modal;
+  if (!m || m.type !== 'dict-form') return;
+  m.items.splice(index, 1);
+  m.error = '';
+}
+
+function addViewField() {
+  const m = store.modal;
+  if (!m || m.type !== 'view-form') return;
+  m.fields.push({ defKey: '', defName: '', comment: '', refEntity: '', refEntityField: '' });
+  m.error = '';
+}
+
+function removeViewField(index) {
+  const m = store.modal;
+  if (!m || m.type !== 'view-form') return;
+  m.fields.splice(index, 1);
+  m.error = '';
+}
+
+function handleViewFieldTableChange(index, tableKey) {
+  const m = store.modal;
+  if (!m || m.type !== 'view-form') return;
+  const row = m.fields[index];
+  if (!row) return;
+  row.refEntity = tableKey;
+  const options = viewFieldOptions(tableKey);
+  if (!options.some((option) => option.value === row.refEntityField)) {
+    row.refEntityField = options[0]?.value || '';
+  }
+  m.error = '';
+}
+
 function handleEngineChange(key) {
   const m = store.modal;
   if (!m || m.type !== 'database-info') return;
@@ -300,6 +434,34 @@ async function onDeleteTable() {
   });
 }
 
+async function onIndexForm() {
+  await submitIndexForm();
+}
+
+async function onDeleteIndex() {
+  await confirmDeleteIndex();
+}
+
+async function onDictForm() {
+  await submitDictForm();
+}
+
+async function onDomainForm() {
+  await submitDomainForm();
+}
+
+async function onDataTypeForm() {
+  await submitDataTypeForm();
+}
+
+async function onViewForm() {
+  await submitViewForm();
+}
+
+async function onDeleteAsset() {
+  await confirmDeleteAsset();
+}
+
 function submitActive() {
   if (!modal.value || modal.value.busy) return;
   switch (modal.value.type) {
@@ -319,6 +481,16 @@ function submitActive() {
       return onFieldForm();
     case 'relation-form':
       return onRelationForm();
+    case 'index-form':
+      return onIndexForm();
+    case 'dict-form':
+      return onDictForm();
+    case 'domain-form':
+      return onDomainForm();
+    case 'datatype-form':
+      return onDataTypeForm();
+    case 'view-form':
+      return onViewForm();
     default:
       return undefined;
   }
@@ -334,14 +506,21 @@ function submitActive() {
     :mask-closable="!modal?.busy"
     :keyboard="!modal?.busy"
     :width="
-      modal?.type === 'field-form' || modal?.type === 'relation-form'
-        ? 660
-        : modal?.type === 'database-info' ||
-            modal?.type === 'table-form' ||
+      modal?.type === 'index-form' ||
+      modal?.type === 'dict-form' ||
+      modal?.type === 'view-form'
+        ? 820
+        : modal?.type === 'field-form' ||
+            modal?.type === 'relation-form' ||
             modal?.type === 'table-edit' ||
-            modal?.type === 'project-form'
-          ? 580
-          : 460
+            modal?.type === 'datatype-form'
+          ? 660
+          : modal?.type === 'database-info' ||
+              modal?.type === 'table-form' ||
+              modal?.type === 'project-form' ||
+              modal?.type === 'domain-form'
+            ? 580
+            : 460
     "
     :destroy-on-close="true"
     centered
@@ -561,6 +740,51 @@ function submitActive() {
               :options="tableGroups.map((group) => ({ value: group.id, label: `${group.name}（${group.tableCount} 张表）` }))"
             />
           </a-form-item>
+          <a-form-item label="表注释">
+            <a-textarea
+              v-model:value="modal.comment"
+              :rows="2"
+              :maxlength="LIMITS.fieldComment"
+              placeholder="描述这张表的用途（可选）"
+              :disabled="modal.busy"
+              @input="clearError"
+            />
+          </a-form-item>
+          <a-form-item label="自定义属性">
+            <div class="props-editor">
+              <div v-for="(item, index) in modal.properties" :key="index" class="prop-row">
+                <a-input
+                  v-model:value="item.key"
+                  placeholder="属性名"
+                  :maxlength="LIMITS.fieldKey"
+                  :disabled="modal.busy"
+                  @input="clearError"
+                />
+                <a-input
+                  v-model:value="item.value"
+                  placeholder="属性值"
+                  :maxlength="LIMITS.fieldComment"
+                  :disabled="modal.busy"
+                  @input="clearError"
+                />
+                <a-button
+                  type="text"
+                  danger
+                  :disabled="modal.busy"
+                  @click="modal.properties.splice(index, 1)"
+                >
+                  <template #icon><DeleteOutlined /></template>
+                </a-button>
+              </div>
+              <a-button
+                size="small"
+                :disabled="modal.busy"
+                @click="modal.properties.push({ key: '', value: '' })"
+              >
+                + 添加属性
+              </a-button>
+            </div>
+          </a-form-item>
           <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
           <div class="dbmaner-modal-actions">
             <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
@@ -646,6 +870,30 @@ function submitActive() {
                 show-search
                 allow-clear
                 placeholder="请选择数据类型"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="数据域">
+              <a-select
+                v-model:value="modal.domainId"
+                :options="domainOptions"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                placeholder="不绑定数据域"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="数据字典">
+              <a-select
+                v-model:value="modal.dictId"
+                :options="dictOptions"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                placeholder="不绑定数据字典"
                 :disabled="modal.busy"
                 @change="clearError"
               />
@@ -877,6 +1125,291 @@ function submitActive() {
         </a-form>
       </template>
 
+      <!-- Add / edit index -->
+      <template v-else-if="modal.type === 'index-form'">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑索引' : '新增索引' }}</h2>
+        <p class="dbmaner-modal-desc">
+          索引属于项目级表结构，修改会同步影响项目下的所有数据库；原始 JSON 文件不会被修改。
+        </p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <div class="modal-form-grid">
+            <a-form-item label="索引名" required>
+              <a-input
+                v-model:value="modal.key"
+                autofocus
+                :maxlength="LIMITS.fieldKey"
+                placeholder="例如：IDX_ORDER_CREATED"
+                :disabled="modal.busy"
+                @input="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="显示名称（可选）">
+              <a-input
+                v-model:value="modal.caption"
+                :maxlength="LIMITS.tableName"
+                placeholder="索引说明名称"
+                :disabled="modal.busy"
+                @input="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="索引类型" class="span-2">
+              <a-checkbox v-model:checked="modal.unique" :disabled="modal.busy" @change="clearError">
+                唯一索引
+              </a-checkbox>
+            </a-form-item>
+            <a-form-item label="备注" class="span-2">
+              <a-input
+                v-model:value="modal.comment"
+                :maxlength="LIMITS.fieldComment"
+                placeholder="索引备注（可选）"
+                :disabled="modal.busy"
+                @input="clearError"
+              />
+            </a-form-item>
+          </div>
+          <div class="props-editor">
+            <div class="props-editor-title">索引字段（按顺序）</div>
+            <div v-for="(row, index) in modal.fields" :key="index" class="prop-row">
+              <a-select
+                v-model:value="row.key"
+                :options="indexFieldOptions"
+                show-search
+                option-filter-prop="label"
+                placeholder="选择字段"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+              <a-select
+                v-model:value="row.order"
+                style="width: 110px"
+                :options="[{ value: 'A', label: '升序' }, { value: 'D', label: '降序' }]"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+              <a-button type="text" danger :disabled="modal.busy" @click="removeIndexField(index)">
+                <template #icon><DeleteOutlined /></template>
+              </a-button>
+            </div>
+            <a-button size="small" :disabled="modal.busy" @click="addIndexField">+ 添加索引字段</a-button>
+          </div>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'edit' ? '保存' : '新增索引' }}
+            </a-button>
+          </div>
+        </a-form>
+      </template>
+
+      <!-- Add / edit dictionary -->
+      <template v-else-if="modal.type === 'dict-form'">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑数据字典' : '新增数据字典' }}</h2>
+        <p class="dbmaner-modal-desc">数据字典用于维护字段的枚举取值，字段可绑定字典；修改会保存到项目并在导出 JSON 时写回。</p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <div class="modal-form-grid">
+            <a-form-item label="字典代码" required>
+              <a-input v-model:value="modal.defKey" autofocus :maxlength="LIMITS.fieldKey" placeholder="例如：OrderStatus" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="字典名称">
+              <a-input v-model:value="modal.defName" :maxlength="LIMITS.fieldName" placeholder="例如：订单状态" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="说明" class="span-2">
+              <a-input v-model:value="modal.intro" :maxlength="LIMITS.fieldComment" placeholder="字典说明（可选）" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+          </div>
+          <div class="props-editor">
+            <div class="props-editor-title">字典条目</div>
+            <div v-for="(item, index) in modal.items" :key="index" class="dict-item-row">
+              <a-input v-model:value="item.defKey" placeholder="条目代码" :maxlength="LIMITS.fieldKey" :disabled="modal.busy" @input="clearError" />
+              <a-input v-model:value="item.defName" placeholder="条目名称" :maxlength="LIMITS.fieldName" :disabled="modal.busy" @input="clearError" />
+              <a-input v-model:value="item.parentKey" placeholder="父条目（可选）" :maxlength="LIMITS.fieldKey" :disabled="modal.busy" @input="clearError" />
+              <a-input v-model:value="item.sort" placeholder="排序" :maxlength="LIMITS.fieldLength" style="width: 80px" :disabled="modal.busy" @input="clearError" />
+              <a-checkbox v-model:checked="item.enabled" :disabled="modal.busy" @change="clearError">启用</a-checkbox>
+              <a-button type="text" danger :disabled="modal.busy" @click="removeDictItem(index)">
+                <template #icon><DeleteOutlined /></template>
+              </a-button>
+              <a-input v-model:value="item.intro" class="dict-item-intro" placeholder="条目描述（可选）" :maxlength="LIMITS.fieldComment" :disabled="modal.busy" @input="clearError" />
+            </div>
+            <a-button size="small" :disabled="modal.busy" @click="addDictItem">+ 添加条目</a-button>
+          </div>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'edit' ? '保存' : '创建字典' }}
+            </a-button>
+          </div>
+        </a-form>
+      </template>
+
+      <!-- Add / edit domain -->
+      <template v-else-if="modal.type === 'domain-form'">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑数据域' : '新增数据域' }}</h2>
+        <p class="dbmaner-modal-desc">数据域把同一业务含义的字段统一到某个基础类型，并按各数据库类型映射物理数据类型。</p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <div class="modal-form-grid">
+            <a-form-item label="数据域代码" required>
+              <a-input v-model:value="modal.defKey" autofocus :maxlength="LIMITS.fieldKey" placeholder="例如：DefaultString" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="显示名称" required>
+              <a-input v-model:value="modal.defName" :maxlength="LIMITS.fieldName" placeholder="例如：默认字串" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="基础数据类型" class="span-2">
+              <a-select
+                v-model:value="modal.applyFor"
+                :options="dataTypeOptions"
+                allow-clear
+                show-search
+                option-filter-prop="label"
+                placeholder="选择基础数据类型"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+            </a-form-item>
+            <a-form-item label="长度">
+              <a-input v-model:value="modal.len" :maxlength="LIMITS.fieldLength" placeholder="例如：255（可留空）" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="精度 / 小数位">
+              <a-input v-model:value="modal.scale" :maxlength="LIMITS.fieldLength" placeholder="可留空" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+          </div>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'edit' ? '保存' : '创建数据域' }}
+            </a-button>
+          </div>
+        </a-form>
+      </template>
+
+      <!-- Add / edit basic data type -->
+      <template v-else-if="modal.type === 'datatype-form'">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑基础数据类型' : '新增基础数据类型' }}</h2>
+        <p class="dbmaner-modal-desc">为基础数据类型配置各数据库方言下的物理类型（数据库列来自项目 profile.dataTypeSupports）。</p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <div class="modal-form-grid">
+            <a-form-item label="类型代码" required>
+              <a-input v-model:value="modal.defKey" autofocus :maxlength="LIMITS.fieldKey" placeholder="例如：string" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="显示名称">
+              <a-input v-model:value="modal.defName" :maxlength="LIMITS.fieldName" placeholder="例如：字串" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+          </div>
+          <div class="props-editor">
+            <div class="props-editor-title">数据库物理类型映射</div>
+            <div v-if="typeSupports.length">
+              <div v-for="support in typeSupports" :key="support.id" class="prop-row">
+                <span class="props-key" :title="support.id">{{ support.defKey }}</span>
+                <a-input
+                  v-model:value="modal.types[support.id]"
+                  :maxlength="LIMITS.fieldType"
+                  :placeholder="`${support.defKey} 下的物理类型`"
+                  :disabled="modal.busy"
+                  @input="clearError"
+                />
+              </div>
+            </div>
+            <span v-else class="dash">当前模型没有配置数据库类型（profile.dataTypeSupports）。</span>
+          </div>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'edit' ? '保存' : '创建类型' }}
+            </a-button>
+          </div>
+        </a-form>
+      </template>
+
+      <!-- Add / edit view -->
+      <template v-else-if="modal.type === 'view-form'">
+        <h2 class="dbmaner-modal-title">{{ modal.mode === 'edit' ? '编辑多表透视' : '新增多表透视' }}</h2>
+        <p class="dbmaner-modal-desc">多表透视通过从多张数据表挑选字段组合成逻辑视图；修改会保存到项目并在导出 JSON 时写回 views。</p>
+        <a-form layout="vertical" @submit.prevent="submitActive">
+          <div class="modal-form-grid">
+            <a-form-item label="多表透视代码" required>
+              <a-input v-model:value="modal.defKey" autofocus :maxlength="LIMITS.fieldKey" placeholder="例如：STUDENT_EXAM" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="显示名称">
+              <a-input v-model:value="modal.defName" :maxlength="LIMITS.fieldName" placeholder="例如：学生考试" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+            <a-form-item label="说明" class="span-2">
+              <a-input v-model:value="modal.comment" :maxlength="LIMITS.fieldComment" placeholder="说明（可选）" :disabled="modal.busy" @input="clearError" />
+            </a-form-item>
+          </div>
+          <div class="props-editor">
+            <div class="props-editor-title">视图字段</div>
+            <div v-for="(row, index) in modal.fields" :key="index" class="view-field-row">
+              <a-select
+                :value="row.refEntity"
+                :options="viewTableOptions"
+                show-search
+                option-filter-prop="label"
+                placeholder="来源表"
+                :disabled="modal.busy"
+                @change="(value) => handleViewFieldTableChange(index, value)"
+              />
+              <a-select
+                v-model:value="row.refEntityField"
+                :options="viewFieldOptions(row.refEntity)"
+                show-search
+                option-filter-prop="label"
+                placeholder="来源字段"
+                :disabled="modal.busy"
+                @change="clearError"
+              />
+              <a-input v-model:value="row.defKey" placeholder="视图字段代码" :maxlength="LIMITS.fieldKey" :disabled="modal.busy" @input="clearError" />
+              <a-input v-model:value="row.defName" placeholder="显示名称" :maxlength="LIMITS.fieldName" :disabled="modal.busy" @input="clearError" />
+              <a-button type="text" danger :disabled="modal.busy" @click="removeViewField(index)">
+                <template #icon><DeleteOutlined /></template>
+              </a-button>
+            </div>
+            <a-button size="small" :disabled="modal.busy" @click="addViewField">+ 添加视图字段</a-button>
+          </div>
+          <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+          <div class="dbmaner-modal-actions">
+            <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+            <a-button type="primary" :loading="modal.busy" @click="submitActive">
+              {{ modal.mode === 'edit' ? '保存' : '创建多表透视' }}
+            </a-button>
+          </div>
+        </a-form>
+      </template>
+
+      <!-- Delete index -->
+      <template v-else-if="modal.type === 'delete-index'">
+        <h2 class="dbmaner-modal-title">删除索引？</h2>
+        <p class="dbmaner-modal-desc">
+          确定要删除数据表「<strong>{{ modal.tableKey }}</strong>」的索引「<strong>{{ modal.indexKey }}</strong>」吗？该操作会同步影响项目下的所有数据库；原始 JSON 文件不会被修改。
+        </p>
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+        <div class="dbmaner-modal-actions">
+          <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+          <a-button danger :loading="modal.busy" @click="onDeleteIndex">
+            <template #icon><DeleteOutlined /></template>
+            删除索引
+          </a-button>
+        </div>
+      </template>
+
+      <!-- Delete project-level model asset -->
+      <template v-else-if="modal.type === 'delete-asset'">
+        <h2 class="dbmaner-modal-title">删除{{ modal.label }}？</h2>
+        <p class="dbmaner-modal-desc">
+          确定要删除{{ modal.label }}「<strong>{{ modal.assetName }}</strong>」吗？该操作会同步影响项目下的数据库展示；原始 JSON 文件不会被修改。
+        </p>
+        <a-alert v-if="modal.error" type="error" :message="modal.error" show-icon class="dbmaner-modal-alert" />
+        <div class="dbmaner-modal-actions">
+          <a-button :disabled="modal.busy" @click="closeModal">取消</a-button>
+          <a-button danger :loading="modal.busy" @click="onDeleteAsset">
+            <template #icon><DeleteOutlined /></template>
+            删除
+          </a-button>
+        </div>
+      </template>
+
       <!-- Delete table -->
       <template v-else-if="modal.type === 'delete-table'">
         <h2 class="dbmaner-modal-title">删除数据表？</h2>
@@ -902,4 +1435,12 @@ function submitActive() {
 .dbmaner-modal-alert { margin-bottom: 14px; }
 .dbmaner-modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 .field-constraints { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; min-height: 34px; }
+.props-editor { display: flex; flex-direction: column; gap: 8px; }
+.props-editor-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+.prop-row { display: flex; align-items: center; gap: 8px; }
+.prop-row > :first-child { flex: 0 0 150px; }
+.prop-row > .ant-input { flex: 1; }
+.dict-item-row { display: grid; grid-template-columns: 1fr 1fr 1fr 80px auto auto; gap: 6px; align-items: center; }
+.dict-item-intro { grid-column: 1 / -1; }
+.view-field-row { display: grid; grid-template-columns: 1fr 1fr 1fr 1fr auto; gap: 6px; align-items: center; }
 </style>

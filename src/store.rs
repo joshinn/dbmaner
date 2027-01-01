@@ -14,10 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    build_model, build_model_with_overrides, engine_definition, export_model_json,
-    sanitize_model_json, AddedFieldSpec, AddedGroupSpec, AddedTableSpec, DatabaseSpec, Field,
-    FieldOverrideSpec, GroupOverrideSpec, ModelData, ProjectSummary, RelationSpec, SchemaOverrides,
-    TableOverrideSpec,
+    build_model, build_model_with_state, engine_definition, export_model_json, sanitize_model_json,
+    AddedFieldSpec, AddedGroupSpec, AddedTableSpec, DataTypeMappingDef, DatabaseSpec, DictDef,
+    DictItemDef, DomainDef, Field, FieldOverrideSpec, GroupOverrideSpec, Index, IndexField,
+    IndexOverrideSpec, ModelData, ProjectDataOverrides, ProjectSummary, Property, RelationSpec,
+    SchemaOverrides, TableOverrideSpec, ViewDef, ViewFieldDef,
 };
 
 const INDEX_VERSION: u32 = 1;
@@ -87,6 +88,12 @@ pub struct FieldEdit {
     pub not_null: bool,
     pub auto_increment: bool,
     pub default_value: String,
+    /// Domain id/key binding; `None` leaves the binding unchanged, `Some("")`
+    /// clears it.
+    pub domain_key: Option<String>,
+    /// Dictionary id/key binding; `None` leaves the binding unchanged,
+    /// `Some("")` clears it.
+    pub dict_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -101,6 +108,81 @@ struct CleanField {
     not_null: bool,
     auto_increment: bool,
     default_value: String,
+    domain: Option<String>,
+    dict: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TableDetailsEdit {
+    pub key: String,
+    pub name: String,
+    pub group_id: String,
+    pub comment: Option<String>,
+    pub properties: Option<Vec<Property>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IndexEdit {
+    pub key: String,
+    pub caption: String,
+    pub unique: bool,
+    pub comment: String,
+    pub fields: Vec<IndexField>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DictItemEdit {
+    pub id: String,
+    pub def_key: String,
+    pub def_name: String,
+    pub parent_key: String,
+    pub sort: String,
+    pub intro: String,
+    pub enabled: bool,
+    pub attr1: String,
+    pub attr2: String,
+    pub attr3: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DictEdit {
+    pub def_key: String,
+    pub def_name: String,
+    pub intro: String,
+    pub items: Vec<DictItemEdit>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DomainEdit {
+    pub def_key: String,
+    pub def_name: String,
+    pub apply_for: String,
+    pub len: String,
+    pub scale: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DataTypeEdit {
+    pub def_key: String,
+    pub def_name: String,
+    pub types: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ViewFieldEdit {
+    pub def_key: String,
+    pub def_name: String,
+    pub comment: String,
+    pub ref_entity: String,
+    pub ref_entity_field: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ViewEdit {
+    pub def_key: String,
+    pub def_name: String,
+    pub comment: String,
+    pub fields: Vec<ViewFieldEdit>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +214,11 @@ pub enum TableEditError {
     FieldNotFound,
     RelationNotFound,
     GroupNotFound,
+    IndexNotFound,
+    DictNotFound,
+    DomainNotFound,
+    DataTypeNotFound,
+    ViewNotFound,
     Invalid(String),
     Storage(String),
 }
@@ -144,6 +231,11 @@ impl TableEditError {
             TableEditError::FieldNotFound => "字段不存在或已被移除。".to_string(),
             TableEditError::RelationNotFound => "关联关系不存在或已被移除。".to_string(),
             TableEditError::GroupNotFound => "分组不存在或已被移除。".to_string(),
+            TableEditError::IndexNotFound => "索引不存在或已被移除。".to_string(),
+            TableEditError::DictNotFound => "数据字典不存在或已被移除。".to_string(),
+            TableEditError::DomainNotFound => "数据域不存在或已被移除。".to_string(),
+            TableEditError::DataTypeNotFound => "数据类型不存在或已被移除。".to_string(),
+            TableEditError::ViewNotFound => "多表透视不存在或已被移除。".to_string(),
             TableEditError::Invalid(message) | TableEditError::Storage(message) => message.clone(),
         }
     }
@@ -232,6 +324,15 @@ struct IndexEntry {
     /// Persisted table additions / deletions.  `None` means "use raw tables".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     schema: Option<SchemaOverrides>,
+    /// Project-level model data overrides.  `None` means "derive from raw".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dicts: Option<Vec<DictDef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domains: Option<Vec<DomainDef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_types: Option<Vec<DataTypeMappingDef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    views: Option<Vec<ViewDef>>,
 }
 
 pub struct ProjectStore {
@@ -420,6 +521,7 @@ impl ProjectStore {
             &project.model.project.description,
             &specs,
             &overrides,
+            &project.model.project_data,
         )?;
         Ok(Some(json))
     }
@@ -983,6 +1085,8 @@ impl ProjectStore {
             comment: String::new(),
             group_id: effective_group_id,
             fields: Vec::new(),
+            indexes: Vec::new(),
+            properties: Vec::new(),
         });
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
@@ -1169,6 +1273,7 @@ impl ProjectStore {
 
     /// Edit a table's key, display name and group.  Works for both original
     /// tables (stored as an override) and custom tables.
+    #[allow(dead_code)]
     pub fn update_table(
         &self,
         project_id: &str,
@@ -1177,8 +1282,40 @@ impl ProjectStore {
         name: &str,
         group_id: &str,
     ) -> Result<ProjectView, TableEditError> {
-        let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
-        let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
+        self.update_table_details(
+            project_id,
+            table_key,
+            &TableDetailsEdit {
+                key: key.to_string(),
+                name: name.to_string(),
+                group_id: group_id.to_string(),
+                comment: None,
+                properties: None,
+            },
+        )
+    }
+
+    /// Edit a table's key, display name, group and optionally comment and
+    /// custom properties.
+    pub fn update_table_details(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        input: &TableDetailsEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean_key = normalize_table_key(&input.key).map_err(TableEditError::Invalid)?;
+        let clean_name = normalize_table_name(&input.name).map_err(TableEditError::Invalid)?;
+        let clean_comment = match &input.comment {
+            Some(raw) => Some(
+                normalize_limited_text(raw, "表注释", MAX_FIELD_COMMENT_CHARS)
+                    .map_err(TableEditError::Invalid)?,
+            ),
+            None => None,
+        };
+        let clean_properties = match &input.properties {
+            Some(list) => Some(normalize_properties(list).map_err(TableEditError::Invalid)?),
+            None => None,
+        };
         let requested_key = table_key.trim().to_string();
         let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
         let projects = self.read_projects();
@@ -1217,7 +1354,7 @@ impl ProjectStore {
             })
             .map(|(group_id, _, _)| group_id.clone())
             .unwrap_or_default();
-        let requested_group = group_id.trim();
+        let requested_group = input.group_id.trim();
         let effective_group_id = if groups.is_empty() {
             String::new()
         } else if requested_group.is_empty() {
@@ -1238,17 +1375,31 @@ impl ProjectStore {
             table.key = clean_key;
             table.name = clean_name;
             table.group_id = effective_group_id;
+            if let Some(comment) = clean_comment {
+                table.comment = comment;
+            }
+            if let Some(properties) = clean_properties {
+                table.properties = properties;
+            }
         } else if let Some(index) = find_table_override_index(&overrides, &target_key) {
             let spec = &mut overrides.table_overrides[index];
             spec.key = Some(clean_key);
             spec.name = Some(clean_name);
             spec.group_id = Some(effective_group_id);
+            if let Some(comment) = clean_comment {
+                spec.comment = Some(comment);
+            }
+            if let Some(properties) = clean_properties {
+                spec.properties = Some(properties);
+            }
         } else {
             overrides.table_overrides.push(TableOverrideSpec {
                 original_key: target_key.clone(),
                 key: Some(clean_key),
                 name: Some(clean_name),
                 group_id: Some(effective_group_id),
+                comment: clean_comment,
+                properties: clean_properties,
                 ..Default::default()
             });
         }
@@ -1276,7 +1427,7 @@ impl ProjectStore {
         table_key: &str,
         input: &FieldEdit,
     ) -> Result<ProjectView, TableEditError> {
-        let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
+        let mut clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
         let requested_table_key = table_key.trim().to_string();
         let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
         let projects = self.read_projects();
@@ -1284,6 +1435,7 @@ impl ProjectStore {
             return Err(TableEditError::ProjectNotFound);
         };
         let current = &projects[position];
+        validate_field_bindings(&current.model, &mut clean).map_err(TableEditError::Invalid)?;
         let Some(table_key) = resolve_table_key(&current.model, &requested_table_key) else {
             return Err(TableEditError::TableNotFound);
         };
@@ -1339,7 +1491,7 @@ impl ProjectStore {
         field_key: &str,
         input: &FieldEdit,
     ) -> Result<ProjectView, TableEditError> {
-        let clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
+        let mut clean = normalize_field_edit(input).map_err(TableEditError::Invalid)?;
         let requested_table_key = table_key.trim().to_string();
         let field_key = field_key.trim().to_string();
         let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
@@ -1348,6 +1500,7 @@ impl ProjectStore {
             return Err(TableEditError::ProjectNotFound);
         };
         let current = &projects[position];
+        validate_field_bindings(&current.model, &mut clean).map_err(TableEditError::Invalid)?;
         let Some(table_key) = resolve_table_key(&current.model, &requested_table_key) else {
             return Err(TableEditError::TableNotFound);
         };
@@ -1382,7 +1535,7 @@ impl ProjectStore {
             else {
                 return Err(TableEditError::FieldNotFound);
             };
-            clean.apply_to_added(field_spec);
+            clean.apply_to_added(field_spec, current_field);
         } else {
             let index = ensure_table_override_index(&mut overrides, &table_key);
             let spec = &mut overrides.table_overrides[index];
@@ -1391,7 +1544,7 @@ impl ProjectStore {
                 .iter_mut()
                 .find(|field| field.key == field_key)
             {
-                clean.apply_to_added(field_spec);
+                clean.apply_to_added(field_spec, current_field);
             } else {
                 let existing_index = spec
                     .field_overrides
@@ -1413,6 +1566,7 @@ impl ProjectStore {
             }
         }
         if renamed_field_key != field_key {
+            rename_field_in_indexes(&mut overrides, &table_key, &field_key, &renamed_field_key);
             for relation in &mut overrides.relation_overrides {
                 if table_keys_match(&relation.source_table, &table_key)
                     && relation.source_field.trim() == field_key
@@ -1511,6 +1665,7 @@ impl ProjectStore {
                 || (table_keys_match(&relation.target_table, &table_key)
                     && relation.target_field.trim() == field_key))
         });
+        remove_field_from_indexes(&mut overrides, &table_key, &field_key);
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
             .map_err(|err| TableEditError::Storage(err.message()))?;
@@ -1753,6 +1908,720 @@ impl ProjectStore {
         Ok(rebuilt)
     }
 
+    // -----------------------------------------------------------------------
+    // Index editing
+    // -----------------------------------------------------------------------
+
+    /// Add an index to a table (original or custom).
+    pub fn add_index(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        input: &IndexEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let table_key =
+            resolve_table_key(&current.model, table_key).ok_or(TableEditError::TableNotFound)?;
+        let table =
+            find_model_table(&current.model, &table_key).ok_or(TableEditError::TableNotFound)?;
+        let clean = normalize_index_edit(table, &table_key, None, input)
+            .map_err(TableEditError::Invalid)?;
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(table_spec) = overrides
+            .added_tables
+            .iter_mut()
+            .find(|item| table_keys_match(&item.key, &table_key))
+        {
+            table_spec.indexes.push(clean);
+        } else {
+            let index = ensure_table_override_index(&mut overrides, &table_key);
+            overrides.table_overrides[index].added_indexes.push(clean);
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    /// Edit an existing index (raw or custom).
+    pub fn update_index(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        index_key: &str,
+        input: &IndexEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let table_key =
+            resolve_table_key(&current.model, table_key).ok_or(TableEditError::TableNotFound)?;
+        let table =
+            find_model_table(&current.model, &table_key).ok_or(TableEditError::TableNotFound)?;
+        let current_index = table
+            .indexes
+            .iter()
+            .find(|item| item.key.trim() == index_key.trim())
+            .or_else(|| {
+                table
+                    .indexes
+                    .iter()
+                    .find(|item| item.key.trim().eq_ignore_ascii_case(index_key.trim()))
+            })
+            .ok_or(TableEditError::IndexNotFound)?;
+        let current_key = current_index.key.clone();
+        let clean = normalize_index_edit(table, &table_key, Some(&current_key), input)
+            .map_err(TableEditError::Invalid)?;
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(table_spec) = overrides
+            .added_tables
+            .iter_mut()
+            .find(|item| table_keys_match(&item.key, &table_key))
+        {
+            let Some(target) = table_spec
+                .indexes
+                .iter_mut()
+                .find(|item| item.key.trim() == current_key)
+            else {
+                return Err(TableEditError::IndexNotFound);
+            };
+            *target = clean;
+            table_spec
+                .indexes
+                .retain(|item| !item.key.trim().is_empty());
+        } else {
+            let index = ensure_table_override_index(&mut overrides, &table_key);
+            let spec = &mut overrides.table_overrides[index];
+            if let Some(target) = spec
+                .added_indexes
+                .iter_mut()
+                .find(|item| item.key.trim() == current_key)
+            {
+                *target = clean;
+            } else if let Some(target) = spec.index_overrides.iter_mut().find(|item| {
+                item.key.trim() == current_key || item.key.trim().eq_ignore_ascii_case(&current_key)
+            }) {
+                target.key = clean.key.clone();
+                target.caption = clean.caption.clone();
+                target.unique = clean.unique;
+                target.comment = clean.comment.clone();
+                target.fields = clean.fields.clone();
+            } else {
+                spec.index_overrides.push(IndexOverrideSpec {
+                    original_key: current_key,
+                    key: clean.key.clone(),
+                    caption: clean.caption.clone(),
+                    unique: clean.unique,
+                    comment: clean.comment.clone(),
+                    fields: clean.fields.clone(),
+                });
+            }
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    /// Delete an index from a table (raw or custom).
+    pub fn remove_index(
+        &self,
+        project_id: &str,
+        table_key: &str,
+        index_key: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let table_key =
+            resolve_table_key(&current.model, table_key).ok_or(TableEditError::TableNotFound)?;
+        let table =
+            find_model_table(&current.model, &table_key).ok_or(TableEditError::TableNotFound)?;
+        let current_key = table
+            .indexes
+            .iter()
+            .find(|item| item.key.trim() == index_key.trim())
+            .or_else(|| {
+                table
+                    .indexes
+                    .iter()
+                    .find(|item| item.key.trim().eq_ignore_ascii_case(index_key.trim()))
+            })
+            .map(|item| item.key.clone())
+            .ok_or(TableEditError::IndexNotFound)?;
+        let mut overrides = current.model.schema_overrides.clone();
+        if let Some(table_spec) = overrides
+            .added_tables
+            .iter_mut()
+            .find(|item| table_keys_match(&item.key, &table_key))
+        {
+            table_spec
+                .indexes
+                .retain(|item| item.key.trim() != current_key);
+        } else {
+            let index = ensure_table_override_index(&mut overrides, &table_key);
+            let spec = &mut overrides.table_overrides[index];
+            if let Some(pos) = spec
+                .added_indexes
+                .iter()
+                .position(|item| item.key.trim() == current_key)
+            {
+                spec.added_indexes.remove(pos);
+            } else if let Some(pos) = spec.index_overrides.iter().position(|item| {
+                item.key.trim() == current_key || item.key.trim().eq_ignore_ascii_case(&current_key)
+            }) {
+                let removed = spec.index_overrides.remove(pos);
+                let original = if removed.original_key.trim().is_empty() {
+                    current_key.clone()
+                } else {
+                    removed.original_key.trim().to_string()
+                };
+                if !spec
+                    .deleted_indexes
+                    .iter()
+                    .any(|key| key.trim() == original)
+                {
+                    spec.deleted_indexes.push(original);
+                }
+            } else if !spec
+                .deleted_indexes
+                .iter()
+                .any(|key| key.trim() == current_key)
+            {
+                spec.deleted_indexes.push(current_key);
+            }
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    // -----------------------------------------------------------------------
+    // Project-level model data: dictionaries, domains, data types, views
+    // -----------------------------------------------------------------------
+
+    fn rebuild_with_data(
+        &self,
+        current: &ProjectView,
+        data: ProjectDataOverrides,
+    ) -> Result<ProjectView, TableEditError> {
+        let specs = current.model.database_specs();
+        let schema = current.model.schema_overrides.clone();
+        rebuild_project_with_data(current, &specs, &schema, &data)
+            .map_err(|err| TableEditError::Storage(err.message()))
+    }
+
+    pub fn add_dict(
+        &self,
+        project_id: &str,
+        input: &DictEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean = normalize_dict_edit(input, None).map_err(TableEditError::Invalid)?;
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        if current.model.dictionaries.iter().any(|dict| {
+            dict.def_key
+                .trim()
+                .eq_ignore_ascii_case(clean.def_key.trim())
+        }) {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名字典代码「{}」。",
+                clean.def_key
+            )));
+        }
+        let mut list = current.model.dictionaries.clone();
+        let now_ms = unix_ms();
+        let used_ids: HashSet<String> = list.iter().map(|d| d.id.trim().to_string()).collect();
+        let id = loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("dbManer-dict-{now_ms:x}-{counter:x}");
+            if !used_ids.contains(&candidate) {
+                break candidate;
+            }
+        };
+        let mut dict = clean;
+        dict.id = id;
+        assign_dict_item_ids(&mut dict.items, &self.id_counter, now_ms);
+        list.push(dict);
+        let mut data = current.model.project_data.clone();
+        data.dicts = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn update_dict(
+        &self,
+        project_id: &str,
+        dict_id: &str,
+        input: &DictEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .dictionaries
+            .iter()
+            .find(|dict| dict.id.trim() == dict_id.trim() || dict.def_key.trim() == dict_id.trim())
+            .cloned()
+            .ok_or(TableEditError::DictNotFound)?;
+        let mut clean =
+            normalize_dict_edit(input, Some(&existing)).map_err(TableEditError::Invalid)?;
+        if current.model.dictionaries.iter().any(|dict| {
+            dict.id.trim() != existing.id.trim()
+                && dict
+                    .def_key
+                    .trim()
+                    .eq_ignore_ascii_case(clean.def_key.trim())
+        }) {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名字典代码「{}」。",
+                clean.def_key
+            )));
+        }
+        let now_ms = unix_ms();
+        clean.id = existing.id.clone();
+        assign_dict_item_ids(&mut clean.items, &self.id_counter, now_ms);
+        let mut list = current.model.dictionaries.clone();
+        if let Some(slot) = list
+            .iter_mut()
+            .find(|dict| dict.id.trim() == existing.id.trim())
+        {
+            *slot = clean;
+        }
+        let mut data = current.model.project_data.clone();
+        data.dicts = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn remove_dict(
+        &self,
+        project_id: &str,
+        dict_id: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .dictionaries
+            .iter()
+            .find(|dict| dict.id.trim() == dict_id.trim())
+            .cloned()
+            .ok_or(TableEditError::DictNotFound)?;
+        let mut list = current.model.dictionaries.clone();
+        list.retain(|dict| dict.id.trim() != existing.id.trim());
+        let mut data = current.model.project_data.clone();
+        data.dicts = Some(list);
+        let mut overrides = current.model.schema_overrides.clone();
+        for table in overrides.added_tables.iter_mut() {
+            for field in table.fields.iter_mut() {
+                if field.dict.trim() == existing.id.trim()
+                    || field
+                        .dict
+                        .trim()
+                        .eq_ignore_ascii_case(existing.def_key.trim())
+                {
+                    field.dict.clear();
+                }
+            }
+        }
+        for spec in overrides.table_overrides.iter_mut() {
+            for field in spec.added_fields.iter_mut() {
+                if field.dict.trim() == existing.id.trim()
+                    || field
+                        .dict
+                        .trim()
+                        .eq_ignore_ascii_case(existing.def_key.trim())
+                {
+                    field.dict.clear();
+                }
+            }
+            for field in spec.field_overrides.iter_mut() {
+                if field.dict.as_deref().is_some_and(|value| {
+                    value.trim() == existing.id.trim()
+                        || value.trim().eq_ignore_ascii_case(existing.def_key.trim())
+                }) {
+                    field.dict = Some(String::new());
+                }
+            }
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_data(current, &specs, &overrides, &data)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn add_domain(
+        &self,
+        project_id: &str,
+        input: &DomainEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let mut clean =
+            normalize_domain_edit(&current.model, input, None).map_err(TableEditError::Invalid)?;
+        let now_ms = unix_ms();
+        let used_ids: HashSet<String> = current
+            .model
+            .domains
+            .iter()
+            .map(|d| d.id.trim().to_string())
+            .collect();
+        let id = loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("dbManer-domain-{now_ms:x}-{counter:x}");
+            if !used_ids.contains(&candidate) {
+                break candidate;
+            }
+        };
+        clean.id = id;
+        let mut list = current.model.domains.clone();
+        list.push(clean);
+        let mut data = current.model.project_data.clone();
+        data.domains = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn update_domain(
+        &self,
+        project_id: &str,
+        domain_id: &str,
+        input: &DomainEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .domains
+            .iter()
+            .find(|domain| {
+                domain.id.trim() == domain_id.trim()
+                    || domain.def_key.trim().eq_ignore_ascii_case(domain_id.trim())
+            })
+            .cloned()
+            .ok_or(TableEditError::DomainNotFound)?;
+        let mut clean = normalize_domain_edit(&current.model, input, Some(&existing))
+            .map_err(TableEditError::Invalid)?;
+        clean.id = existing.id.clone();
+        let mut list = current.model.domains.clone();
+        if let Some(slot) = list
+            .iter_mut()
+            .find(|domain| domain.id.trim() == existing.id.trim())
+        {
+            *slot = clean;
+        }
+        let mut data = current.model.project_data.clone();
+        data.domains = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn remove_domain(
+        &self,
+        project_id: &str,
+        domain_id: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .domains
+            .iter()
+            .find(|domain| domain.id.trim() == domain_id.trim())
+            .cloned()
+            .ok_or(TableEditError::DomainNotFound)?;
+        let mut list = current.model.domains.clone();
+        list.retain(|domain| domain.id.trim() != existing.id.trim());
+        let mut data = current.model.project_data.clone();
+        data.domains = Some(list);
+        let mut overrides = current.model.schema_overrides.clone();
+        for table in overrides.added_tables.iter_mut() {
+            for field in table.fields.iter_mut() {
+                if field.domain.trim() == existing.id.trim() {
+                    field.domain.clear();
+                }
+            }
+        }
+        for spec in overrides.table_overrides.iter_mut() {
+            for field in spec.added_fields.iter_mut() {
+                if field.domain.trim() == existing.id.trim() {
+                    field.domain.clear();
+                }
+            }
+            for field in spec.field_overrides.iter_mut() {
+                if field
+                    .domain
+                    .as_deref()
+                    .is_some_and(|value| value.trim() == existing.id.trim())
+                {
+                    field.domain = Some(String::new());
+                }
+            }
+        }
+        let specs = current.model.database_specs();
+        let rebuilt = rebuild_project_with_data(current, &specs, &overrides, &data)
+            .map_err(|err| TableEditError::Storage(err.message()))?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn add_data_type(
+        &self,
+        project_id: &str,
+        input: &DataTypeEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let mut clean = normalize_data_type_edit(&current.model, input, None)
+            .map_err(TableEditError::Invalid)?;
+        let now_ms = unix_ms();
+        let used_ids: HashSet<String> = current
+            .model
+            .data_types
+            .iter()
+            .map(|d| d.id.trim().to_string())
+            .collect();
+        let id = loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("dbManer-datatype-{now_ms:x}-{counter:x}");
+            if !used_ids.contains(&candidate) {
+                break candidate;
+            }
+        };
+        clean.id = id;
+        let mut list = current.model.data_types.clone();
+        list.push(clean);
+        let mut data = current.model.project_data.clone();
+        data.data_types = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn update_data_type(
+        &self,
+        project_id: &str,
+        type_id: &str,
+        input: &DataTypeEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .data_types
+            .iter()
+            .find(|item| {
+                item.id.trim() == type_id.trim()
+                    || item.def_key.trim().eq_ignore_ascii_case(type_id.trim())
+            })
+            .cloned()
+            .ok_or(TableEditError::DataTypeNotFound)?;
+        let mut clean = normalize_data_type_edit(&current.model, input, Some(&existing))
+            .map_err(TableEditError::Invalid)?;
+        clean.id = existing.id.clone();
+        let mut list = current.model.data_types.clone();
+        if let Some(slot) = list
+            .iter_mut()
+            .find(|item| item.id.trim() == existing.id.trim())
+        {
+            *slot = clean;
+        }
+        let mut data = current.model.project_data.clone();
+        data.data_types = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn remove_data_type(
+        &self,
+        project_id: &str,
+        type_id: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .data_types
+            .iter()
+            .find(|item| item.id.trim() == type_id.trim())
+            .cloned()
+            .ok_or(TableEditError::DataTypeNotFound)?;
+        let mut list = current.model.data_types.clone();
+        list.retain(|item| item.id.trim() != existing.id.trim());
+        let mut data = current.model.project_data.clone();
+        data.data_types = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn add_view(
+        &self,
+        project_id: &str,
+        input: &ViewEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let mut clean = normalize_view_edit(&current.model, input, None, &self.id_counter)
+            .map_err(TableEditError::Invalid)?;
+        if current.model.views.iter().any(|view| {
+            view.def_key
+                .trim()
+                .eq_ignore_ascii_case(clean.def_key.trim())
+        }) {
+            return Err(TableEditError::Invalid(format!(
+                "已存在同名的多表透视代码「{}」。",
+                clean.def_key
+            )));
+        }
+        let now_ms = unix_ms();
+        let used_ids: HashSet<String> = current.model.views.iter().map(|v| v.id.clone()).collect();
+        let id = loop {
+            let counter = self.id_counter.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!("dbManer-view-{now_ms:x}-{counter:x}");
+            if !used_ids.contains(&candidate) {
+                break candidate;
+            }
+        };
+        clean.id = id;
+        assign_view_field_ids(&mut clean.fields, &self.id_counter, now_ms);
+        let mut list = current.model.views.clone();
+        list.push(clean);
+        let mut data = current.model.project_data.clone();
+        data.views = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn update_view(
+        &self,
+        project_id: &str,
+        view_id: &str,
+        input: &ViewEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .views
+            .iter()
+            .find(|view| view.id.trim() == view_id.trim() || view.def_key.trim() == view_id.trim())
+            .cloned()
+            .ok_or(TableEditError::ViewNotFound)?;
+        let mut clean =
+            normalize_view_edit(&current.model, input, Some(&existing), &self.id_counter)
+                .map_err(TableEditError::Invalid)?;
+        clean.id = existing.id.clone();
+        let now_ms = unix_ms();
+        assign_view_field_ids(&mut clean.fields, &self.id_counter, now_ms);
+        let mut list = current.model.views.clone();
+        if let Some(slot) = list
+            .iter_mut()
+            .find(|view| view.id.trim() == existing.id.trim())
+        {
+            *slot = clean;
+        }
+        let mut data = current.model.project_data.clone();
+        data.views = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
+    pub fn remove_view(
+        &self,
+        project_id: &str,
+        view_id: &str,
+    ) -> Result<ProjectView, TableEditError> {
+        let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
+        let projects = self.read_projects();
+        let Some(position) = projects.iter().position(|project| project.id == project_id) else {
+            return Err(TableEditError::ProjectNotFound);
+        };
+        let current = &projects[position];
+        let existing = current
+            .model
+            .views
+            .iter()
+            .find(|view| view.id.trim() == view_id.trim())
+            .cloned()
+            .ok_or(TableEditError::ViewNotFound)?;
+        let mut list = current.model.views.clone();
+        list.retain(|view| view.id.trim() != existing.id.trim());
+        let mut data = current.model.project_data.clone();
+        data.views = Some(list);
+        let rebuilt = self.rebuild_with_data(current, data)?;
+        drop(projects);
+        self.commit_table_change(rebuilt)
+    }
+
     /// Remove a project's state shard and stored model file.
     /// Returns `Ok(false)` when the id does not exist.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
@@ -1803,10 +2672,15 @@ impl CleanField {
             not_null: self.not_null,
             auto_increment: self.auto_increment,
             default_value: self.default_value,
+            domain: self.domain.unwrap_or_default(),
+            dict: self.dict.unwrap_or_default(),
         }
     }
 
-    fn apply_to_added(&self, spec: &mut AddedFieldSpec) {
+    /// Apply the edit to a custom added field.  Changing the domain binding
+    /// clears explicit type overrides so the domain's per-engine mapping takes
+    /// effect; clearing the domain pins the currently displayed type.
+    fn apply_to_added(&self, spec: &mut AddedFieldSpec, current: &Field) {
         spec.key = self.key.clone();
         spec.name = self.name.clone();
         spec.comment = self.comment.clone();
@@ -1817,6 +2691,25 @@ impl CleanField {
         spec.not_null = self.not_null;
         spec.auto_increment = self.auto_increment;
         spec.default_value = self.default_value.clone();
+        if let Some(domain) = &self.domain {
+            if domain.trim() != current.domain_id.trim() {
+                spec.domain = domain.clone();
+                if domain.trim().is_empty() {
+                    spec.data_type = current.base_type.clone();
+                    spec.length = current.length.clone();
+                    spec.scale = current.scale.clone();
+                } else {
+                    spec.data_type.clear();
+                    spec.length.clear();
+                    spec.scale.clear();
+                }
+            }
+        }
+        if let Some(dict) = &self.dict {
+            if dict.trim() != current.dict_id.trim() {
+                spec.dict = dict.clone();
+            }
+        }
     }
 
     fn into_override(
@@ -1825,21 +2718,74 @@ impl CleanField {
         existing: Option<&FieldOverrideSpec>,
         current: &Field,
     ) -> FieldOverrideSpec {
-        let data_type = if self.data_type != current.base_type {
-            Some(self.data_type)
+        let domain_changed = self
+            .domain
+            .as_ref()
+            .is_some_and(|domain| domain.trim() != current.domain_id.trim());
+        let dict_changed = self
+            .dict
+            .as_ref()
+            .is_some_and(|dict| dict.trim() != current.dict_id.trim());
+        let clearing_domain = domain_changed
+            && self
+                .domain
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty();
+
+        let (data_type, length, scale) = if domain_changed {
+            if clearing_domain {
+                (
+                    if current.base_type.is_empty() {
+                        None
+                    } else {
+                        Some(current.base_type.clone())
+                    },
+                    if current.length.is_empty() {
+                        None
+                    } else {
+                        Some(current.length.clone())
+                    },
+                    if current.scale.is_empty() {
+                        None
+                    } else {
+                        Some(current.scale.clone())
+                    },
+                )
+            } else {
+                (None, None, None)
+            }
         } else {
-            existing.and_then(|field| field.data_type.clone())
+            let data_type = if self.data_type != current.base_type {
+                Some(self.data_type)
+            } else {
+                existing.and_then(|field| field.data_type.clone())
+            };
+            let length = if self.length != current.length {
+                Some(self.length)
+            } else {
+                existing.and_then(|field| field.length.clone())
+            };
+            let scale = if self.scale != current.scale {
+                Some(self.scale)
+            } else {
+                existing.and_then(|field| field.scale.clone())
+            };
+            (data_type, length, scale)
         };
-        let length = if self.length != current.length {
-            Some(self.length)
-        } else {
-            existing.and_then(|field| field.length.clone())
+
+        let domain = match &self.domain {
+            Some(domain) if domain_changed => Some(domain.clone()),
+            Some(_) => existing.and_then(|field| field.domain.clone()),
+            None => existing.and_then(|field| field.domain.clone()),
         };
-        let scale = if self.scale != current.scale {
-            Some(self.scale)
-        } else {
-            existing.and_then(|field| field.scale.clone())
+        let dict = match &self.dict {
+            Some(dict) if dict_changed => Some(dict.clone()),
+            Some(_) => existing.and_then(|field| field.dict.clone()),
+            None => existing.and_then(|field| field.dict.clone()),
         };
+
         FieldOverrideSpec {
             original_key,
             key: self.key,
@@ -1852,6 +2798,8 @@ impl CleanField {
             not_null: self.not_null,
             auto_increment: self.auto_increment,
             default_value: self.default_value,
+            domain,
+            dict,
         }
     }
 }
@@ -1990,6 +2938,16 @@ fn normalize_field_edit(input: &FieldEdit) -> Result<CleanField, String> {
             "默认值",
             MAX_FIELD_DEFAULT_CHARS,
         )?,
+        domain: input
+            .domain_key
+            .as_ref()
+            .map(|value| normalize_limited_text(value, "数据域", MAX_FIELD_KEY_CHARS))
+            .transpose()?,
+        dict: input
+            .dict_key
+            .as_ref()
+            .map(|value| normalize_limited_text(value, "数据字典", MAX_FIELD_KEY_CHARS))
+            .transpose()?,
     })
 }
 
@@ -2052,6 +3010,431 @@ fn normalize_relation_edit(
     })
 }
 
+fn validate_field_bindings(model: &ModelData, clean: &mut CleanField) -> Result<(), String> {
+    if let Some(domain) = clean.domain.clone() {
+        let trimmed = domain.trim();
+        if trimmed.is_empty() {
+            clean.domain = Some(String::new());
+        } else if let Some(found) = model.domains.iter().find(|item| {
+            item.id.trim() == trimmed || item.def_key.trim().eq_ignore_ascii_case(trimmed)
+        }) {
+            clean.domain = Some(found.id.trim().to_string());
+        } else {
+            return Err(format!("数据域「{trimmed}」不存在。"));
+        }
+    }
+    if let Some(dict) = clean.dict.clone() {
+        let trimmed = dict.trim();
+        if trimmed.is_empty() {
+            clean.dict = Some(String::new());
+        } else if let Some(found) = model.dictionaries.iter().find(|item| {
+            item.id.trim() == trimmed || item.def_key.trim().eq_ignore_ascii_case(trimmed)
+        }) {
+            clean.dict = Some(found.id.trim().to_string());
+        } else {
+            return Err(format!("数据字典「{trimmed}」不存在。"));
+        }
+    }
+    Ok(())
+}
+
+fn rename_index_fields(indexes: &mut [Index], old_key: &str, new_key: &str) {
+    for index in indexes.iter_mut() {
+        for field in index.fields.iter_mut() {
+            if field.key.trim() == old_key {
+                field.key = new_key.to_string();
+            }
+        }
+    }
+}
+
+fn remove_field_from_indexes(overrides: &mut SchemaOverrides, table_key: &str, field_key: &str) {
+    for table in overrides.added_tables.iter_mut() {
+        if table_keys_match(&table.key, table_key) {
+            for index in table.indexes.iter_mut() {
+                index.fields.retain(|field| field.key.trim() != field_key);
+            }
+        }
+    }
+    for spec in overrides.table_overrides.iter_mut() {
+        if table_keys_match(&override_table_key(spec), table_key) {
+            for index in spec.added_indexes.iter_mut() {
+                index.fields.retain(|field| field.key.trim() != field_key);
+            }
+            for index in spec.index_overrides.iter_mut() {
+                index.fields.retain(|field| field.key.trim() != field_key);
+            }
+        }
+    }
+}
+
+fn rename_field_in_indexes(
+    overrides: &mut SchemaOverrides,
+    table_key: &str,
+    old_key: &str,
+    new_key: &str,
+) {
+    for table in overrides.added_tables.iter_mut() {
+        if table_keys_match(&table.key, table_key) {
+            rename_index_fields(&mut table.indexes, old_key, new_key);
+        }
+    }
+    for spec in overrides.table_overrides.iter_mut() {
+        if table_keys_match(&override_table_key(spec), table_key) {
+            rename_index_fields(&mut spec.added_indexes, old_key, new_key);
+            for index in spec.index_overrides.iter_mut() {
+                for field in index.fields.iter_mut() {
+                    if field.key.trim() == old_key {
+                        field.key = new_key.to_string();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn normalize_properties(list: &[Property]) -> Result<Vec<Property>, String> {
+    let mut out = Vec::with_capacity(list.len());
+    let mut seen = HashSet::new();
+    for item in list {
+        let key = item.key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        if key.chars().count() > MAX_FIELD_KEY_CHARS {
+            return Err(format!("属性名不能超过 {MAX_FIELD_KEY_CHARS} 个字符。"));
+        }
+        if !seen.insert(key.to_lowercase()) {
+            return Err(format!("属性名「{key}」重复。"));
+        }
+        let value = normalize_limited_text(&item.value, "属性值", MAX_FIELD_COMMENT_CHARS)?;
+        out.push(Property {
+            key: key.to_string(),
+            value,
+        });
+    }
+    Ok(out)
+}
+
+fn normalize_index_edit(
+    table: &crate::model::Table,
+    table_key: &str,
+    original_key: Option<&str>,
+    input: &IndexEdit,
+) -> Result<Index, String> {
+    let key = input.key.trim();
+    if key.is_empty() {
+        return Err("索引名不能为空。".to_string());
+    }
+    if key.chars().count() > MAX_FIELD_KEY_CHARS {
+        return Err(format!("索引名不能超过 {MAX_FIELD_KEY_CHARS} 个字符。"));
+    }
+    if !key
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '$')
+    {
+        return Err("索引名只能包含字母、数字、下划线、连字符或 $。".to_string());
+    }
+    if table.indexes.iter().any(|item| {
+        Some(item.key.trim()) != original_key && item.key.trim().eq_ignore_ascii_case(key)
+    }) {
+        return Err(format!("数据表「{table_key}」已存在同名索引「{key}」。"));
+    }
+    let caption = normalize_limited_text(&input.caption, "索引显示名称", MAX_TABLE_NAME_CHARS)?;
+    let comment = normalize_limited_text(&input.comment, "索引备注", MAX_FIELD_COMMENT_CHARS)?;
+    let mut fields = Vec::new();
+    let mut seen = HashSet::new();
+    for field in &input.fields {
+        let field_key = field.key.trim();
+        if field_key.is_empty() {
+            continue;
+        }
+        if !table.fields.iter().any(|item| item.key == field_key) {
+            return Err(format!(
+                "索引字段「{field_key}」在数据表「{table_key}」中不存在。"
+            ));
+        }
+        if !seen.insert(field_key.to_lowercase()) {
+            return Err(format!("索引字段「{field_key}」重复。"));
+        }
+        fields.push(IndexField {
+            key: field_key.to_string(),
+            order: if field.order.trim().eq_ignore_ascii_case("D") {
+                "D".to_string()
+            } else {
+                "A".to_string()
+            },
+        });
+    }
+    if fields.is_empty() {
+        return Err("索引至少需要包含一个字段。".to_string());
+    }
+    Ok(Index {
+        key: key.to_string(),
+        caption,
+        unique: input.unique,
+        comment,
+        fields,
+    })
+}
+
+fn normalize_dict_edit(input: &DictEdit, existing: Option<&DictDef>) -> Result<DictDef, String> {
+    let def_key = normalize_limited_text(&input.def_key, "字典代码", MAX_FIELD_KEY_CHARS)?;
+    if def_key.is_empty() {
+        return Err("字典代码不能为空。".to_string());
+    }
+    let def_name = normalize_limited_text(&input.def_name, "字典名称", MAX_FIELD_NAME_CHARS)?;
+    let intro = normalize_limited_text(&input.intro, "字典说明", MAX_FIELD_COMMENT_CHARS)?;
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for item in &input.items {
+        let item_key = item.def_key.trim();
+        if item_key.is_empty() {
+            return Err("字典条目代码不能为空。".to_string());
+        }
+        if item_key.chars().count() > MAX_FIELD_KEY_CHARS {
+            return Err(format!(
+                "字典条目代码不能超过 {MAX_FIELD_KEY_CHARS} 个字符。"
+            ));
+        }
+        if !seen.insert(item_key.to_lowercase()) {
+            return Err(format!("字典条目代码「{item_key}」重复。"));
+        }
+        let item_name =
+            normalize_limited_text(&item.def_name, "条目显示名称", MAX_FIELD_NAME_CHARS)?;
+        let parent_key =
+            normalize_limited_text(&item.parent_key, "父条目代码", MAX_FIELD_KEY_CHARS)?;
+        let sort = normalize_limited_text(&item.sort, "排序码", MAX_FIELD_LENGTH_CHARS)?;
+        let intro = normalize_limited_text(&item.intro, "条目描述", MAX_FIELD_COMMENT_CHARS)?;
+        let attr1 = normalize_limited_text(&item.attr1, "拓展属性值1", MAX_FIELD_COMMENT_CHARS)?;
+        let attr2 = normalize_limited_text(&item.attr2, "拓展属性值2", MAX_FIELD_COMMENT_CHARS)?;
+        let attr3 = normalize_limited_text(&item.attr3, "拓展属性值3", MAX_FIELD_COMMENT_CHARS)?;
+        let id = existing
+            .and_then(|dict| dict.items.iter().find(|old| old.def_key.trim() == item_key))
+            .map(|old| old.id.clone())
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| item.id.trim().to_string());
+        items.push(DictItemDef {
+            id,
+            def_key: item_key.to_string(),
+            def_name: item_name,
+            parent_key,
+            sort,
+            intro,
+            enabled: item.enabled,
+            attr1,
+            attr2,
+            attr3,
+        });
+    }
+    Ok(DictDef {
+        id: existing.map(|dict| dict.id.clone()).unwrap_or_default(),
+        def_key,
+        def_name,
+        intro,
+        items,
+    })
+}
+
+fn assign_dict_item_ids(items: &mut [DictItemDef], id_counter: &AtomicU64, now_ms: u64) {
+    let mut used: HashSet<String> = items
+        .iter()
+        .map(|item| item.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    for item in items.iter_mut() {
+        if item.id.trim().is_empty() {
+            loop {
+                let counter = id_counter.fetch_add(1, Ordering::Relaxed);
+                let candidate = format!("dbManer-dict-item-{now_ms:x}-{counter:x}");
+                if !used.contains(&candidate) {
+                    used.insert(candidate.clone());
+                    item.id = candidate;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn normalize_domain_edit(
+    model: &ModelData,
+    input: &DomainEdit,
+    existing: Option<&DomainDef>,
+) -> Result<DomainDef, String> {
+    let def_key = normalize_limited_text(&input.def_key, "数据域代码", MAX_FIELD_KEY_CHARS)?;
+    if def_key.is_empty() {
+        return Err("数据域代码不能为空。".to_string());
+    }
+    if model.domains.iter().any(|domain| {
+        existing.map(|item| item.id.as_str()) != Some(domain.id.as_str())
+            && domain.def_key.trim().eq_ignore_ascii_case(def_key.trim())
+    }) {
+        return Err(format!("已存在同名的数据域代码「{def_key}」。"));
+    }
+    let def_name = normalize_limited_text(&input.def_name, "数据域名称", MAX_FIELD_NAME_CHARS)?;
+    if def_name.is_empty() {
+        return Err("数据域名称不能为空。".to_string());
+    }
+    let apply_for = input.apply_for.trim().to_string();
+    if !apply_for.is_empty()
+        && !model.data_types.iter().any(|item| {
+            item.id.trim() == apply_for || item.def_key.trim().eq_ignore_ascii_case(&apply_for)
+        })
+    {
+        return Err(format!("数据类型「{apply_for}」不存在。"));
+    }
+    let len = normalize_limited_text(&input.len, "长度", MAX_FIELD_LENGTH_CHARS)?;
+    let scale = normalize_limited_text(&input.scale, "精度", MAX_FIELD_LENGTH_CHARS)?;
+    Ok(DomainDef {
+        id: existing.map(|domain| domain.id.clone()).unwrap_or_default(),
+        def_key,
+        def_name,
+        apply_for,
+        len,
+        scale,
+    })
+}
+
+fn normalize_data_type_edit(
+    model: &ModelData,
+    input: &DataTypeEdit,
+    existing: Option<&DataTypeMappingDef>,
+) -> Result<DataTypeMappingDef, String> {
+    let def_key = normalize_limited_text(&input.def_key, "类型代码", MAX_FIELD_KEY_CHARS)?;
+    if def_key.is_empty() {
+        return Err("类型代码不能为空。".to_string());
+    }
+    if model.data_types.iter().any(|item| {
+        existing.map(|old| old.id.as_str()) != Some(item.id.as_str())
+            && item.def_key.trim().eq_ignore_ascii_case(def_key.trim())
+    }) {
+        return Err(format!("已存在同名的基础数据类型「{def_key}」。"));
+    }
+    let def_name = normalize_limited_text(&input.def_name, "类型名称", MAX_FIELD_NAME_CHARS)?;
+    let mut engine_types = std::collections::BTreeMap::new();
+    for (support_id, value) in &input.types {
+        let support_id = support_id.trim();
+        if support_id.is_empty() {
+            continue;
+        }
+        if !model
+            .type_supports
+            .iter()
+            .any(|support| support.id.trim() == support_id)
+        {
+            return Err(format!("数据库类型「{support_id}」不存在。"));
+        }
+        let value = normalize_limited_text(value, "物理类型", MAX_FIELD_TYPE_CHARS)?;
+        engine_types.insert(support_id.to_string(), value);
+    }
+    Ok(DataTypeMappingDef {
+        id: existing.map(|item| item.id.clone()).unwrap_or_default(),
+        def_key,
+        def_name,
+        engine_types,
+    })
+}
+
+fn normalize_view_edit(
+    model: &ModelData,
+    input: &ViewEdit,
+    existing: Option<&ViewDef>,
+    id_counter: &AtomicU64,
+) -> Result<ViewDef, String> {
+    let def_key = normalize_limited_text(&input.def_key, "多表透视代码", MAX_FIELD_KEY_CHARS)?;
+    if def_key.is_empty() {
+        return Err("多表透视代码不能为空。".to_string());
+    }
+    let def_name = normalize_limited_text(&input.def_name, "多表透视名称", MAX_FIELD_NAME_CHARS)?;
+    let comment = normalize_limited_text(&input.comment, "说明", MAX_FIELD_COMMENT_CHARS)?;
+    let mut fields = Vec::new();
+    let mut seen = HashSet::new();
+    let now_ms = unix_ms();
+    for field in &input.fields {
+        let field_key = field.def_key.trim();
+        if field_key.is_empty() {
+            return Err("多表透视字段代码不能为空。".to_string());
+        }
+        if !seen.insert(field_key.to_lowercase()) {
+            return Err(format!("多表透视字段代码「{field_key}」重复。"));
+        }
+        let table_key = field.ref_entity.trim();
+        let table = find_model_table(model, table_key)
+            .ok_or_else(|| format!("引用的数据表「{table_key}」不存在。"))?;
+        let source_field_key = field.ref_entity_field.trim();
+        let source_field = table
+            .fields
+            .iter()
+            .find(|item| item.key == source_field_key)
+            .ok_or_else(|| format!("数据表「{table_key}」中不存在字段「{source_field_key}」。"))?;
+        let def_name = if field.def_name.trim().is_empty() {
+            source_field.name.clone()
+        } else {
+            normalize_limited_text(&field.def_name, "字段显示名称", MAX_FIELD_NAME_CHARS)?
+        };
+        let comment = normalize_limited_text(&field.comment, "字段说明", MAX_FIELD_COMMENT_CHARS)?;
+        let id = existing
+            .and_then(|view| {
+                view.fields
+                    .iter()
+                    .find(|old| old.def_key.trim() == field_key)
+            })
+            .map(|old| old.id.clone())
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| {
+                let counter = id_counter.fetch_add(1, Ordering::Relaxed);
+                format!("dbManer-view-field-{now_ms:x}-{counter:x}")
+            });
+        fields.push(ViewFieldDef {
+            id,
+            def_key: field_key.to_string(),
+            def_name,
+            comment,
+            data_type: source_field.base_type.clone(),
+            length: source_field.length.clone(),
+            scale: source_field.scale.clone(),
+            primary_key: source_field.primary_key,
+            not_null: source_field.not_null,
+            auto_increment: source_field.auto_increment,
+            default_value: source_field.default_value.clone(),
+            ref_entity: table.key.clone(),
+            ref_entity_field: source_field.key.clone(),
+        });
+    }
+    if fields.is_empty() {
+        return Err("多表透视至少需要包含一个字段。".to_string());
+    }
+    Ok(ViewDef {
+        id: existing.map(|view| view.id.clone()).unwrap_or_default(),
+        def_key,
+        def_name,
+        comment,
+        fields,
+    })
+}
+
+fn assign_view_field_ids(fields: &mut [ViewFieldDef], id_counter: &AtomicU64, now_ms: u64) {
+    let mut used: HashSet<String> = fields
+        .iter()
+        .map(|field| field.id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    for field in fields.iter_mut() {
+        if field.id.trim().is_empty() {
+            loop {
+                let counter = id_counter.fetch_add(1, Ordering::Relaxed);
+                let candidate = format!("dbManer-view-field-{now_ms:x}-{counter:x}");
+                if !used.contains(&candidate) {
+                    used.insert(candidate.clone());
+                    field.id = candidate;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn normalize_field_key(raw: &str) -> Result<String, String> {
     let key = raw.trim();
     if key.is_empty() {
@@ -2084,11 +3467,22 @@ fn rebuild_project_with_schema(
     specs: &[DatabaseSpec],
     schema_overrides: &SchemaOverrides,
 ) -> Result<ProjectView, DatabaseEditError> {
-    let mut model = build_model_with_overrides(
+    let data = current.model.project_data.clone();
+    rebuild_project_with_data(current, specs, schema_overrides, &data)
+}
+
+fn rebuild_project_with_data(
+    current: &ProjectView,
+    specs: &[DatabaseSpec],
+    schema_overrides: &SchemaOverrides,
+    data_overrides: &ProjectDataOverrides,
+) -> Result<ProjectView, DatabaseEditError> {
+    let mut model = build_model_with_state(
         current.source.as_str(),
         &current.source_file,
         Some(specs),
         Some(schema_overrides),
+        Some(data_overrides),
     )
     .map_err(|err| DatabaseEditError::Storage(format!("无法重建项目结构：{err}")))?;
     // Structural changes must never undo user edits to the project name or
@@ -2115,6 +3509,10 @@ fn index_entry_for(project: &ProjectView) -> IndexEntry {
         description: Some(project.model.project.description.clone()),
         databases: Some(project.model.database_specs()),
         schema: schema_for_index(project),
+        dicts: project.model.project_data.dicts.clone(),
+        domains: project.model.project_data.domains.clone(),
+        data_types: project.model.project_data.data_types.clone(),
+        views: project.model.project_data.views.clone(),
     }
 }
 
@@ -2226,11 +3624,18 @@ fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<Proje
     } else {
         sanitize_filename(&entry.file_name)
     };
-    let mut model = match build_model_with_overrides(
+    let project_data = ProjectDataOverrides {
+        dicts: entry.dicts.clone(),
+        domains: entry.domains.clone(),
+        data_types: entry.data_types.clone(),
+        views: entry.views.clone(),
+    };
+    let mut model = match build_model_with_state(
         &source,
         &file_name,
         entry.databases.as_deref(),
         entry.schema.as_ref(),
+        Some(&project_data),
     ) {
         Ok(model) => model,
         Err(err) => {

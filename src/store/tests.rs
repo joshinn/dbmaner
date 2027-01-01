@@ -836,6 +836,8 @@ fn edits_table_metadata_and_fields_and_persists() {
                 not_null: true,
                 auto_increment: false,
                 default_value: " '' ".into(),
+                domain_key: None,
+                dict_key: None,
             },
         )
         .unwrap();
@@ -871,6 +873,8 @@ fn edits_table_metadata_and_fields_and_persists() {
                 not_null: false,
                 auto_increment: false,
                 default_value: String::new(),
+                domain_key: None,
+                dict_key: None,
             },
         )
         .unwrap();
@@ -913,6 +917,8 @@ fn edits_table_metadata_and_fields_and_persists() {
                 not_null: true,
                 auto_increment: false,
                 default_value: "CURRENT_TIMESTAMP".into(),
+                domain_key: None,
+                dict_key: None,
             },
         )
         .unwrap();
@@ -1169,6 +1175,8 @@ fn exports_project_json_roundtrip() {
                 not_null: true,
                 auto_increment: false,
                 default_value: "N/A".into(),
+                domain_key: None,
+                dict_key: None,
             },
         )
         .unwrap();
@@ -1188,6 +1196,8 @@ fn exports_project_json_roundtrip() {
                 not_null: true,
                 auto_increment: false,
                 default_value: "CURRENT_TIMESTAMP".into(),
+                domain_key: None,
+                dict_key: None,
             },
         )
         .unwrap();
@@ -2291,5 +2301,448 @@ fn skips_corrupt_entries_on_open_without_affecting_others() {
         .join(&kept.id)
         .join("state.json")
         .exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn test_table(view: &ProjectView, key: &str) -> Option<crate::model::Table> {
+    find_table_safe(view, key)
+}
+
+#[test]
+fn manages_indexes_table_comment_properties_and_persists() {
+    let dir = temp_store_dir("p0-indexes");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+    let initial = store.get(&pid).unwrap();
+    let table = test_table(&initial, "inspection_area").unwrap();
+    let group_id = table.group_id.clone();
+    let field_a = table.fields[0].key.clone();
+    let field_b = table.fields[1].key.clone();
+
+    // Table comment and custom properties.
+    let updated = store
+        .update_table_details(
+            &pid,
+            "inspection_area",
+            &TableDetailsEdit {
+                key: "inspection_area".into(),
+                name: "巡检区域".into(),
+                group_id: group_id.clone(),
+                comment: Some(" 巡检区域说明 ".into()),
+                properties: Some(vec![
+                    Property {
+                        key: " owner ".into(),
+                        value: " ops ".into(),
+                    },
+                    Property {
+                        key: "".into(),
+                        value: "ignored".into(),
+                    },
+                ]),
+            },
+        )
+        .unwrap();
+    let table = test_table(&updated, "inspection_area").unwrap();
+    assert_eq!(table.comment, "巡检区域说明");
+    assert_eq!(table.properties.len(), 1);
+    assert_eq!(table.properties[0].key, "owner");
+    assert_eq!(table.properties[0].value, "ops");
+
+    // Duplicate property keys are rejected.
+    assert!(store
+        .update_table_details(
+            &pid,
+            "inspection_area",
+            &TableDetailsEdit {
+                key: "inspection_area".into(),
+                name: "巡检区域".into(),
+                group_id: group_id.clone(),
+                comment: None,
+                properties: Some(vec![
+                    Property {
+                        key: "a".into(),
+                        value: "1".into(),
+                    },
+                    Property {
+                        key: "A".into(),
+                        value: "2".into(),
+                    },
+                ]),
+            },
+        )
+        .is_err());
+
+    // Add, edit and delete an index on an original table.
+    let added = store
+        .add_index(
+            &pid,
+            "inspection_area",
+            &IndexEdit {
+                key: "IDX_AREA_1".into(),
+                caption: " 区域索引 ".into(),
+                unique: true,
+                comment: " idx comment ".into(),
+                fields: vec![
+                    IndexField {
+                        key: field_a.clone(),
+                        order: "D".into(),
+                    },
+                    IndexField {
+                        key: field_b.clone(),
+                        order: "A".into(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    let table = test_table(&added, "inspection_area").unwrap();
+    assert_eq!(table.indexes.len(), 1);
+    assert_eq!(table.index_count, 1);
+    assert_eq!(table.indexes[0].key, "IDX_AREA_1");
+    assert_eq!(table.indexes[0].caption, "区域索引");
+    assert!(table.indexes[0].unique);
+    assert_eq!(table.indexes[0].fields[0].order, "D");
+    assert_eq!(table.indexes[0].fields[1].order, "A");
+
+    // Duplicate index names and unknown fields are rejected.
+    assert!(store
+        .add_index(
+            &pid,
+            "inspection_area",
+            &IndexEdit {
+                key: "idx_area_1".into(),
+                fields: vec![IndexField {
+                    key: field_a.clone(),
+                    order: "A".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .is_err());
+    assert!(store
+        .add_index(
+            &pid,
+            "inspection_area",
+            &IndexEdit {
+                key: "IDX_BAD".into(),
+                fields: vec![IndexField {
+                    key: "missing_field".into(),
+                    order: "A".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+    let changed = store
+        .update_index(
+            &pid,
+            "inspection_area",
+            "IDX_AREA_1",
+            &IndexEdit {
+                key: "IDX_AREA_2".into(),
+                caption: String::new(),
+                unique: false,
+                comment: String::new(),
+                fields: vec![IndexField {
+                    key: field_b.clone(),
+                    order: "A".into(),
+                }],
+            },
+        )
+        .unwrap();
+    let table = test_table(&changed, "inspection_area").unwrap();
+    assert_eq!(table.indexes[0].key, "IDX_AREA_2");
+    assert!(!table.indexes[0].unique);
+    assert_eq!(table.indexes[0].fields.len(), 1);
+    assert_eq!(table.indexes[0].fields[0].key, field_b);
+
+    // Index on a custom table.
+    store
+        .add_table(&pid, "custom_tbl", "自定义表", &group_id)
+        .unwrap();
+    store
+        .add_field(
+            &pid,
+            "custom_tbl",
+            &FieldEdit {
+                key: "ID".into(),
+                data_type: "VARCHAR".into(),
+                length: "32".into(),
+                primary_key: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let custom = store
+        .add_index(
+            &pid,
+            "custom_tbl",
+            &IndexEdit {
+                key: "IDX_CUSTOM".into(),
+                unique: true,
+                fields: vec![IndexField {
+                    key: "ID".into(),
+                    order: "A".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        test_table(&custom, "custom_tbl").unwrap().indexes[0].key,
+        "IDX_CUSTOM"
+    );
+
+    // Removing a raw index is persisted via overrides.
+    let removed = store
+        .remove_index(&pid, "inspection_area", "IDX_AREA_2")
+        .unwrap();
+    assert_eq!(
+        test_table(&removed, "inspection_area")
+            .unwrap()
+            .indexes
+            .len(),
+        0
+    );
+
+    // Export includes the custom index and the table comment.
+    let exported = store.export_project(&pid).unwrap().unwrap();
+    assert!(exported.contains("IDX_CUSTOM"));
+    assert!(exported.contains("巡检区域说明"));
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let restored = reopened.get(&pid).unwrap();
+    let table = test_table(&restored, "inspection_area").unwrap();
+    assert_eq!(table.comment, "巡检区域说明");
+    assert_eq!(table.properties.len(), 1);
+    assert_eq!(table.indexes.len(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manages_dicts_domains_datatypes_views_and_field_bindings() {
+    let dir = temp_store_dir("p0-model-data");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let created = store.import_str("巡检项目.json", &source).unwrap();
+    let pid = created.view().id.clone();
+    let initial = store.get(&pid).unwrap();
+    assert_eq!(initial.model.dictionaries.len(), 0);
+    assert_eq!(initial.model.domains.len(), 10);
+    assert_eq!(initial.model.views.len(), 0);
+
+    // Dictionaries.
+    let dict_view = store
+        .add_dict(
+            &pid,
+            &DictEdit {
+                def_key: "OrderStatus".into(),
+                def_name: "订单状态".into(),
+                intro: "状态枚举".into(),
+                items: vec![
+                    DictItemEdit {
+                        def_key: "A".into(),
+                        def_name: "启用".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    DictItemEdit {
+                        def_key: "D".into(),
+                        def_name: "停用".into(),
+                        enabled: false,
+                        ..Default::default()
+                    },
+                ],
+            },
+        )
+        .unwrap();
+    assert_eq!(dict_view.model.project.dict_count, 1);
+    let dict = dict_view.model.dictionaries[0].clone();
+    assert_eq!(dict.def_key, "OrderStatus");
+    assert_eq!(dict.items.len(), 2);
+    assert!(dict.items[0].enabled);
+    assert!(!dict.items[1].enabled);
+    assert!(!dict.items[0].id.is_empty());
+    assert!(dict.items[0].id.contains("dbManer"));
+
+    // Basic data type mapped for every database support.
+    let supports = initial.model.type_supports.clone();
+    let mut types = std::collections::BTreeMap::new();
+    for support in &supports {
+        types.insert(support.id.clone(), "MY_TYPE".to_string());
+    }
+    let dt_view = store
+        .add_data_type(
+            &pid,
+            &DataTypeEdit {
+                def_key: "mytype".into(),
+                def_name: "自定义类型".into(),
+                types,
+            },
+        )
+        .unwrap();
+    assert!(dt_view
+        .model
+        .data_types
+        .iter()
+        .any(|item| item.def_key == "mytype"));
+
+    // Domain bound to the custom basic type.
+    let domain_view = store
+        .add_domain(
+            &pid,
+            &DomainEdit {
+                def_key: "MyDomain".into(),
+                def_name: "我的域".into(),
+                apply_for: "mytype".into(),
+                len: "20".into(),
+                scale: String::new(),
+            },
+        )
+        .unwrap();
+    assert_eq!(domain_view.model.project.domain_count, 11);
+    let domain_id = domain_view
+        .model
+        .domains
+        .iter()
+        .find(|item| item.def_key == "MyDomain")
+        .unwrap()
+        .id
+        .clone();
+
+    // Bind an existing field to the new domain and dictionary.
+    let current = store.get(&pid).unwrap();
+    let table = test_table(&current, "inspection_area").unwrap();
+    let field = table.fields[0].clone();
+    let edit = FieldEdit {
+        key: field.key.clone(),
+        name: field.name.clone(),
+        comment: field.comment.clone(),
+        data_type: field.base_type.clone(),
+        length: field.length.clone(),
+        scale: field.scale.clone(),
+        primary_key: field.primary_key,
+        not_null: field.not_null,
+        auto_increment: field.auto_increment,
+        default_value: field.default_value.clone(),
+        domain_key: Some(domain_id.clone()),
+        dict_key: Some(dict.id.clone()),
+    };
+    let bound = store
+        .update_field(&pid, "inspection_area", &field.key, &edit)
+        .unwrap();
+    let bound_field = test_table(&bound, "inspection_area").unwrap().fields[0].clone();
+    assert_eq!(bound_field.domain_key, "MyDomain");
+    assert_eq!(bound_field.domain_name, "我的域");
+    assert_eq!(bound_field.dict_key, "OrderStatus");
+    assert_eq!(bound_field.dict_name, "订单状态");
+    assert_eq!(bound_field.type_origin, "domain");
+    assert!(
+        bound_field.display_type.starts_with("MY_TYPE"),
+        "{}",
+        bound_field.display_type
+    );
+
+    // Unknown domain / dictionary bindings are rejected.
+    let mut bad = edit.clone();
+    bad.domain_key = Some("MissingDomain".into());
+    assert!(store
+        .update_field(&pid, "inspection_area", &field.key, &bad)
+        .is_err());
+    let mut bad_dict = edit.clone();
+    bad_dict.dict_key = Some("MissingDict".into());
+    assert!(store
+        .update_field(&pid, "inspection_area", &field.key, &bad_dict)
+        .is_err());
+
+    // Multi-table view.
+    let view_created = store
+        .add_view(
+            &pid,
+            &ViewEdit {
+                def_key: "V_AREA".into(),
+                def_name: "区域视图".into(),
+                comment: "组合视图".into(),
+                fields: vec![ViewFieldEdit {
+                    def_key: "V_AREA_ID".into(),
+                    def_name: "区域标识".into(),
+                    comment: String::new(),
+                    ref_entity: "inspection_area".into(),
+                    ref_entity_field: field.key.clone(),
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(view_created.model.views.len(), 1);
+    let view_item = view_created.model.views[0].clone();
+    assert_eq!(view_item.fields[0].ref_entity, "inspection_area");
+    assert_eq!(view_item.fields[0].ref_entity_field, field.key);
+    assert!(store
+        .add_view(
+            &pid,
+            &ViewEdit {
+                def_key: "V_BAD".into(),
+                fields: vec![ViewFieldEdit {
+                    def_key: "X".into(),
+                    ref_entity: "missing_table".into(),
+                    ref_entity_field: "id".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .is_err());
+
+    // Export writes all project-level model data and round-trips.
+    let exported = store.export_project(&pid).unwrap().unwrap();
+    for token in [
+        "OrderStatus",
+        "MyDomain",
+        "mytype",
+        "V_AREA",
+        "MY_TYPE",
+        "区域标识",
+    ] {
+        assert!(exported.contains(token), "missing {token}");
+    }
+    let reimport_dir = temp_store_dir("p0-model-data-reimport");
+    let reimport_store = ProjectStore::open(&reimport_dir).unwrap();
+    let reimported = reimport_store
+        .import_str("导出的项目.json", &exported)
+        .unwrap();
+    let re_view = reimported.view();
+    assert_eq!(re_view.model.dictionaries.len(), 1);
+    assert_eq!(re_view.model.domains.len(), 11);
+    assert_eq!(re_view.model.views.len(), 1);
+    assert_eq!(re_view.model.views[0].fields[0].ref_entity_field, field.key);
+    let re_field = test_table(re_view, "inspection_area").unwrap().fields[0].clone();
+    assert_eq!(re_field.domain_key, "MyDomain");
+    assert_eq!(re_field.dict_key, "OrderStatus");
+    assert_eq!(re_field.type_origin, "domain");
+    let _ = fs::remove_dir_all(&reimport_dir);
+
+    // Deleting assets clears the related field bindings.
+    let removed_view = store.remove_view(&pid, &view_item.id).unwrap();
+    assert_eq!(removed_view.model.views.len(), 0);
+    let removed_dict = store.remove_dict(&pid, &dict.id).unwrap();
+    assert_eq!(removed_dict.model.dictionaries.len(), 0);
+    let cleared_dict = test_table(&removed_dict, "inspection_area").unwrap().fields[0].clone();
+    assert_eq!(cleared_dict.dict_id, "");
+    let removed_domain = store.remove_domain(&pid, &domain_id).unwrap();
+    assert_eq!(removed_domain.model.project.domain_count, 10);
+    let cleared_domain = test_table(&removed_domain, "inspection_area")
+        .unwrap()
+        .fields[0]
+        .clone();
+    assert_eq!(cleared_domain.domain_id, "");
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    assert_eq!(reopened.get(&pid).unwrap().model.views.len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }

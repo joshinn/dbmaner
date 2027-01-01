@@ -549,8 +549,38 @@ fn git_command() -> Command {
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
+        // When the app is launched from Git Bash / MSYS, HOME may use a
+        // POSIX path (e.g. `/c/Users/name`).  Native git/ssh children cannot
+        // resolve that form reliably, so hand them the Windows path instead.
+        if let Some(home) = std::env::var_os("HOME") {
+            let text = home.to_string_lossy();
+            if let Some(windows_path) = msys_path_to_windows(&text) {
+                command.env("HOME", windows_path);
+            }
+        }
     }
     command
+}
+
+/// Convert an MSYS/Git-Bash style path (`/c/Users/name`) into a Windows path
+/// (`C:/Users/name`).  Returns `None` when the input is not such a path.
+#[cfg(windows)]
+fn msys_path_to_windows(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    let rest = trimmed
+        .strip_prefix("/mnt/")
+        .or_else(|| trimmed.strip_prefix('/'))?;
+    let mut chars = rest.chars();
+    let drive = chars.next()?;
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    let tail = chars.as_str();
+    if !(tail.is_empty() || tail.starts_with('/')) {
+        return None;
+    }
+    let normalized = tail.replace('/', "\\");
+    Some(format!("{}:{}", drive.to_ascii_uppercase(), normalized))
 }
 
 fn run_git(cwd: Option<&Path>, args: &[&str]) -> Result<Output, String> {
@@ -1588,7 +1618,7 @@ const ADDED_TABLE_FIELDS: [(&str, &str); 4] = [
     ("comment", "备注"),
     ("groupId", "所属分组"),
 ];
-const FIELD_PROP_FIELDS: [(&str, &str); 10] = [
+const FIELD_PROP_FIELDS: [(&str, &str); 12] = [
     ("key", "字段名"),
     ("name", "中文名称"),
     ("comment", "备注"),
@@ -1599,11 +1629,42 @@ const FIELD_PROP_FIELDS: [(&str, &str); 10] = [
     ("notNull", "非空"),
     ("autoIncrement", "自增"),
     ("defaultValue", "默认值"),
+    ("domain", "数据域"),
+    ("dict", "数据字典"),
 ];
-const TABLE_OVERRIDE_FIELDS: [(&str, &str); 3] = [
+const TABLE_OVERRIDE_FIELDS: [(&str, &str); 8] = [
     ("key", "重命名"),
     ("name", "显示名称"),
     ("groupId", "所属分组"),
+    ("comment", "表注释"),
+    ("properties", "自定义属性"),
+    ("deletedIndexes", "删除索引"),
+    ("indexOverrides", "索引修改"),
+    ("addedIndexes", "新增索引"),
+];
+const DICT_FIELDS: [(&str, &str); 4] = [
+    ("defKey", "字典代码"),
+    ("defName", "显示名称"),
+    ("intro", "说明"),
+    ("items", "字典条目"),
+];
+const DOMAIN_FIELDS: [(&str, &str); 5] = [
+    ("defKey", "数据域代码"),
+    ("defName", "显示名称"),
+    ("applyFor", "数据类型"),
+    ("len", "长度"),
+    ("scale", "精度"),
+];
+const DATA_TYPE_FIELDS: [(&str, &str); 3] = [
+    ("defKey", "类型代码"),
+    ("defName", "显示名称"),
+    ("engineTypes", "数据库映射"),
+];
+const VIEW_FIELDS: [(&str, &str); 4] = [
+    ("defKey", "多表透视代码"),
+    ("defName", "显示名称"),
+    ("comment", "说明"),
+    ("fields", "字段列表"),
 ];
 const GROUP_FIELDS: [(&str, &str); 1] = [("name", "名称")];
 const RELATION_FIELDS: [(&str, &str); 6] = [
@@ -1849,6 +1910,110 @@ fn table_override_summary(value: &Value) -> String {
     } else {
         parts.join("；")
     }
+}
+
+fn dict_name(value: &Value) -> String {
+    let key = field_str(value, "defKey").trim();
+    let name = field_str(value, "defName").trim();
+    if name.is_empty() || name == key {
+        if key.is_empty() {
+            "未命名字典".to_string()
+        } else {
+            key.to_string()
+        }
+    } else if key.is_empty() {
+        name.to_string()
+    } else {
+        format!("{key}({name})")
+    }
+}
+
+fn dict_summary(value: &Value) -> String {
+    let count = value
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    format!("{count} 个条目")
+}
+
+fn domain_name(value: &Value) -> String {
+    let key = field_str(value, "defKey").trim();
+    let name = field_str(value, "defName").trim();
+    if name.is_empty() || name == key {
+        if key.is_empty() {
+            "未命名数据域".to_string()
+        } else {
+            key.to_string()
+        }
+    } else if key.is_empty() {
+        name.to_string()
+    } else {
+        format!("{key}({name})")
+    }
+}
+
+fn domain_summary(value: &Value) -> String {
+    let len = field_str(value, "len").trim();
+    let scale = field_str(value, "scale").trim();
+    if scale.is_empty() {
+        format!("长度 {len}")
+    } else {
+        format!("长度 {len}, 精度 {scale}")
+    }
+}
+
+fn data_type_name(value: &Value) -> String {
+    let key = field_str(value, "defKey").trim();
+    let name = field_str(value, "defName").trim();
+    if name.is_empty() || name == key {
+        if key.is_empty() {
+            "未命名类型".to_string()
+        } else {
+            key.to_string()
+        }
+    } else if key.is_empty() {
+        name.to_string()
+    } else {
+        format!("{key}({name})")
+    }
+}
+
+fn data_type_summary(value: &Value) -> String {
+    let count = value
+        .as_object()
+        .map(|obj| {
+            obj.keys()
+                .filter(|key| !matches!(key.as_str(), "id" | "defKey" | "defName"))
+                .count()
+        })
+        .unwrap_or(0);
+    format!("{count} 个数据库映射")
+}
+
+fn view_name(value: &Value) -> String {
+    let key = field_str(value, "defKey").trim();
+    let name = field_str(value, "defName").trim();
+    if name.is_empty() || name == key {
+        if key.is_empty() {
+            "未命名多表透视".to_string()
+        } else {
+            key.to_string()
+        }
+    } else if key.is_empty() {
+        name.to_string()
+    } else {
+        format!("{key}({name})")
+    }
+}
+
+fn view_summary(value: &Value) -> String {
+    let count = value
+        .get("fields")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    format!("{count} 个字段")
 }
 
 fn group_name(value: &Value) -> String {
@@ -2692,11 +2857,70 @@ fn build_conflict_items(
                         "已删除的关联关系",
                         &mut items,
                     );
+                    for (field, prefix, group, label, name_fn, summary_fn, fields) in [
+                        (
+                            "dicts",
+                            "entry:dict:",
+                            "数据字典",
+                            "数据字典",
+                            dict_name as fn(&Value) -> String,
+                            dict_summary as fn(&Value) -> String,
+                            &DICT_FIELDS[..],
+                        ),
+                        (
+                            "domains",
+                            "entry:domain:",
+                            "数据域",
+                            "数据域",
+                            domain_name as fn(&Value) -> String,
+                            domain_summary as fn(&Value) -> String,
+                            &DOMAIN_FIELDS[..],
+                        ),
+                        (
+                            "dataTypes",
+                            "entry:dataType:",
+                            "基础数据类型",
+                            "基础数据类型",
+                            data_type_name as fn(&Value) -> String,
+                            data_type_summary as fn(&Value) -> String,
+                            &DATA_TYPE_FIELDS[..],
+                        ),
+                        (
+                            "views",
+                            "entry:view:",
+                            "多表透视",
+                            "多表透视",
+                            view_name as fn(&Value) -> String,
+                            view_summary as fn(&Value) -> String,
+                            &VIEW_FIELDS[..],
+                        ),
+                    ] {
+                        collect_keyed_object_items(
+                            local_entry.get(field),
+                            remote_entry.get(field),
+                            "id",
+                            prefix,
+                            group,
+                            label,
+                            name_fn,
+                            summary_fn,
+                            fields,
+                            fields,
+                            &mut items,
+                        );
+                    }
                     let mut entry_known: Vec<&str> = ENTRY_SCALAR_FIELDS
                         .iter()
                         .map(|(field, _)| *field)
                         .collect();
-                    entry_known.extend(["databases", "schema"]);
+                    entry_known.extend([
+                        "databases",
+                        "schema",
+                        "dicts",
+                        "domains",
+                        "dataTypes",
+                        "views",
+                    ]);
                     collect_unknown_object_fields(
                         Some(local_entry),
                         Some(remote_entry),
@@ -3294,7 +3518,35 @@ fn merge_state_values(
         .iter()
         .map(|(field, _)| *field)
         .collect();
-    entry_known.extend(["databases", "schema"]);
+    entry_known.extend([
+        "databases",
+        "schema",
+        "dicts",
+        "domains",
+        "dataTypes",
+        "views",
+    ]);
+    for (field, prefix, fields) in [
+        ("dicts", "entry:dict:", &DICT_FIELDS[..]),
+        ("domains", "entry:domain:", &DOMAIN_FIELDS[..]),
+        ("dataTypes", "entry:dataType:", &DATA_TYPE_FIELDS[..]),
+        ("views", "entry:view:", &VIEW_FIELDS[..]),
+    ] {
+        let local_value = local_entry.get(field);
+        let remote_value = remote_entry.get(field);
+        if local_value != remote_value && (local_value.is_some() || remote_value.is_some()) {
+            let merged = merge_keyed_objects_simple(
+                local_value,
+                remote_value,
+                "id",
+                prefix,
+                fields,
+                choices,
+                false,
+            );
+            merged_entry.insert(field.to_string(), merged);
+        }
+    }
     let mut extra_entry_keys: Vec<String> = Vec::new();
     for key in local_entry.keys().chain(remote_entry.keys()) {
         if !entry_known.contains(&key.as_str()) && !extra_entry_keys.contains(key) {
@@ -4113,5 +4365,98 @@ mod tests {
         let b = files(r#"{"a":1,"b":2}"#, "{ \"desc\": \"y\", \"name\": \"x\" }");
         assert!(files_equal(&a, &b));
         assert_eq!(files_fingerprint(Some(&a)), files_fingerprint(Some(&b)));
+    }
+
+    #[test]
+    fn model_data_conflicts_are_split_per_item_and_merged() {
+        let local_state = r#"{
+          "version": 1,
+          "entry": {
+            "id": "p-1", "fileName": "a.json", "importedAtMs": 1,
+            "name": "n", "description": "",
+            "dicts": [{"id": "d1", "defKey": "Order", "defName": "订单", "intro": "", "items": []}],
+            "domains": [{"id": "dm1", "defKey": "D", "defName": "域", "applyFor": "", "len": "16", "scale": ""}],
+            "dataTypes": [{"id": "dt1", "defKey": "string", "defName": "字串", "engineTypes": {"m1": "VARCHAR"}}],
+            "views": [{"id": "v1", "defKey": "V1", "defName": "视图", "comment": "", "fields": []}],
+            "schema": {
+              "tableOverrides": [{
+                "originalKey": "orders", "key": "orders", "name": "订单", "groupId": "g1",
+                "comment": "本地注释", "properties": [{"key": "p", "value": "1"}],
+                "deletedFields": [], "fieldOverrides": [], "addedFields": [],
+                "deletedIndexes": [], "indexOverrides": [], "addedIndexes": []
+              }]
+            }
+          }
+        }"#;
+        let remote_state = r#"{
+          "version": 1,
+          "entry": {
+            "id": "p-1", "fileName": "a.json", "importedAtMs": 1,
+            "name": "n", "description": "",
+            "dicts": [{"id": "d1", "defKey": "Order", "defName": "订单(远)", "intro": "", "items": []}],
+            "domains": [{"id": "dm1", "defKey": "D", "defName": "域", "applyFor": "", "len": "32", "scale": ""}],
+            "dataTypes": [{"id": "dt1", "defKey": "string", "defName": "字串", "engineTypes": {"m1": "TEXT"}}],
+            "views": [{"id": "v1", "defKey": "V1", "defName": "视图", "comment": "远端说明", "fields": []}],
+            "schema": {
+              "tableOverrides": [{
+                "originalKey": "orders", "key": "orders", "name": "订单", "groupId": "g1",
+                "comment": "远端注释", "properties": [{"key": "p", "value": "2"}],
+                "deletedFields": [], "fieldOverrides": [], "addedFields": [],
+                "deletedIndexes": [], "indexOverrides": [], "addedIndexes": []
+              }]
+            }
+          }
+        }"#;
+        let local = files(local_state, r#"{"name":"orig"}"#);
+        let remote = files(remote_state, r#"{"name":"orig"}"#);
+        let items = build_conflict_items(Some(&local), Some(&remote));
+        let keys: Vec<String> = items.iter().map(|item| item.key.clone()).collect();
+        for expected in [
+            "entry:dict:d1:defName",
+            "entry:domain:dm1:len",
+            "entry:dataType:dt1:engineTypes",
+            "entry:view:v1:comment",
+            "schema:tableOverrides:orders:comment",
+            "schema:tableOverrides:orders:properties",
+        ] {
+            assert!(
+                keys.iter().any(|key| key == expected),
+                "missing key {expected} in {keys:?}"
+            );
+        }
+        for coarse in [
+            "entry:field:dicts",
+            "entry:field:domains",
+            "entry:field:dataTypes",
+            "entry:field:views",
+        ] {
+            assert!(
+                !keys.iter().any(|key| key == coarse),
+                "unexpected coarse key {coarse} in {keys:?}"
+            );
+        }
+        let choices: HashMap<String, String> = [
+            ("entry:dict:d1:defName", "remote"),
+            ("entry:domain:dm1:len", "remote"),
+            ("entry:dataType:dt1:engineTypes", "remote"),
+            ("entry:view:v1:comment", "local"),
+            ("schema:tableOverrides:orders:comment", "remote"),
+            ("schema:tableOverrides:orders:properties", "local"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        let merged = merge_conflict_files(Some(&local), Some(&remote), &choices)
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_slice(&merged.state).unwrap();
+        let entry = &value["entry"];
+        assert_eq!(entry["dicts"][0]["defName"], "订单(远)");
+        assert_eq!(entry["domains"][0]["len"], "32");
+        assert_eq!(entry["dataTypes"][0]["engineTypes"]["m1"], "TEXT");
+        assert_eq!(entry["views"][0]["comment"], "");
+        let spec = &entry["schema"]["tableOverrides"][0];
+        assert_eq!(spec["comment"], "远端注释");
+        assert_eq!(spec["properties"][0]["value"], "1");
     }
 }

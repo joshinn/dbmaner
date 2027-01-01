@@ -16,8 +16,33 @@ fn main() {
     // GNU toolchains use windres).
     println!("cargo:rerun-if-changed=packaging/icons/app.svg");
     println!("cargo:rerun-if-changed=packaging/icons/windows/app.ico");
+    println!("cargo:rerun-if-env-changed=DBMANER_RC_TOOLKIT_PATH");
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    println!("cargo:rerun-if-env-changed=WindowsSDKVersion");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut resource = winres::WindowsResource::new();
+        // winres looks up the Windows SDK via `reg.exe`, which may be blocked or
+        // unavailable in restricted environments; prefer an explicit toolkit dir.
+        let explicit_toolkit = std::env::var("DBMANER_RC_TOOLKIT_PATH")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let sdk_dir = std::env::var("WindowsSdkDir").ok()?;
+                let version = std::env::var("WindowsSDKVersion").ok()?;
+                let bin = Path::new(sdk_dir.trim())
+                    .join("bin")
+                    .join(version.trim().trim_end_matches('\\'))
+                    .join("x64");
+                if bin.join("rc.exe").exists() {
+                    Some(bin.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            });
+        if let Some(toolkit) = explicit_toolkit {
+            resource.set_toolkit_path(&toolkit);
+        }
         resource.set_icon("packaging/icons/windows/app.ico");
         resource.set("FileDescription", "dbManer - Database Structure Browser");
         resource.set("ProductName", "dbManer");

@@ -20,16 +20,20 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary, ENGINE_DEFINITIONS};
+use crate::model::{
+    DataTypeMappingDef, DatabaseDetail, DictDef, DomainDef, ProjectInfo, ProjectSummary, Property,
+    TypeSupportDef, ViewDef, ENGINE_DEFINITIONS,
+};
 use crate::settings;
 use crate::store::{
-    DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectEditError, ProjectStore, ProjectView,
-    RelationEdit, TableEditError, MAX_DATABASE_NAME_CHARS, MAX_DB_NAME_CHARS, MAX_DRIVER_CHARS,
-    MAX_FIELD_COMMENT_CHARS, MAX_FIELD_DEFAULT_CHARS, MAX_FIELD_KEY_CHARS, MAX_FIELD_LENGTH_CHARS,
-    MAX_FIELD_NAME_CHARS, MAX_FIELD_TYPE_CHARS, MAX_FILENAME_CHARS, MAX_GROUP_NAME_CHARS,
-    MAX_HOST_CHARS, MAX_PROJECT_DESCRIPTION_CHARS, MAX_PROJECT_NAME_CHARS,
-    MAX_RELATION_DIAGRAM_CHARS, MAX_RELATION_LABEL_CHARS, MAX_TABLE_KEY_CHARS,
-    MAX_TABLE_NAME_CHARS,
+    DataTypeEdit, DatabaseEditError, DatabaseInfoUpdate, DictEdit, DictItemEdit, DomainEdit,
+    FieldEdit, IndexEdit, ProjectEditError, ProjectStore, ProjectView, RelationEdit,
+    TableDetailsEdit, TableEditError, ViewEdit, ViewFieldEdit, MAX_DATABASE_NAME_CHARS,
+    MAX_DB_NAME_CHARS, MAX_DRIVER_CHARS, MAX_FIELD_COMMENT_CHARS, MAX_FIELD_DEFAULT_CHARS,
+    MAX_FIELD_KEY_CHARS, MAX_FIELD_LENGTH_CHARS, MAX_FIELD_NAME_CHARS, MAX_FIELD_TYPE_CHARS,
+    MAX_FILENAME_CHARS, MAX_GROUP_NAME_CHARS, MAX_HOST_CHARS, MAX_PROJECT_DESCRIPTION_CHARS,
+    MAX_PROJECT_NAME_CHARS, MAX_RELATION_DIAGRAM_CHARS, MAX_RELATION_LABEL_CHARS,
+    MAX_TABLE_KEY_CHARS, MAX_TABLE_NAME_CHARS,
 };
 use crate::sync::{self, ApplyRequest, ConflictSelection, SettingsUpdate};
 
@@ -139,6 +143,34 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/projects/{id}/relations/{relation_id}",
             axum::routing::patch(update_relation).delete(delete_relation),
+        )
+        .route(
+            "/api/projects/{id}/tables/{table_key}/indexes",
+            post(create_index),
+        )
+        .route(
+            "/api/projects/{id}/tables/{table_key}/indexes/{index_key}",
+            axum::routing::patch(update_index).delete(delete_index),
+        )
+        .route("/api/projects/{id}/dicts", post(create_dict))
+        .route(
+            "/api/projects/{id}/dicts/{dict_id}",
+            axum::routing::patch(update_dict).delete(delete_dict),
+        )
+        .route("/api/projects/{id}/domains", post(create_domain))
+        .route(
+            "/api/projects/{id}/domains/{domain_id}",
+            axum::routing::patch(update_domain).delete(delete_domain),
+        )
+        .route("/api/projects/{id}/data-types", post(create_data_type))
+        .route(
+            "/api/projects/{id}/data-types/{type_id}",
+            axum::routing::patch(update_data_type).delete(delete_data_type),
+        )
+        .route("/api/projects/{id}/views", post(create_view))
+        .route(
+            "/api/projects/{id}/views/{view_id}",
+            axum::routing::patch(update_view).delete(delete_view),
         )
         .route("/api/projects/{id}/conflict/compare", get(compare_conflict))
         .route(
@@ -454,6 +486,11 @@ async fn list_projects(State(state): State<AppState>) -> Response {
 struct ProjectResponse<'a> {
     project: &'a ProjectInfo,
     databases: Vec<&'a DatabaseDetail>,
+    dictionaries: &'a [DictDef],
+    domains: &'a [DomainDef],
+    data_types: &'a [DataTypeMappingDef],
+    views: &'a [ViewDef],
+    type_supports: &'a [TypeSupportDef],
 }
 
 async fn get_project(State(state): State<AppState>, Path(id): Path<String>) -> Response {
@@ -463,6 +500,11 @@ async fn get_project(State(state): State<AppState>, Path(id): Path<String>) -> R
             let payload = ProjectResponse {
                 project: &view.model.project,
                 databases,
+                dictionaries: &view.model.dictionaries,
+                domains: &view.model.domains,
+                data_types: &view.model.data_types,
+                views: &view.model.views,
+                type_supports: &view.model.type_supports,
             };
             let conflict = sync::conflict_map(state.store.dir()).remove(&id);
             let mut value = serde_json::to_value(payload).unwrap_or_else(|_| json!({}));
@@ -675,6 +717,11 @@ fn project_payload_response(view: &ProjectView, status: StatusCode) -> Response 
     let payload = ProjectResponse {
         project: &view.model.project,
         databases,
+        dictionaries: &view.model.dictionaries,
+        domains: &view.model.domains,
+        data_types: &view.model.data_types,
+        views: &view.model.views,
+        type_supports: &view.model.type_supports,
     };
     (
         status,
@@ -820,10 +867,19 @@ async fn update_database_info(
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+struct PropertyRequest {
+    key: String,
+    value: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct CreateTableRequest {
     key: String,
     name: String,
     group_id: String,
+    comment: Option<String>,
+    properties: Option<Vec<PropertyRequest>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -839,6 +895,8 @@ struct FieldRequest {
     not_null: bool,
     auto_increment: bool,
     default_value: String,
+    domain_key: Option<String>,
+    dict_key: Option<String>,
 }
 
 impl From<FieldRequest> for FieldEdit {
@@ -854,6 +912,8 @@ impl From<FieldRequest> for FieldEdit {
             not_null: request.not_null,
             auto_increment: request.auto_increment,
             default_value: request.default_value,
+            domain_key: request.domain_key,
+            dict_key: request.dict_key,
         }
     }
 }
@@ -865,7 +925,12 @@ fn table_error_response(error: TableEditError) -> Response {
         | TableEditError::TableNotFound
         | TableEditError::FieldNotFound
         | TableEditError::RelationNotFound
-        | TableEditError::GroupNotFound => json_error(StatusCode::NOT_FOUND, message),
+        | TableEditError::GroupNotFound
+        | TableEditError::IndexNotFound
+        | TableEditError::DictNotFound
+        | TableEditError::DomainNotFound
+        | TableEditError::DataTypeNotFound
+        | TableEditError::ViewNotFound => json_error(StatusCode::NOT_FOUND, message),
         TableEditError::Invalid(_) => json_error(StatusCode::BAD_REQUEST, message),
         TableEditError::Storage(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -933,13 +998,25 @@ async fn update_table(
     let Ok(Json(payload)) = payload else {
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
-    match state.store.update_table(
-        &project_id,
-        &table_key,
-        &payload.key,
-        &payload.name,
-        &payload.group_id,
-    ) {
+    let edit = TableDetailsEdit {
+        key: payload.key,
+        name: payload.name,
+        group_id: payload.group_id,
+        comment: payload.comment,
+        properties: payload.properties.map(|items| {
+            items
+                .into_iter()
+                .map(|item| Property {
+                    key: item.key,
+                    value: item.value,
+                })
+                .collect()
+        }),
+    };
+    match state
+        .store
+        .update_table_details(&project_id, &table_key, &edit)
+    {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
         Err(error) => table_error_response(error),
     }
@@ -1063,6 +1140,400 @@ async fn delete_relation(
     Path((project_id, relation_id)): Path<(String, String)>,
 ) -> Response {
     match state.store.remove_relation(&project_id, &relation_id) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct IndexFieldRequest {
+    key: String,
+    order: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct IndexRequest {
+    key: String,
+    caption: String,
+    unique: bool,
+    comment: String,
+    fields: Vec<IndexFieldRequest>,
+}
+
+impl From<IndexRequest> for IndexEdit {
+    fn from(request: IndexRequest) -> Self {
+        Self {
+            key: request.key,
+            caption: request.caption,
+            unique: request.unique,
+            comment: request.comment,
+            fields: request
+                .fields
+                .into_iter()
+                .map(|field| crate::model::IndexField {
+                    key: field.key,
+                    order: field.order,
+                })
+                .collect(),
+        }
+    }
+}
+
+async fn create_index(
+    State(state): State<AppState>,
+    Path((project_id, table_key)): Path<(String, String)>,
+    payload: Result<Json<IndexRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = IndexEdit::from(payload);
+    match state.store.add_index(&project_id, &table_key, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn update_index(
+    State(state): State<AppState>,
+    Path((project_id, table_key, index_key)): Path<(String, String, String)>,
+    payload: Result<Json<IndexRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = IndexEdit::from(payload);
+    match state
+        .store
+        .update_index(&project_id, &table_key, &index_key, &edit)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_index(
+    State(state): State<AppState>,
+    Path((project_id, table_key, index_key)): Path<(String, String, String)>,
+) -> Response {
+    match state
+        .store
+        .remove_index(&project_id, &table_key, &index_key)
+    {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DictItemRequest {
+    id: String,
+    def_key: String,
+    def_name: String,
+    parent_key: String,
+    sort: String,
+    intro: String,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    attr1: String,
+    attr2: String,
+    attr3: String,
+}
+
+impl Default for DictItemRequest {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            def_key: String::new(),
+            def_name: String::new(),
+            parent_key: String::new(),
+            sort: String::new(),
+            intro: String::new(),
+            enabled: true,
+            attr1: String::new(),
+            attr2: String::new(),
+            attr3: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DictRequest {
+    def_key: String,
+    def_name: String,
+    intro: String,
+    items: Vec<DictItemRequest>,
+}
+
+impl From<DictRequest> for DictEdit {
+    fn from(request: DictRequest) -> Self {
+        Self {
+            def_key: request.def_key,
+            def_name: request.def_name,
+            intro: request.intro,
+            items: request
+                .items
+                .into_iter()
+                .map(|item| DictItemEdit {
+                    id: item.id,
+                    def_key: item.def_key,
+                    def_name: item.def_name,
+                    parent_key: item.parent_key,
+                    sort: item.sort,
+                    intro: item.intro,
+                    enabled: item.enabled,
+                    attr1: item.attr1,
+                    attr2: item.attr2,
+                    attr3: item.attr3,
+                })
+                .collect(),
+        }
+    }
+}
+
+async fn create_dict(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<DictRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = DictEdit::from(payload);
+    match state.store.add_dict(&project_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn update_dict(
+    State(state): State<AppState>,
+    Path((project_id, dict_id)): Path<(String, String)>,
+    payload: Result<Json<DictRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = DictEdit::from(payload);
+    match state.store.update_dict(&project_id, &dict_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_dict(
+    State(state): State<AppState>,
+    Path((project_id, dict_id)): Path<(String, String)>,
+) -> Response {
+    match state.store.remove_dict(&project_id, &dict_id) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DomainRequest {
+    def_key: String,
+    def_name: String,
+    apply_for: String,
+    len: String,
+    scale: String,
+}
+
+impl From<DomainRequest> for DomainEdit {
+    fn from(request: DomainRequest) -> Self {
+        Self {
+            def_key: request.def_key,
+            def_name: request.def_name,
+            apply_for: request.apply_for,
+            len: request.len,
+            scale: request.scale,
+        }
+    }
+}
+
+async fn create_domain(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<DomainRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = DomainEdit::from(payload);
+    match state.store.add_domain(&project_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn update_domain(
+    State(state): State<AppState>,
+    Path((project_id, domain_id)): Path<(String, String)>,
+    payload: Result<Json<DomainRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = DomainEdit::from(payload);
+    match state.store.update_domain(&project_id, &domain_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_domain(
+    State(state): State<AppState>,
+    Path((project_id, domain_id)): Path<(String, String)>,
+) -> Response {
+    match state.store.remove_domain(&project_id, &domain_id) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DataTypeRequest {
+    def_key: String,
+    def_name: String,
+    types: std::collections::BTreeMap<String, String>,
+}
+
+impl From<DataTypeRequest> for DataTypeEdit {
+    fn from(request: DataTypeRequest) -> Self {
+        Self {
+            def_key: request.def_key,
+            def_name: request.def_name,
+            types: request.types,
+        }
+    }
+}
+
+async fn create_data_type(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<DataTypeRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = DataTypeEdit::from(payload);
+    match state.store.add_data_type(&project_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn update_data_type(
+    State(state): State<AppState>,
+    Path((project_id, type_id)): Path<(String, String)>,
+    payload: Result<Json<DataTypeRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = DataTypeEdit::from(payload);
+    match state.store.update_data_type(&project_id, &type_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_data_type(
+    State(state): State<AppState>,
+    Path((project_id, type_id)): Path<(String, String)>,
+) -> Response {
+    match state.store.remove_data_type(&project_id, &type_id) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ViewFieldRequest {
+    def_key: String,
+    def_name: String,
+    comment: String,
+    ref_entity: String,
+    ref_entity_field: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ViewRequest {
+    def_key: String,
+    def_name: String,
+    comment: String,
+    fields: Vec<ViewFieldRequest>,
+}
+
+impl From<ViewRequest> for ViewEdit {
+    fn from(request: ViewRequest) -> Self {
+        Self {
+            def_key: request.def_key,
+            def_name: request.def_name,
+            comment: request.comment,
+            fields: request
+                .fields
+                .into_iter()
+                .map(|field| ViewFieldEdit {
+                    def_key: field.def_key,
+                    def_name: field.def_name,
+                    comment: field.comment,
+                    ref_entity: field.ref_entity,
+                    ref_entity_field: field.ref_entity_field,
+                })
+                .collect(),
+        }
+    }
+}
+
+async fn create_view(
+    State(state): State<AppState>,
+    Path(project_id): Path<String>,
+    payload: Result<Json<ViewRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = ViewEdit::from(payload);
+    match state.store.add_view(&project_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::CREATED),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn update_view(
+    State(state): State<AppState>,
+    Path((project_id, view_id)): Path<(String, String)>,
+    payload: Result<Json<ViewRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(payload)) = payload else {
+        return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
+    };
+    let edit = ViewEdit::from(payload);
+    match state.store.update_view(&project_id, &view_id, &edit) {
+        Ok(view) => project_payload_response(&view, StatusCode::OK),
+        Err(error) => table_error_response(error),
+    }
+}
+
+async fn delete_view(
+    State(state): State<AppState>,
+    Path((project_id, view_id)): Path<(String, String)>,
+) -> Response {
+    match state.store.remove_view(&project_id, &view_id) {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
         Err(error) => table_error_response(error),
     }

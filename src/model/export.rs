@@ -11,6 +11,7 @@ pub fn export_model_json(
     project_description: &str,
     database_specs: &[DatabaseSpec],
     schema_overrides: &SchemaOverrides,
+    data_overrides: &ProjectDataOverrides,
 ) -> Result<String, String> {
     let mut root: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))
         .map_err(|err| format!("JSON 格式不正确：{err}"))?;
@@ -27,6 +28,7 @@ pub fn export_model_json(
     );
     apply_database_overrides(root_obj, database_specs)?;
     apply_schema_overrides(root_obj, schema_overrides);
+    apply_project_data_overrides(root_obj, data_overrides);
     strip_sensitive_fields(&mut root);
     serde_json::to_string_pretty(&root).map_err(|err| err.to_string())
 }
@@ -279,7 +281,7 @@ fn export_added_field(field: &AddedFieldSpec) -> Value {
     map.insert("defKey".to_string(), Value::String(field.key.clone()));
     map.insert("defName".to_string(), Value::String(field.name.clone()));
     map.insert("comment".to_string(), Value::String(field.comment.clone()));
-    map.insert("domain".to_string(), Value::String(String::new()));
+    map.insert("domain".to_string(), Value::String(field.domain.clone()));
     map.insert("type".to_string(), Value::String(field.data_type.clone()));
     map.insert("len".to_string(), Value::String(field.length.clone()));
     map.insert("scale".to_string(), Value::String(field.scale.clone()));
@@ -294,7 +296,7 @@ fn export_added_field(field: &AddedFieldSpec) -> Value {
         Value::String(field.default_value.clone()),
     );
     map.insert("hideInGraph".to_string(), Value::Bool(false));
-    map.insert("refDict".to_string(), Value::String(String::new()));
+    map.insert("refDict".to_string(), Value::String(field.dict.clone()));
     map.insert("extProps".to_string(), Value::Object(Map::new()));
     Value::Object(map)
 }
@@ -334,6 +336,23 @@ fn apply_field_override_to_value(field: &mut Map<String, Value>, spec: &FieldOve
     if let Some(scale) = &spec.scale {
         field.insert("scale".to_string(), Value::String(scale.trim().to_string()));
     }
+    if let Some(domain) = &spec.domain {
+        field.insert(
+            "domain".to_string(),
+            Value::String(domain.trim().to_string()),
+        );
+        // 绑定数据域且未指定显式类型时，清空原始显式类型，保证导入后仍按
+        // 数据域在当前数据库方言下的映射解析（与运行期的域优先语义一致）。
+        if !domain.trim().is_empty() && spec.data_type.is_none() {
+            field.insert("type".to_string(), Value::String(String::new()));
+        }
+    }
+    if let Some(dict) = &spec.dict {
+        field.insert(
+            "refDict".to_string(),
+            Value::String(dict.trim().to_string()),
+        );
+    }
 }
 
 fn export_added_table(spec: &AddedTableSpec) -> Value {
@@ -360,7 +379,19 @@ fn export_added_table(spec: &AddedTableSpec) -> Value {
     map.insert("properties".to_string(), Value::Object(Map::new()));
     map.insert("env".to_string(), Value::Object(Map::new()));
     map.insert("fields".to_string(), Value::Array(fields));
-    map.insert("indexes".to_string(), Value::Array(Vec::new()));
+    let field_ids: HashMap<String, String> = spec
+        .fields
+        .iter()
+        .filter(|field| !field.key.trim().is_empty() && !field.id.trim().is_empty())
+        .map(|field| (field.key.trim().to_string(), field.id.trim().to_string()))
+        .collect();
+    let indexes: Vec<Value> = spec
+        .indexes
+        .iter()
+        .filter(|index| !index.key.trim().is_empty())
+        .filter_map(|index| export_index_value(index, &field_ids))
+        .collect();
+    map.insert("indexes".to_string(), Value::Array(indexes));
     map.insert("correlations".to_string(), Value::Array(Vec::new()));
     map.insert("notes".to_string(), Value::Object(Map::new()));
     Value::Object(map)
@@ -380,6 +411,24 @@ fn apply_table_override_to_entity(entity: &mut Map<String, Value>, spec: &TableO
             "defName".to_string(),
             Value::String(name.trim().to_string()),
         );
+    }
+    if let Some(comment) = spec.comment.as_deref() {
+        entity.insert(
+            "comment".to_string(),
+            Value::String(comment.trim().to_string()),
+        );
+    }
+    if let Some(properties) = spec.properties.as_ref() {
+        let mut map = Map::new();
+        for item in properties {
+            if !item.key.trim().is_empty() {
+                map.insert(
+                    item.key.trim().to_string(),
+                    Value::String(item.value.clone()),
+                );
+            }
+        }
+        entity.insert("properties".to_string(), Value::Object(map));
     }
 
     let fields = ensure_array_mut(entity, "fields");
@@ -405,6 +454,99 @@ fn apply_table_override_to_entity(entity: &mut Map<String, Value>, spec: &TableO
             fields.push(export_added_field(added));
         }
     }
+
+    // Indexes: hide deleted raw indexes, apply overrides and append custom ones.
+    let field_ids: HashMap<String, String> = fields
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|obj| {
+            let key = value_str(obj, "defKey").trim();
+            let id = value_str(obj, "id").trim();
+            if key.is_empty() || id.is_empty() {
+                None
+            } else {
+                Some((key.to_string(), id.to_string()))
+            }
+        })
+        .collect();
+    let deleted_indexes: HashSet<String> = spec
+        .deleted_indexes
+        .iter()
+        .map(|key| key.trim().to_lowercase())
+        .filter(|key| !key.is_empty())
+        .collect();
+    let mut raw_indexes: Vec<Value> = entity
+        .get("indexes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    raw_indexes.retain(|value| {
+        value
+            .as_object()
+            .map(|obj| !deleted_indexes.contains(&value_str(obj, "defKey").trim().to_lowercase()))
+            .unwrap_or(true)
+    });
+    for index_value in raw_indexes.iter_mut() {
+        let Some(obj) = index_value.as_object() else {
+            continue;
+        };
+        let original_key = value_str(obj, "defKey").trim().to_string();
+        if let Some(replacement) = spec
+            .index_overrides
+            .iter()
+            .find(|item| item.original_key.trim().eq_ignore_ascii_case(&original_key))
+        {
+            let index = Index {
+                key: replacement.key.clone(),
+                caption: replacement.caption.clone(),
+                unique: replacement.unique,
+                comment: replacement.comment.clone(),
+                fields: replacement.fields.clone(),
+            };
+            *index_value =
+                export_index_value(&index, &field_ids).unwrap_or_else(|| index_value.clone());
+        }
+    }
+    let mut all_indexes = raw_indexes;
+    for added in &spec.added_indexes {
+        if !added.key.trim().is_empty() {
+            all_indexes.push(export_index_value(added, &field_ids).unwrap_or(Value::Null));
+        }
+    }
+    all_indexes.retain(|value| !value.is_null());
+    entity.insert("indexes".to_string(), Value::Array(all_indexes));
+}
+
+fn export_index_value(index: &Index, field_ids: &HashMap<String, String>) -> Option<Value> {
+    let key = index.key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let fields: Vec<Value> = index
+        .fields
+        .iter()
+        .filter(|field| !field.key.trim().is_empty())
+        .map(|field| {
+            let field_key = field.key.trim();
+            let field_id = field_ids
+                .get(field_key)
+                .cloned()
+                .unwrap_or_else(|| field_key.to_string());
+            json!({
+                "fieldDefKey": field_id,
+                "ascOrDesc": if field.order.trim().eq_ignore_ascii_case("D") { "D" } else { "A" },
+                "id": format!("dbManer-index-field-{}-{}", key, field_key),
+            })
+        })
+        .collect();
+    Some(json!({
+        "defKey": key,
+        "defName": index.caption.trim(),
+        "unique": index.unique,
+        "comment": index.comment.trim(),
+        "fields": fields,
+        "id": format!("dbManer-index-{}", key),
+    }))
 }
 
 fn compute_raw_group_maps(
@@ -602,6 +744,139 @@ fn apply_schema_overrides(root: &mut Map<String, Value>, overrides: &SchemaOverr
     *ensure_array_mut(root, "entities") = retained;
     apply_group_moves(root, &raw_group_by_id, &moves);
     apply_relation_overrides_export(root, overrides);
+}
+
+fn apply_project_data_overrides(root: &mut Map<String, Value>, data: &ProjectDataOverrides) {
+    if let Some(dicts) = &data.dicts {
+        let items: Vec<Value> = dicts
+            .iter()
+            .map(|dict| {
+                let items: Vec<Value> = dict
+                    .items
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "id": item.id,
+                            "defKey": item.def_key,
+                            "defName": item.def_name,
+                            "sort": item.sort,
+                            "parentKey": item.parent_key,
+                            "intro": item.intro,
+                            "enabled": item.enabled,
+                            "attr1": item.attr1,
+                            "attr2": item.attr2,
+                            "attr3": item.attr3,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": dict.id,
+                    "defKey": dict.def_key,
+                    "defName": dict.def_name,
+                    "sort": "",
+                    "intro": dict.intro,
+                    "items": items,
+                })
+            })
+            .collect();
+        root.insert("dicts".to_string(), Value::Array(items));
+    }
+    if let Some(domains) = &data.domains {
+        let items: Vec<Value> = domains
+            .iter()
+            .map(|domain| {
+                json!({
+                    "id": domain.id,
+                    "defKey": domain.def_key,
+                    "defName": domain.def_name,
+                    "applyFor": domain.apply_for,
+                    "len": domain.len,
+                    "scale": domain.scale,
+                    "uiHint": "",
+                })
+            })
+            .collect();
+        root.insert("domains".to_string(), Value::Array(items));
+    }
+    if let Some(mappings) = &data.data_types {
+        if !root.get("dataTypeMapping").is_some_and(Value::is_object) {
+            root.insert("dataTypeMapping".to_string(), json!({ "mappings": [] }));
+        }
+        if let Some(mapping_obj) = root
+            .get_mut("dataTypeMapping")
+            .and_then(Value::as_object_mut)
+        {
+            let items: Vec<Value> = mappings
+                .iter()
+                .map(|mapping| {
+                    let mut obj = Map::new();
+                    obj.insert("id".to_string(), Value::String(mapping.id.clone()));
+                    obj.insert("defKey".to_string(), Value::String(mapping.def_key.clone()));
+                    obj.insert(
+                        "defName".to_string(),
+                        Value::String(mapping.def_name.clone()),
+                    );
+                    for (support_id, value) in &mapping.engine_types {
+                        obj.insert(support_id.clone(), Value::String(value.clone()));
+                    }
+                    Value::Object(obj)
+                })
+                .collect();
+            mapping_obj.insert("mappings".to_string(), Value::Array(items));
+        }
+    }
+    if let Some(views) = &data.views {
+        let (table_ids, field_ids) = collect_export_table_identities(root);
+        let items: Vec<Value> = views
+            .iter()
+            .map(|view| {
+                let fields: Vec<Value> = view
+                    .fields
+                    .iter()
+                    .map(|field| {
+                        let table_key = field.ref_entity.trim().to_string();
+                        let field_key = field.ref_entity_field.trim().to_string();
+                        let ref_entity = table_ids
+                            .get(&table_key)
+                            .cloned()
+                            .unwrap_or_else(|| table_key.clone());
+                        let ref_entity_field = field_ids
+                            .get(&(table_key.clone(), field_key.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| field_key.clone());
+                        json!({
+                            "id": field.id,
+                            "defKey": field.def_key,
+                            "defName": field.def_name,
+                            "comment": field.comment,
+                            "type": field.data_type,
+                            "len": field.length,
+                            "scale": field.scale,
+                            "primaryKey": field.primary_key,
+                            "notNull": field.not_null,
+                            "autoIncrement": field.auto_increment,
+                            "defaultValue": field.default_value,
+                            "refEntity": ref_entity,
+                            "refEntityField": ref_entity_field,
+                            "refDict": "",
+                            "domain": "",
+                            "hideInGraph": false,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": view.id,
+                    "defKey": view.def_key,
+                    "defName": view.def_name,
+                    "comment": view.comment,
+                    "properties": {},
+                    "headers": [],
+                    "fields": fields,
+                })
+            })
+            .collect();
+        root.insert("views".to_string(), Value::Array(items));
+    }
 }
 
 fn collect_export_table_identities(

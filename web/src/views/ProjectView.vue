@@ -3,6 +3,8 @@ import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router';
 import {
   ArrowRightOutlined,
+  BookOutlined,
+  BuildOutlined,
   ContainerOutlined,
   CalendarOutlined,
   ClockCircleOutlined,
@@ -10,8 +12,10 @@ import {
   DeleteOutlined,
   DownloadOutlined,
   EditOutlined,
+  EyeOutlined,
   PlusOutlined,
   ReloadOutlined,
+  TagOutlined,
   AlertOutlined,
   ExclamationCircleOutlined,
 } from '@ant-design/icons-vue';
@@ -24,8 +28,11 @@ import {
   loadHome,
   loadProject,
   openAddDatabaseModal,
+  openAssetFormModal,
+  openDeleteAssetModal,
   openDeleteDatabaseModal,
   openDeleteProjectModal,
+  projectModelData,
   startRename,
   store,
   submitRename,
@@ -50,7 +57,29 @@ const stats = computed(() => [
   { icon: 'table', value: project.value?.tableCount || 0, label: '数据表' },
   { icon: 'columns', value: project.value?.fieldCount || 0, label: '字段总数' },
   { icon: 'link', value: project.value?.relationCount || 0, label: '关联关系' },
+  { icon: 'columns', value: project.value?.dictCount || 0, label: '数据字典' },
+  { icon: 'columns', value: project.value?.domainCount || 0, label: '数据域' },
+  { icon: 'columns', value: project.value?.viewCount || 0, label: '多表透视' },
 ]);
+
+const modelData = computed(() => projectModelData());
+const dictionaries = computed(() => modelData.value.dictionaries);
+const domains = computed(() => modelData.value.domains);
+const dataTypes = computed(() => modelData.value.dataTypes);
+const views = computed(() => modelData.value.views);
+const modelTab = ref('dicts');
+
+function typeNameOf(applyFor) {
+  const key = String(applyFor || '').trim();
+  if (!key) return '—';
+  const found = dataTypes.value.find((item) => item.id === key || item.defKey === key);
+  if (!found) return key;
+  return found.defName ? `${found.defKey} · ${found.defName}` : found.defKey || key;
+}
+
+function typeMappingCount(dataType) {
+  return Object.keys(dataType.engineTypes || {}).length;
+}
 
 async function ensureProject() {
   if (store.project.id !== pid.value || store.project.status === 'idle') {
@@ -239,6 +268,21 @@ async function exportProject() {
   } finally {
     exporting.value = false;
   }
+}
+
+function handleAddAsset(kind) {
+  if (project.value) openAssetFormModal(kind, project.value.id, null);
+}
+
+function handleEditAsset(kind, asset) {
+  if (project.value) openAssetFormModal(kind, project.value.id, asset);
+}
+
+function handleDeleteAsset(kind, asset, label) {
+  if (!project.value) return;
+  const id = asset.id || asset.defKey;
+  const name = asset.defName || asset.defKey || id;
+  openDeleteAssetModal(kind, project.value.id, id, `${name}${label ? `（${label}）` : ''}`);
 }
 
 function onDatabaseDeleted(targetPid) {
@@ -433,6 +477,196 @@ function onDatabaseDeleted(targetPid) {
               <strong>暂无数据库</strong>
               <span>点击右上角「新增数据库」添加一个数据库。</span>
             </div>
+          </section>
+
+          <section class="panel project-model-panel">
+            <div class="panel-head">
+              <h2 class="panel-title"><BuildOutlined />模型数据</h2>
+              <span class="panel-note">MODEL ASSETS</span>
+            </div>
+            <a-tabs v-model:active-key="modelTab" class="model-tabs">
+              <a-tab-pane key="dicts">
+                <template #tab>
+                  <span><BookOutlined />数据字典 <span class="tab-count">{{ dictionaries.length }}</span></span>
+                </template>
+                <div class="model-tab-toolbar">
+                  <span class="panel-note">数据字典用于维护字段的枚举取值。</span>
+                  <a-button size="small" type="primary" @click="handleAddAsset('dict')">
+                    <template #icon><PlusOutlined /></template>
+                    新增数据字典
+                  </a-button>
+                </div>
+                <div v-if="dictionaries.length" class="model-asset-list">
+                  <div v-for="dict in dictionaries" :key="dict.id" class="model-asset-row">
+                    <div class="model-asset-main">
+                      <div class="model-asset-title">
+                        <code>{{ dict.defKey }}</code>
+                        <span v-if="dict.defName" class="model-asset-name">{{ dict.defName }}</span>
+                        <span class="model-asset-meta">{{ (dict.items || []).length }} 个条目</span>
+                      </div>
+                      <div v-if="dict.intro" class="model-asset-desc">{{ dict.intro }}</div>
+                      <div v-if="(dict.items || []).length" class="model-asset-chips">
+                        <span v-for="item in (dict.items || []).slice(0, 12)" :key="item.defKey" class="model-chip">
+                          <code>{{ item.defKey }}</code>{{ item.defName ? ` · ${item.defName}` : '' }}
+                        </span>
+                        <span v-if="(dict.items || []).length > 12" class="dash">等 {{ dict.items.length }} 项</span>
+                      </div>
+                    </div>
+                    <div class="row-actions">
+                      <a-tooltip title="编辑数据字典">
+                        <a-button type="text" size="small" @click="handleEditAsset('dict', dict)">
+                          <template #icon><EditOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                      <a-tooltip title="删除数据字典">
+                        <a-button type="text" size="small" danger @click="handleDeleteAsset('dict', dict)">
+                          <template #icon><DeleteOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="inline-empty">
+                  <strong>暂无数据字典</strong>
+                  <span>点击右上角「新增数据字典」创建枚举字典。</span>
+                </div>
+              </a-tab-pane>
+
+              <a-tab-pane key="domains">
+                <template #tab>
+                  <span><TagOutlined />数据域 <span class="tab-count">{{ domains.length }}</span></span>
+                </template>
+                <div class="model-tab-toolbar">
+                  <span class="panel-note">数据域统一同业务含义字段的基础类型与长度，并按数据库方言映射。</span>
+                  <a-button size="small" type="primary" @click="handleAddAsset('domain')">
+                    <template #icon><PlusOutlined /></template>
+                    新增数据域
+                  </a-button>
+                </div>
+                <div v-if="domains.length" class="model-asset-list">
+                  <div v-for="domain in domains" :key="domain.id" class="model-asset-row">
+                    <div class="model-asset-main">
+                      <div class="model-asset-title">
+                        <code>{{ domain.defKey }}</code>
+                        <span v-if="domain.defName" class="model-asset-name">{{ domain.defName }}</span>
+                        <span class="model-asset-meta">基础类型：{{ typeNameOf(domain.applyFor) }}</span>
+                        <span v-if="domain.len || domain.scale" class="model-asset-meta">
+                          长度 {{ domain.len || '—' }}<template v-if="domain.scale"> / 精度 {{ domain.scale }}</template>
+                        </span>
+                      </div>
+                    </div>
+                    <div class="row-actions">
+                      <a-tooltip title="编辑数据域">
+                        <a-button type="text" size="small" @click="handleEditAsset('domain', domain)">
+                          <template #icon><EditOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                      <a-tooltip title="删除数据域">
+                        <a-button type="text" size="small" danger @click="handleDeleteAsset('domain', domain)">
+                          <template #icon><DeleteOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="inline-empty">
+                  <strong>暂无数据域</strong>
+                  <span>点击右上角「新增数据域」创建可复用的字段类型模板。</span>
+                </div>
+              </a-tab-pane>
+
+              <a-tab-pane key="datatypes">
+                <template #tab>
+                  <span><DatabaseOutlined />基础数据类型 <span class="tab-count">{{ dataTypes.length }}</span></span>
+                </template>
+                <div class="model-tab-toolbar">
+                  <span class="panel-note">基础数据类型按各数据库方言映射为物理类型，数据域通过它解析字段类型。</span>
+                  <a-button size="small" type="primary" @click="handleAddAsset('datatype')">
+                    <template #icon><PlusOutlined /></template>
+                    新增数据类型
+                  </a-button>
+                </div>
+                <div v-if="dataTypes.length" class="model-asset-list">
+                  <div v-for="item in dataTypes" :key="item.id" class="model-asset-row">
+                    <div class="model-asset-main">
+                      <div class="model-asset-title">
+                        <code>{{ item.defKey }}</code>
+                        <span v-if="item.defName" class="model-asset-name">{{ item.defName }}</span>
+                        <span class="model-asset-meta">{{ typeMappingCount(item) }} 个数据库映射</span>
+                      </div>
+                      <div v-if="typeMappingCount(item)" class="model-asset-chips">
+                        <span v-for="(value, key) in item.engineTypes" :key="key" class="model-chip">
+                          <code>{{ value }}</code>
+                        </span>
+                      </div>
+                    </div>
+                    <div class="row-actions">
+                      <a-tooltip title="编辑基础数据类型">
+                        <a-button type="text" size="small" @click="handleEditAsset('datatype', item)">
+                          <template #icon><EditOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                      <a-tooltip title="删除基础数据类型">
+                        <a-button type="text" size="small" danger @click="handleDeleteAsset('datatype', item)">
+                          <template #icon><DeleteOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="inline-empty">
+                  <strong>暂无基础数据类型</strong>
+                  <span>点击右上角「新增数据类型」维护数据库方言映射。</span>
+                </div>
+              </a-tab-pane>
+
+              <a-tab-pane key="views">
+                <template #tab>
+                  <span><EyeOutlined />多表透视 <span class="tab-count">{{ views.length }}</span></span>
+                </template>
+                <div class="model-tab-toolbar">
+                  <span class="panel-note">多表透视从多张数据表挑选字段组合成逻辑视图。</span>
+                  <a-button size="small" type="primary" @click="handleAddAsset('view')">
+                    <template #icon><PlusOutlined /></template>
+                    新增多表透视
+                  </a-button>
+                </div>
+                <div v-if="views.length" class="model-asset-list">
+                  <div v-for="view in views" :key="view.id" class="model-asset-row">
+                    <div class="model-asset-main">
+                      <div class="model-asset-title">
+                        <code>{{ view.defKey }}</code>
+                        <span v-if="view.defName" class="model-asset-name">{{ view.defName }}</span>
+                        <span class="model-asset-meta">{{ (view.fields || []).length }} 个字段</span>
+                      </div>
+                      <div v-if="view.comment" class="model-asset-desc">{{ view.comment }}</div>
+                      <div v-if="(view.fields || []).length" class="model-asset-chips">
+                        <span v-for="field in (view.fields || []).slice(0, 12)" :key="field.defKey" class="model-chip">
+                          <code>{{ field.defKey }}</code>
+                          <template v-if="field.refEntity"> ← {{ field.refEntity }}{{ field.refEntityField ? `.${field.refEntityField}` : '' }}</template>
+                        </span>
+                      </div>
+                    </div>
+                    <div class="row-actions">
+                      <a-tooltip title="编辑多表透视">
+                        <a-button type="text" size="small" @click="handleEditAsset('view', view)">
+                          <template #icon><EditOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                      <a-tooltip title="删除多表透视">
+                        <a-button type="text" size="small" danger @click="handleDeleteAsset('view', view)">
+                          <template #icon><DeleteOutlined /></template>
+                        </a-button>
+                      </a-tooltip>
+                    </div>
+                  </div>
+                </div>
+                <div v-else class="inline-empty">
+                  <strong>暂无多表透视</strong>
+                  <span>点击右上角「新增多表透视」组合多张表的字段。</span>
+                </div>
+              </a-tab-pane>
+            </a-tabs>
           </section>
         </template>
       </div>

@@ -35,6 +35,14 @@
   - 选中表后显示「字段结构 / 索引 / 关联关系 / 表信息」四个页签，包含字段类型、长度／精度、主键、非空、自增、默认值、备注、索引字段与排序、关系图字段关联等。
   - 字段列表支持二次筛选。
   - 数据域类型按数据库引擎映射：例如 `DateTime` 数据域在 MySQL 下显示 `DATETIME`，在 GBase 8s 下显示 `DATE`。
+- **结构编辑增强（P0 能力）**：
+  - **索引增删改**：数据表详情「索引」页签支持新增、编辑、删除索引，维护索引名、显示名称、唯一约束、备注以及按顺序排列的索引字段与升降序；原始表和新建表均支持。
+  - **表注释与自定义属性编辑**：「编辑表」弹窗可修改表注释与自定义属性（属性名 / 属性值增删改）；「表信息」页签展示更新后的注释与属性。
+  - **字段数据域 / 数据字典绑定**：字段编辑弹窗可选择数据域与数据字典；绑定数据域后字段类型按当前数据库引擎从基础数据类型映射解析，清空数据域会保留当前显示类型为显式类型。
+  - **数据字典**：项目概览「模型数据」中可新增、编辑、删除字典及字典条目（条目代码、名称、父条目、排序、是否启用、说明等）。
+  - **数据域与基础数据类型管理**：可维护数据域（代码、名称、基础数据类型、长度、精度）与基础数据类型（逻辑类型到各数据库物理类型的映射）；删除数据域 / 字典会同步清理字段上的绑定。
+  - **多表透视（视图）**：可从多张数据表挑选字段组合成视图（字段代码、显示名称、来源表与来源字段），支持新增、编辑、删除。
+  - 以上 P0 数据均以覆盖层保存在项目 `state.json` 中（原始模型 JSON 不改写），导出时合并写回 `indexes` / `comment` / `properties` / `domain` / `refDict` / `dicts` / `domains` / `dataTypeMapping` / `views`，并已纳入 Git 同步的字段级冲突对比与自定义合并。
 - **细节体验**：深链接、浏览器前进 / 后退、一键复制表名 / 字段名、Toast 提示、键盘快捷键（`/` 聚焦搜索、`Esc` 清除搜索或关闭抽屉、左右方向键切换页签）、404／加载失败重试页面。
 - **导入反馈**：多文件逐个导入并显示进度；导入结束后汇总新增项目、重复跳过和失败原因（如 JSON 格式错误、根节点不是对象）。
 - **持久化**：项目保存在本地项目库，重启后自动恢复。
@@ -222,6 +230,11 @@ dbv/
 | `POST /api/projects/{id}/tables/{tableKey}/fields` | 在表中新增字段。请求体 `{ "key": "字段名", "name": "中文名称", "comment": "备注", "dataType": "VARCHAR", "length": "64", "scale": "", "primaryKey": false, "notNull": true, "autoIncrement": false, "defaultValue": "" }`；`key` 必填且表内唯一；成功返回 `201` 和 `{ project, databases }` |
 | `PATCH /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}` | 编辑字段（字段名、中文名称、数据类型、长度／精度、约束、默认值、备注），请求体同上；成功返回 `{ project, databases }` |
 | `DELETE /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}` | 删除字段；成功返回 `{ project, databases }` |
+| `POST /api/projects/{id}/tables/{tableKey}/indexes`、`PATCH / DELETE .../indexes/{indexKey}` | 新增 / 编辑 / 删除索引（索引名、显示名称、唯一约束、备注、字段与升降序） |
+| `POST /api/projects/{id}/dicts`、`PATCH / DELETE /api/projects/{id}/dicts/{dictId}` | 数据字典与字典条目新增 / 编辑 / 删除 |
+| `POST /api/projects/{id}/domains`、`PATCH / DELETE /api/projects/{id}/domains/{domainId}` | 数据域新增 / 编辑 / 删除 |
+| `POST /api/projects/{id}/data-types`、`PATCH / DELETE /api/projects/{id}/data-types/{typeId}` | 基础数据类型（数据库方言映射）新增 / 编辑 / 删除 |
+| `POST /api/projects/{id}/views`、`PATCH / DELETE /api/projects/{id}/views/{viewId}` | 多表透视（视图）新增 / 编辑 / 删除 |
 | `POST /api/projects/{id}/relations` | 新增关联关系。请求体 `{ "relation": "1:n", "diagram": "关系图名称", "sourceTable": "源表", "sourceField": "源字段", "targetTable": "目标表", "targetField": "目标字段" }`；源 / 目标表与字段必须存在；成功返回 `201` 和 `{ project, databases }` |
 | `PATCH /api/projects/{id}/relations/{relationId}` | 编辑关联关系，请求体同上；成功返回 `{ project, databases }` |
 | `DELETE /api/projects/{id}/relations/{relationId}` | 删除关联关系；成功返回 `{ project, databases }` |

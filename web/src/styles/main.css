@@ -990,3 +990,43 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
   border-radius: 50%; animation: app-restart-spin 0.8s linear infinite;
 }
 @keyframes app-restart-spin { to { transform: rotate(360deg); } }
+
+/* P0 modeling assets panels */
+.project-model-panel { margin-top: 22px; }
+.project-model-panel .model-tabs { padding: 14px 18px 18px; }
+.model-tabs .ant-tabs-nav { margin-bottom: 12px; }
+.model-tab-toolbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; margin-bottom: 12px; flex-wrap: wrap;
+}
+.model-asset-list { display: flex; flex-direction: column; gap: 8px; }
+.model-asset-row {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: 10px; background: var(--surface);
+}
+.model-asset-main { min-width: 0; flex: 1; }
+.model-asset-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.model-asset-name { font-weight: 600; }
+.model-asset-meta { font-size: 12px; color: var(--muted); }
+.model-asset-desc { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.model-asset-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.model-chip {
+  font-size: 11px; padding: 2px 8px; border-radius: 999px;
+  background: rgba(0, 0, 0, 0.045); color: var(--muted);
+}
+.dict-item-row {
+  display: grid; grid-template-columns: 1fr 1fr 1fr 80px auto auto;
+  gap: 6px; align-items: center;
+}
+.dict-item-intro { grid-column: 1 / -1; }
+.view-field-row {
+  display: grid; grid-template-columns: 1fr 1fr 1fr 1fr auto;
+  gap: 6px; align-items: center;
+}
+.props-editor { display: flex; flex-direction: column; gap: 8px; }
+.props-editor-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+.prop-row { display: flex; align-items: center; gap: 8px; }
+.prop-row > .ant-select,
+.prop-row > .ant-input { flex: 1; }
+.index-meta-group { display: inline-flex; align-items: center; gap: 6px; }

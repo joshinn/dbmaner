@@ -29,6 +29,8 @@ pub struct ProjectInfo {
     pub field_count: usize,
     pub group_count: usize,
     pub domain_count: usize,
+    pub dict_count: usize,
+    pub view_count: usize,
     pub index_count: usize,
     pub relation_count: usize,
 }
@@ -108,8 +110,8 @@ pub struct GroupDetail {
     pub tables: Vec<Table>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Property {
     pub key: String,
     pub value: String,
@@ -130,25 +132,41 @@ pub struct Field {
     pub scale: String,
     /// `explicit`, `domain` or `unknown`.
     pub type_origin: String,
+    pub domain_id: String,
     pub domain_key: String,
     pub domain_name: String,
+    pub dict_id: String,
+    pub dict_key: String,
+    pub dict_name: String,
     pub primary_key: bool,
     pub not_null: bool,
     pub auto_increment: bool,
     pub default_value: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct IndexField {
     pub key: String,
     /// `A` (ascending) or `D` (descending).
     pub order: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Index {
+    pub key: String,
+    pub caption: String,
+    pub unique: bool,
+    pub comment: String,
+    pub fields: Vec<IndexField>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct IndexOverrideSpec {
+    /// Key of the index in the original JSON.
+    pub original_key: String,
     pub key: String,
     pub caption: String,
     pub unique: bool,
@@ -272,6 +290,8 @@ pub struct AddedTableSpec {
     pub comment: String,
     pub group_id: String,
     pub fields: Vec<AddedFieldSpec>,
+    pub indexes: Vec<Index>,
+    pub properties: Vec<Property>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -288,6 +308,10 @@ pub struct AddedFieldSpec {
     pub not_null: bool,
     pub auto_increment: bool,
     pub default_value: String,
+    /// Bound domain id (empty = unbound).
+    pub domain: String,
+    /// Bound dictionary id (empty = unbound).
+    pub dict: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -307,6 +331,12 @@ pub struct FieldOverrideSpec {
     pub not_null: bool,
     pub auto_increment: bool,
     pub default_value: String,
+    /// Domain binding override; `Some("")` clears the raw binding, `None`
+    /// keeps the raw `domain`.
+    pub domain: Option<String>,
+    /// Dictionary binding override; `Some("")` clears the raw `refDict`,
+    /// `None` keeps the raw value.
+    pub dict: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -320,13 +350,151 @@ pub struct TableOverrideSpec {
     pub name: Option<String>,
     /// Target group id; `None` keeps the raw group.
     pub group_id: Option<String>,
+    /// Table comment override; `None` keeps the raw comment.
+    pub comment: Option<String>,
+    /// Custom properties override; `None` keeps the raw properties.
+    pub properties: Option<Vec<Property>>,
     /// Original field keys hidden from the table.
     pub deleted_fields: Vec<String>,
     pub field_overrides: Vec<FieldOverrideSpec>,
     pub added_fields: Vec<AddedFieldSpec>,
+    /// Original index keys hidden from the table.
+    pub deleted_indexes: Vec<String>,
+    /// Edits applied to original indexes (keyed by `original_key`).
+    pub index_overrides: Vec<IndexOverrideSpec>,
+    /// Indexes created in dbManer.
+    pub added_indexes: Vec<Index>,
+}
+
+/// Dictionary entry definition (project-level model data).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DictItemDef {
+    pub id: String,
+    pub def_key: String,
+    pub def_name: String,
+    pub parent_key: String,
+    pub sort: String,
+    pub intro: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub attr1: String,
+    pub attr2: String,
+    pub attr3: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn null_bool_as_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or(true))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DictDef {
+    pub id: String,
+    pub def_key: String,
+    pub def_name: String,
+    pub intro: String,
+    pub items: Vec<DictItemDef>,
+}
+
+/// Data domain definition (project-level model data).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DomainDef {
+    pub id: String,
+    pub def_key: String,
+    pub def_name: String,
+    pub apply_for: String,
+    pub len: String,
+    pub scale: String,
+}
+
+/// Basic data type mapping definition: one logical type mapped per database
+/// type id (flattened into the JSON object like PDManer does).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DataTypeMappingDef {
+    pub id: String,
+    pub def_key: String,
+    pub def_name: String,
+    pub engine_types: BTreeMap<String, String>,
+}
+
+/// A field belonging to a multi-table view.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewFieldDef {
+    pub id: String,
+    pub def_key: String,
+    pub def_name: String,
+    pub comment: String,
+    #[serde(rename = "type")]
+    pub data_type: String,
+    #[serde(rename = "len")]
+    pub length: String,
+    pub scale: String,
+    pub primary_key: bool,
+    pub not_null: bool,
+    pub auto_increment: bool,
+    pub default_value: String,
+    /// Referenced table key.
+    pub ref_entity: String,
+    /// Referenced field key.
+    pub ref_entity_field: String,
+}
+
+/// Multi-table view definition (project-level model data).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewDef {
+    pub id: String,
+    pub def_key: String,
+    pub def_name: String,
+    pub comment: String,
+    pub fields: Vec<ViewFieldDef>,
+}
+
+/// Project-level model data overrides.  `None` means "derive from the raw
+/// imported model JSON"; `Some(list)` replaces that list entirely.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProjectDataOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dicts: Option<Vec<DictDef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<DomainDef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_types: Option<Vec<DataTypeMappingDef>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views: Option<Vec<ViewDef>>,
+}
+
+impl ProjectDataOverrides {
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.dicts.is_none()
+            && self.domains.is_none()
+            && self.data_types.is_none()
+            && self.views.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TypeSupportDef {
+    pub id: String,
+    pub def_key: String,
 }
 
 impl SchemaOverrides {
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.deleted_tables.is_empty()
             && self.added_tables.is_empty()
@@ -351,6 +519,18 @@ pub struct ModelData {
     pub databases: Vec<DatabaseRecord>,
     /// Schema overrides applied when this model was built.
     pub schema_overrides: SchemaOverrides,
+    /// Project-level model data overrides applied when this model was built.
+    pub project_data: ProjectDataOverrides,
+    /// Effective dictionaries (raw or overridden).
+    pub dictionaries: Vec<DictDef>,
+    /// Effective data domains (raw or overridden).
+    pub domains: Vec<DomainDef>,
+    /// Effective basic data type mappings (raw or overridden).
+    pub data_types: Vec<DataTypeMappingDef>,
+    /// Effective multi-table views (raw or overridden).
+    pub views: Vec<ViewDef>,
+    /// Database type supports (`profile.dataTypeSupports`).
+    pub type_supports: Vec<TypeSupportDef>,
     /// Raw `profile.dataTypeSupports`: support defKey -> type id.
     pub type_support_ids: HashMap<String, String>,
 }
@@ -442,6 +622,10 @@ struct RawModel {
     #[serde(deserialize_with = "null_as_default")]
     domains: Vec<RawDomain>,
     #[serde(deserialize_with = "null_as_default")]
+    dicts: Vec<RawDict>,
+    #[serde(deserialize_with = "null_as_default")]
+    views: Vec<RawView>,
+    #[serde(deserialize_with = "null_as_default")]
     diagrams: Vec<RawDiagram>,
 }
 
@@ -492,6 +676,8 @@ struct RawField {
     def_name: String,
     comment: String,
     domain: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    ref_dict: String,
     #[serde(rename = "type")]
     data_type: String,
     len: Value,
@@ -558,6 +744,82 @@ struct RawDomain {
     scale: Value,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDict {
+    #[serde(deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_key: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    intro: String,
+    #[serde(deserialize_with = "null_as_default")]
+    items: Vec<RawDictItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawDictItem {
+    #[serde(deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_key: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    parent_key: String,
+    sort: Value,
+    #[serde(deserialize_with = "null_as_default")]
+    intro: String,
+    #[serde(default = "default_true", deserialize_with = "null_bool_as_true")]
+    enabled: bool,
+    attr1: Value,
+    attr2: Value,
+    attr3: Value,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawView {
+    #[serde(deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_key: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    comment: String,
+    #[serde(deserialize_with = "null_as_default")]
+    fields: Vec<RawViewField>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawViewField {
+    #[serde(deserialize_with = "null_as_default")]
+    id: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_key: String,
+    #[serde(deserialize_with = "null_as_default")]
+    def_name: String,
+    #[serde(deserialize_with = "null_as_default")]
+    comment: String,
+    #[serde(rename = "type", deserialize_with = "null_as_default")]
+    data_type: String,
+    len: Value,
+    scale: Value,
+    primary_key: bool,
+    not_null: bool,
+    auto_increment: bool,
+    default_value: Value,
+    #[serde(deserialize_with = "null_as_default")]
+    ref_entity: String,
+    #[serde(deserialize_with = "null_as_default")]
+    ref_entity_field: String,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct RawDiagram {
@@ -603,23 +865,32 @@ struct GroupPlan {
 }
 
 struct TypeContext<'a> {
-    domains: HashMap<&'a str, &'a RawDomain>,
-    mappings_by_id: HashMap<&'a str, &'a RawDataTypeMap>,
-    mappings_by_key: HashMap<&'a str, &'a RawDataTypeMap>,
+    domains: HashMap<&'a str, &'a DomainDef>,
+    domains_by_key: HashMap<&'a str, &'a DomainDef>,
+    mappings_by_id: HashMap<&'a str, &'a DataTypeMappingDef>,
+    mappings_by_key: HashMap<&'a str, &'a DataTypeMappingDef>,
     db_type_id: &'a str,
 }
 
 impl<'a> TypeContext<'a> {
-    fn new(raw: &'a RawModel, db_type_id: &'a str) -> Self {
-        let domains = raw
-            .domains
-            .iter()
-            .filter(|d| !d.id.trim().is_empty())
-            .map(|d| (d.id.trim(), d))
-            .collect();
+    fn new(
+        domains: &'a [DomainDef],
+        mappings: &'a [DataTypeMappingDef],
+        db_type_id: &'a str,
+    ) -> Self {
+        let mut domain_by_id = HashMap::new();
+        let mut domain_by_key = HashMap::new();
+        for domain in domains {
+            if !domain.id.trim().is_empty() {
+                domain_by_id.insert(domain.id.trim(), domain);
+            }
+            if !domain.def_key.trim().is_empty() {
+                domain_by_key.entry(domain.def_key.trim()).or_insert(domain);
+            }
+        }
         let mut mappings_by_id = HashMap::new();
         let mut mappings_by_key = HashMap::new();
-        for mapping in &raw.data_type_mapping.mappings {
+        for mapping in mappings {
             if !mapping.id.trim().is_empty() {
                 mappings_by_id.insert(mapping.id.trim(), mapping);
             }
@@ -628,12 +899,127 @@ impl<'a> TypeContext<'a> {
             }
         }
         Self {
-            domains,
+            domains: domain_by_id,
+            domains_by_key: domain_by_key,
             mappings_by_id,
             mappings_by_key,
             db_type_id,
         }
     }
+
+    fn find_domain(&self, reference: &str) -> Option<&'a DomainDef> {
+        let reference = reference.trim();
+        if reference.is_empty() {
+            return None;
+        }
+        self.domains
+            .get(reference)
+            .or_else(|| self.domains_by_key.get(reference))
+            .copied()
+    }
+}
+
+fn raw_domain_to_def(raw: &RawDomain) -> DomainDef {
+    DomainDef {
+        id: trimmed(&raw.id),
+        def_key: trimmed(&raw.def_key),
+        def_name: trimmed(&raw.def_name),
+        apply_for: trimmed(&raw.apply_for),
+        len: value_to_string(&raw.len),
+        scale: value_to_string(&raw.scale),
+    }
+}
+
+fn raw_mapping_to_def(raw: &RawDataTypeMap) -> DataTypeMappingDef {
+    let engine_types = raw
+        .engine_types
+        .iter()
+        .map(|(key, value)| (key.clone(), value_to_string(value)))
+        .collect();
+    DataTypeMappingDef {
+        id: trimmed(&raw.id),
+        def_key: trimmed(&raw.def_key),
+        def_name: trimmed(&raw.def_name),
+        engine_types,
+    }
+}
+
+fn raw_dict_to_def(raw: &RawDict) -> DictDef {
+    DictDef {
+        id: trimmed(&raw.id),
+        def_key: trimmed(&raw.def_key),
+        def_name: trimmed(&raw.def_name),
+        intro: trimmed(&raw.intro),
+        items: raw
+            .items
+            .iter()
+            .map(|item| DictItemDef {
+                id: trimmed(&item.id),
+                def_key: trimmed(&item.def_key),
+                def_name: trimmed(&item.def_name),
+                parent_key: trimmed(&item.parent_key),
+                sort: value_to_string(&item.sort),
+                intro: trimmed(&item.intro),
+                enabled: item.enabled,
+                attr1: value_to_string(&item.attr1),
+                attr2: value_to_string(&item.attr2),
+                attr3: value_to_string(&item.attr3),
+            })
+            .collect(),
+    }
+}
+
+fn raw_views_to_defs(raw: &RawModel, entity_keys: &[String]) -> Vec<ViewDef> {
+    let mut entity_by_id: HashMap<&str, usize> = HashMap::new();
+    for (index, entity) in raw.entities.iter().enumerate() {
+        if !entity.id.trim().is_empty() {
+            entity_by_id.insert(entity.id.trim(), index);
+        }
+    }
+    raw.views
+        .iter()
+        .map(|view| ViewDef {
+            id: trimmed(&view.id),
+            def_key: trimmed(&view.def_key),
+            def_name: trimmed(&view.def_name),
+            comment: trimmed(&view.comment),
+            fields: view
+                .fields
+                .iter()
+                .map(|field| {
+                    let entity_index = entity_by_id.get(field.ref_entity.trim()).copied();
+                    let ref_entity = entity_index
+                        .map(|index| entity_keys[index].clone())
+                        .unwrap_or_else(|| trimmed(&field.ref_entity));
+                    let ref_entity_field = entity_index
+                        .and_then(|index| {
+                            raw.entities[index]
+                                .fields
+                                .iter()
+                                .find(|f| f.id.trim() == field.ref_entity_field.trim())
+                                .map(|f| trimmed(&f.def_key))
+                        })
+                        .filter(|key| !key.is_empty())
+                        .unwrap_or_else(|| trimmed(&field.ref_entity_field));
+                    ViewFieldDef {
+                        id: trimmed(&field.id),
+                        def_key: trimmed(&field.def_key),
+                        def_name: trimmed(&field.def_name),
+                        comment: trimmed(&field.comment),
+                        data_type: trimmed(&field.data_type),
+                        length: value_to_string(&field.len),
+                        scale: value_to_string(&field.scale),
+                        primary_key: field.primary_key,
+                        not_null: field.not_null,
+                        auto_increment: field.auto_increment,
+                        default_value: value_to_string(&field.default_value),
+                        ref_entity,
+                        ref_entity_field,
+                    }
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 fn value_to_string(value: &Value) -> String {
@@ -679,6 +1065,34 @@ pub fn build_model_with_overrides(
     database_specs: Option<&[DatabaseSpec]>,
     schema_overrides: Option<&SchemaOverrides>,
 ) -> Result<ModelData, String> {
+    build_model_with_state_inner(source, source_file, database_specs, schema_overrides, None)
+}
+
+/// Build a model including persisted project-level model data overrides
+/// (dictionaries, domains, basic data types and views).
+pub fn build_model_with_state(
+    source: &str,
+    source_file: &str,
+    database_specs: Option<&[DatabaseSpec]>,
+    schema_overrides: Option<&SchemaOverrides>,
+    data_overrides: Option<&ProjectDataOverrides>,
+) -> Result<ModelData, String> {
+    build_model_with_state_inner(
+        source,
+        source_file,
+        database_specs,
+        schema_overrides,
+        data_overrides,
+    )
+}
+
+fn build_model_with_state_inner(
+    source: &str,
+    source_file: &str,
+    database_specs: Option<&[DatabaseSpec]>,
+    schema_overrides: Option<&SchemaOverrides>,
+    data_overrides: Option<&ProjectDataOverrides>,
+) -> Result<ModelData, String> {
     let value: Value = serde_json::from_str(source.trim_start_matches('\u{feff}'))
         .map_err(|err| format!("JSON 格式不正确：{err}"))?;
     if !value.is_object() {
@@ -702,6 +1116,28 @@ pub fn build_model_with_overrides(
         .map(|(index, entity)| entity_key(entity, index))
         .collect();
 
+    let effective_data = data_overrides.cloned().unwrap_or_default();
+    let effective_domains: Vec<DomainDef> = match &effective_data.domains {
+        Some(domains) => domains.clone(),
+        None => raw.domains.iter().map(raw_domain_to_def).collect(),
+    };
+    let effective_mappings: Vec<DataTypeMappingDef> = match &effective_data.data_types {
+        Some(mappings) => mappings.clone(),
+        None => raw
+            .data_type_mapping
+            .mappings
+            .iter()
+            .map(raw_mapping_to_def)
+            .collect(),
+    };
+    let effective_dicts: Vec<DictDef> = match &effective_data.dicts {
+        Some(dicts) => dicts.clone(),
+        None => raw.dicts.iter().map(raw_dict_to_def).collect(),
+    };
+    let effective_views: Vec<ViewDef> = match &effective_data.views {
+        Some(views) => views.clone(),
+        None => raw_views_to_defs(&raw, &entity_keys),
+    };
     let mut group_plans = build_group_plans(&raw);
     let effective_overrides = schema_overrides.cloned().unwrap_or_default();
     {
@@ -937,7 +1373,7 @@ pub fn build_model_with_overrides(
     let mut databases = Vec::with_capacity(specs.len());
 
     for spec in specs {
-        let type_ctx = TypeContext::new(&raw, &spec.db_type_id);
+        let type_ctx = TypeContext::new(&effective_domains, &effective_mappings, &spec.db_type_id);
 
         let mut group_details = Vec::with_capacity(group_plans.len());
         for group in &group_plans {
@@ -970,12 +1406,13 @@ pub fn build_model_with_overrides(
                         group,
                         &type_ctx,
                         override_spec,
+                        &effective_dicts,
                     ));
                 }
             }
             if let Some(extra_tables) = added_by_group.get(&group.id) {
                 for extra in extra_tables {
-                    tables.push(build_added_table(extra, group));
+                    tables.push(build_added_table(extra, group, &type_ctx, &effective_dicts));
                 }
             }
             let field_count: usize = tables.iter().map(|t| t.field_count).sum();
@@ -1114,15 +1551,34 @@ pub fn build_model_with_overrides(
         table_count: table_total,
         field_count: field_total,
         group_count: group_total,
-        domain_count: raw.domains.len(),
+        domain_count: effective_domains.len(),
+        dict_count: effective_dicts.len(),
+        view_count: effective_views.len(),
         index_count: index_total,
         relation_count: relations.len(),
     };
+
+    let type_supports: Vec<TypeSupportDef> = raw
+        .profile
+        .data_type_supports
+        .iter()
+        .filter(|t| !t.def_key.trim().is_empty() && !t.id.trim().is_empty())
+        .map(|t| TypeSupportDef {
+            id: trimmed(&t.id),
+            def_key: trimmed(&t.def_key),
+        })
+        .collect();
 
     Ok(ModelData {
         project,
         databases,
         schema_overrides: effective_overrides,
+        project_data: effective_data,
+        dictionaries: effective_dicts,
+        domains: effective_domains,
+        data_types: effective_mappings,
+        views: effective_views,
+        type_supports,
         type_support_ids,
     })
 }
@@ -1230,26 +1686,96 @@ fn build_effective_table_maps(
     (fields_by_table, names_by_table)
 }
 
-fn build_added_field(spec: &AddedFieldSpec) -> Field {
-    let base_type = trimmed(&spec.data_type);
-    let length = trimmed(&spec.length);
-    let scale = trimmed(&spec.scale);
+fn find_dict<'a>(dicts: &'a [DictDef], reference: &str) -> Option<&'a DictDef> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return None;
+    }
+    dicts
+        .iter()
+        .find(|dict| dict.id.trim() == reference)
+        .or_else(|| dicts.iter().find(|dict| dict.def_key.trim() == reference))
+}
+
+fn mapped_domain_type(domain: &DomainDef, type_ctx: &TypeContext<'_>) -> (String, String, String) {
+    let apply_for = domain.apply_for.trim();
+    let mapping = type_ctx
+        .mappings_by_id
+        .get(apply_for)
+        .or_else(|| type_ctx.mappings_by_key.get(apply_for));
+    let base_type = match mapping {
+        Some(mapping) => {
+            let mapped = if type_ctx.db_type_id.is_empty() {
+                String::new()
+            } else {
+                mapping
+                    .engine_types
+                    .get(type_ctx.db_type_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if mapped.is_empty() {
+                mapping.def_name.clone()
+            } else {
+                mapped
+            }
+        }
+        None => String::new(),
+    };
+    (base_type, domain.len.clone(), domain.scale.clone())
+}
+
+fn build_added_field(
+    spec: &AddedFieldSpec,
+    type_ctx: &TypeContext<'_>,
+    dicts: &[DictDef],
+) -> Field {
+    let mut base_type = trimmed(&spec.data_type);
+    let mut type_origin = if base_type.is_empty() {
+        "unknown".to_string()
+    } else {
+        "explicit".to_string()
+    };
+    let mut length = trimmed(&spec.length);
+    let mut scale = trimmed(&spec.scale);
+    let mut domain_id = String::new();
+    let mut domain_key = String::new();
+    let mut domain_name = String::new();
+    if let Some(domain) = type_ctx.find_domain(&spec.domain) {
+        domain_id = trimmed(&domain.id);
+        domain_key = trimmed(&domain.def_key);
+        domain_name = trimmed(&domain.def_name);
+        if base_type.is_empty() {
+            let (mapped_type, mapped_len, mapped_scale) = mapped_domain_type(domain, type_ctx);
+            if !mapped_type.is_empty() {
+                base_type = mapped_type;
+                type_origin = "domain".to_string();
+            }
+            if length.is_empty() {
+                length = mapped_len;
+            }
+            if scale.is_empty() {
+                scale = mapped_scale;
+            }
+        }
+    }
+    let dict = find_dict(dicts, &spec.dict);
     Field {
         id: trimmed(&spec.id),
         key: trimmed(&spec.key),
         name: trimmed(&spec.name),
         comment: trimmed(&spec.comment),
         display_type: format_data_type(&base_type, &length, &scale),
-        type_origin: if base_type.is_empty() {
-            "unknown".to_string()
-        } else {
-            "explicit".to_string()
-        },
+        type_origin,
         base_type,
         length,
         scale,
-        domain_key: String::new(),
-        domain_name: String::new(),
+        domain_id,
+        domain_key,
+        domain_name,
+        dict_id: dict.map(|d| trimmed(&d.id)).unwrap_or_default(),
+        dict_key: dict.map(|d| trimmed(&d.def_key)).unwrap_or_default(),
+        dict_name: dict.map(|d| trimmed(&d.def_name)).unwrap_or_default(),
         primary_key: spec.primary_key,
         not_null: spec.not_null,
         auto_increment: spec.auto_increment,
@@ -1286,14 +1812,47 @@ fn apply_field_override(field: &mut Field, spec: &FieldOverrideSpec) {
     field.display_type = format_data_type(&field.base_type, &field.length, &field.scale);
 }
 
-fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
+fn build_added_table(
+    spec: &AddedTableSpec,
+    group: &GroupPlan,
+    type_ctx: &TypeContext<'_>,
+    dicts: &[DictDef],
+) -> Table {
     let fields: Vec<Field> = spec
         .fields
         .iter()
         .filter(|field| !field.key.trim().is_empty())
-        .map(build_added_field)
+        .map(|field| build_added_field(field, type_ctx, dicts))
         .collect();
     let primary_key_count = fields.iter().filter(|field| field.primary_key).count();
+    let defined_fields: HashSet<String> = fields
+        .iter()
+        .map(|field| field.key.trim().to_lowercase())
+        .collect();
+    let indexes: Vec<Index> = spec
+        .indexes
+        .iter()
+        .filter(|index| !index.key.trim().is_empty())
+        .map(|index| Index {
+            key: trimmed(&index.key),
+            caption: trimmed(&index.caption),
+            unique: index.unique,
+            comment: trimmed(&index.comment),
+            fields: normalize_index_fields(&index.fields)
+                .into_iter()
+                .filter(|field| defined_fields.contains(&field.key.trim().to_lowercase()))
+                .collect(),
+        })
+        .collect();
+    let properties = spec
+        .properties
+        .iter()
+        .filter(|item| !item.key.trim().is_empty())
+        .map(|item| Property {
+            key: item.key.trim().to_string(),
+            value: item.value.clone(),
+        })
+        .collect();
     Table {
         id: spec.id.clone(),
         key: trimmed(&spec.key),
@@ -1303,10 +1862,10 @@ fn build_added_table(spec: &AddedTableSpec, group: &GroupPlan) -> Table {
         group_name: group.name.clone(),
         field_count: fields.len(),
         primary_key_count,
-        index_count: 0,
+        index_count: indexes.len(),
         fields,
-        indexes: Vec::new(),
-        properties: Vec::new(),
+        indexes,
+        properties,
     }
 }
 
@@ -1626,6 +2185,7 @@ fn build_table(
     group: &GroupPlan,
     type_ctx: &TypeContext<'_>,
     override_spec: Option<&TableOverrideSpec>,
+    dicts: &[DictDef],
 ) -> Table {
     let mut fields = Vec::new();
     let mut effective_field_keys: HashMap<String, String> = HashMap::new();
@@ -1635,7 +2195,30 @@ fn build_table(
             continue;
         }
         let field_override = field_override_for(override_spec, &raw_field_key);
-        let mut field = resolve_field(raw_field, type_ctx);
+        let raw_domain = raw_field.domain.as_deref().unwrap_or("").trim();
+        let raw_dict = raw_field.ref_dict.trim();
+        let domain_ref = field_override
+            .and_then(|spec| spec.domain.as_deref())
+            .map(str::trim)
+            .unwrap_or(raw_domain);
+        let dict_ref = field_override
+            .and_then(|spec| spec.dict.as_deref())
+            .map(str::trim)
+            .unwrap_or(raw_dict);
+        let force_domain_type = field_override
+            .and_then(|spec| spec.domain.as_deref())
+            .is_some_and(|domain| !domain.trim().is_empty())
+            && field_override
+                .and_then(|spec| spec.data_type.as_deref())
+                .is_none();
+        let mut field = resolve_field(
+            raw_field,
+            type_ctx,
+            domain_ref,
+            dict_ref,
+            dicts,
+            force_domain_type,
+        );
         if let Some(spec) = field_override {
             apply_field_override(&mut field, spec);
         }
@@ -1647,9 +2230,13 @@ fn build_table(
             if added.key.trim().is_empty() {
                 continue;
             }
-            fields.push(build_added_field(added));
+            fields.push(build_added_field(added, type_ctx, dicts));
         }
     }
+    let defined_field_keys: HashSet<String> = fields
+        .iter()
+        .map(|field| field.key.to_lowercase())
+        .collect();
     let primary_key_count = fields.iter().filter(|f| f.primary_key).count();
 
     let field_keys: HashMap<&str, &str> = entity
@@ -1659,7 +2246,7 @@ fn build_table(
         .map(|f| (f.id.trim(), f.def_key.trim()))
         .collect();
 
-    let indexes: Vec<Index> = entity
+    let base_indexes: Vec<(String, Index)> = entity
         .indexes
         .iter()
         .enumerate()
@@ -1685,37 +2272,107 @@ fn build_table(
                         .unwrap_or(raw_field_key);
                     IndexField {
                         key: field_key,
-                        order: if raw_field.asc_or_desc.trim().eq_ignore_ascii_case("D") {
-                            "D".to_string()
-                        } else {
-                            "A".to_string()
-                        },
+                        order: normalize_index_order(&raw_field.asc_or_desc),
                     }
                 })
                 .collect();
-            Index {
-                key: index_key,
-                caption,
-                unique: raw_index.unique,
-                comment: trimmed(&raw_index.comment),
-                fields: index_fields,
-            }
+            (
+                index_key.clone(),
+                Index {
+                    key: index_key,
+                    caption,
+                    unique: raw_index.unique,
+                    comment: trimmed(&raw_index.comment),
+                    fields: index_fields,
+                },
+            )
         })
         .collect();
 
-    let mut all_properties = BTreeMap::new();
-    collect_properties(&entity.properties, "", &mut all_properties);
-    collect_properties(&entity.env, "env", &mut all_properties);
-    let properties = all_properties
-        .into_iter()
-        .map(|(key, value)| Property { key, value })
-        .collect();
+    let deleted_indexes: HashSet<String> = override_spec
+        .map(|spec| {
+            spec.deleted_indexes
+                .iter()
+                .map(|key| key.trim().to_lowercase())
+                .filter(|key| !key.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut indexes: Vec<Index> = Vec::new();
+    for (original_index_key, base_index) in base_indexes {
+        if deleted_indexes.contains(&original_index_key.to_lowercase()) {
+            continue;
+        }
+        let replacement = override_spec.and_then(|spec| {
+            spec.index_overrides.iter().find(|item| {
+                item.original_key
+                    .trim()
+                    .eq_ignore_ascii_case(original_index_key.trim())
+            })
+        });
+        if let Some(spec) = replacement {
+            indexes.push(Index {
+                key: trimmed(&spec.key),
+                caption: trimmed(&spec.caption),
+                unique: spec.unique,
+                comment: trimmed(&spec.comment),
+                fields: normalize_index_fields(&spec.fields),
+            });
+        } else {
+            indexes.push(base_index);
+        }
+    }
+    if let Some(spec) = override_spec {
+        for added in &spec.added_indexes {
+            if added.key.trim().is_empty() {
+                continue;
+            }
+            indexes.push(Index {
+                key: trimmed(&added.key),
+                caption: trimmed(&added.caption),
+                unique: added.unique,
+                comment: trimmed(&added.comment),
+                fields: normalize_index_fields(&added.fields),
+            });
+        }
+    }
+    for index in indexes.iter_mut() {
+        index
+            .fields
+            .retain(|field| defined_field_keys.contains(&field.key.trim().to_lowercase()));
+    }
+
+    let properties = match override_spec.and_then(|spec| spec.properties.as_ref()) {
+        Some(list) => list
+            .iter()
+            .filter(|item| !item.key.trim().is_empty())
+            .map(|item| Property {
+                key: item.key.trim().to_string(),
+                value: item.value.clone(),
+            })
+            .collect(),
+        None => {
+            let mut all_properties = BTreeMap::new();
+            collect_properties(&entity.properties, "", &mut all_properties);
+            collect_properties(&entity.env, "env", &mut all_properties);
+            all_properties
+                .into_iter()
+                .map(|(key, value)| Property { key, value })
+                .collect()
+        }
+    };
+
+    let comment = override_spec
+        .and_then(|spec| spec.comment.as_deref())
+        .map(str::trim)
+        .map(str::to_string)
+        .unwrap_or_else(|| trimmed(&entity.comment));
 
     Table {
         id: trimmed(&entity.id),
         key: effective_table_key(original_key, override_spec),
         name: effective_table_name(override_spec, &trimmed(&entity.def_name)),
-        comment: trimmed(&entity.comment),
+        comment,
         group_id: group.id.clone(),
         group_name: group.name.clone(),
         field_count: fields.len(),
@@ -1727,9 +2384,37 @@ fn build_table(
     }
 }
 
-fn resolve_field(field: &RawField, type_ctx: &TypeContext<'_>) -> Field {
-    let domain_id = field.domain.as_deref().unwrap_or("").trim();
-    let domain = type_ctx.domains.get(domain_id);
+fn normalize_index_order(raw: &str) -> String {
+    if raw.trim().eq_ignore_ascii_case("D") {
+        "D".to_string()
+    } else {
+        "A".to_string()
+    }
+}
+
+fn normalize_index_fields(fields: &[IndexField]) -> Vec<IndexField> {
+    fields
+        .iter()
+        .filter(|field| !field.key.trim().is_empty())
+        .map(|field| IndexField {
+            key: field.key.trim().to_string(),
+            order: normalize_index_order(&field.order),
+        })
+        .collect()
+}
+
+fn resolve_field(
+    field: &RawField,
+    type_ctx: &TypeContext<'_>,
+    domain_ref: &str,
+    dict_ref: &str,
+    dicts: &[DictDef],
+    force_domain_type: bool,
+) -> Field {
+    let domain = type_ctx.find_domain(domain_ref);
+    let domain_id = domain
+        .map(|d| trimmed(&d.id))
+        .unwrap_or_else(|| trimmed(domain_ref));
     let domain_key = domain.map(|d| trimmed(&d.def_key)).unwrap_or_default();
     let domain_name = domain.map(|d| trimmed(&d.def_name)).unwrap_or_default();
 
@@ -1737,46 +2422,38 @@ fn resolve_field(field: &RawField, type_ctx: &TypeContext<'_>) -> Field {
     let mut base_type = String::new();
     let mut type_origin = "unknown";
 
-    if !raw_type.is_empty() {
+    if !raw_type.is_empty() && !force_domain_type {
         base_type = raw_type.to_string();
         type_origin = "explicit";
-    } else if let Some(domain) = domain {
-        let apply_for = domain.apply_for.trim();
-        let mapping = type_ctx
-            .mappings_by_id
-            .get(apply_for)
-            .or_else(|| type_ctx.mappings_by_key.get(apply_for));
-        if let Some(mapping) = mapping {
-            let mapped = if type_ctx.db_type_id.is_empty() {
-                String::new()
-            } else {
-                mapping
-                    .engine_types
-                    .get(type_ctx.db_type_id)
-                    .map(value_to_string)
-                    .unwrap_or_default()
-            };
-            base_type = if mapped.is_empty() {
-                trimmed(&mapping.def_name)
-            } else {
-                mapped
-            };
+    } else {
+        if let Some(domain) = domain {
+            let (mapped, _, _) = mapped_domain_type(domain, type_ctx);
+            if !mapped.is_empty() {
+                base_type = mapped;
+                type_origin = "domain";
+            }
         }
-        if !base_type.is_empty() {
-            type_origin = "domain";
+        if base_type.is_empty() && !raw_type.is_empty() {
+            base_type = raw_type.to_string();
+            type_origin = "explicit";
         }
     }
 
     let mut length = value_to_string(&field.len);
     if length.is_empty() {
-        length = domain.map(|d| value_to_string(&d.len)).unwrap_or_default();
+        length = domain.map(|d| d.len.clone()).unwrap_or_default();
     }
     let mut scale = value_to_string(&field.scale);
     if scale.is_empty() {
-        scale = domain
-            .map(|d| value_to_string(&d.scale))
-            .unwrap_or_default();
+        scale = domain.map(|d| d.scale.clone()).unwrap_or_default();
     }
+
+    let dict = find_dict(dicts, dict_ref);
+    let dict_id = dict
+        .map(|d| trimmed(&d.id))
+        .unwrap_or_else(|| trimmed(dict_ref));
+    let dict_key = dict.map(|d| trimmed(&d.def_key)).unwrap_or_default();
+    let dict_name = dict.map(|d| trimmed(&d.def_name)).unwrap_or_default();
 
     Field {
         id: trimmed(&field.id),
@@ -1788,8 +2465,12 @@ fn resolve_field(field: &RawField, type_ctx: &TypeContext<'_>) -> Field {
         length,
         scale,
         type_origin: type_origin.to_string(),
+        domain_id,
         domain_key,
         domain_name,
+        dict_id,
+        dict_key,
+        dict_name,
         primary_key: field.primary_key,
         not_null: field.not_null,
         auto_increment: field.auto_increment,

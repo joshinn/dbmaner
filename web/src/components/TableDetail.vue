@@ -20,8 +20,10 @@ import {
 } from '@ant-design/icons-vue';
 import {
   openDeleteFieldModal,
+  openDeleteIndexModal,
   openDeleteRelationModal,
   openFieldFormModal,
+  openIndexFormModal,
   openRelationFormModal,
   openTableEditModal,
   store,
@@ -58,6 +60,7 @@ const fieldColumns = [
   { title: '字段名', key: 'key', width: 230 },
   { title: '中文名称', key: 'name', width: 150 },
   { title: '数据类型', key: 'type', width: 220 },
+  { title: '数据域 / 字典', key: 'bindings', width: 180 },
   { title: '约束', key: 'rules', width: 165 },
   { title: '默认值', key: 'defaultValue', width: 140 },
   { title: '备注', key: 'comment' },
@@ -151,7 +154,7 @@ function rowClassName(record) {
             :data-source="filteredFields"
             :pagination="false"
             :row-class-name="rowClassName"
-            :scroll="{ x: 1040 }"
+            :scroll="{ x: 1220 }"
             row-key="key"
           >
             <template #bodyCell="{ column, record, index }">
@@ -184,6 +187,25 @@ function rowClassName(record) {
                   </span>
                   <span v-else-if="!record.displayType" class="type-note">未定义类型</span>
                 </div>
+              </template>
+              <template v-else-if="column.key === 'bindings'">
+                <div v-if="record.domainName || record.domainKey || record.dictName || record.dictKey" class="badge-row">
+                  <span
+                    v-if="record.domainName || record.domainKey"
+                    class="badge badge-notnull"
+                    :title="`数据域：${record.domainName || record.domainKey}${record.domainKey ? ` (${record.domainKey})` : ''}`"
+                  >
+                    域 · {{ record.domainName || record.domainKey }}
+                  </span>
+                  <span
+                    v-if="record.dictName || record.dictKey"
+                    class="badge badge-plain"
+                    :title="`数据字典：${record.dictName || record.dictKey}${record.dictKey ? ` (${record.dictKey})` : ''}`"
+                  >
+                    字典 · {{ record.dictName || record.dictKey }}
+                  </span>
+                </div>
+                <span v-else class="dash">—</span>
               </template>
               <template v-else-if="column.key === 'rules'">
                 <div v-if="record.primaryKey || record.notNull || record.autoIncrement" class="badge-row">
@@ -244,7 +266,17 @@ function rowClassName(record) {
         <section class="panel">
           <div class="panel-head">
             <h2 class="panel-title"><UnorderedListOutlined />索引定义</h2>
-            <span class="panel-note">INDEXES · {{ table.indexCount }}</span>
+            <div class="panel-head-actions">
+              <span class="panel-note">INDEXES · {{ table.indexCount }}</span>
+              <a-button
+                size="small"
+                type="primary"
+                @click="openIndexFormModal(project.id, db.id, table, null)"
+              >
+                <template #icon><PlusOutlined /></template>
+                新增索引
+              </a-button>
+            </div>
           </div>
           <div v-if="table.indexes.length" class="index-list">
             <article v-for="index in table.indexes" :key="index.key" class="index-card">
@@ -257,7 +289,32 @@ function rowClassName(record) {
                   </span>
                   <span v-if="index.caption && index.caption !== index.key" class="index-caption">{{ index.caption }}</span>
                 </div>
-                <span class="index-meta">{{ index.fields.length }} 个字段</span>
+                <div class="index-meta-group">
+                  <span class="index-meta">{{ index.fields.length }} 个字段</span>
+                  <div class="row-actions">
+                    <a-tooltip title="编辑索引">
+                      <a-button
+                        type="text"
+                        size="small"
+                        :aria-label="`编辑索引 ${index.key}`"
+                        @click="openIndexFormModal(project.id, db.id, table, index)"
+                      >
+                        <template #icon><EditOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
+                    <a-tooltip title="删除索引">
+                      <a-button
+                        type="text"
+                        size="small"
+                        danger
+                        :aria-label="`删除索引 ${index.key}`"
+                        @click="openDeleteIndexModal(project.id, db.id, table.key, index)"
+                      >
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </a-tooltip>
+                  </div>
+                </div>
               </div>
               <div class="index-fields">
                 <template v-if="index.fields.length">
@@ -402,7 +459,13 @@ function rowClassName(record) {
           <section class="panel props-panel">
             <div class="panel-head">
               <h2 class="panel-title"><InfoCircleOutlined />附加属性</h2>
-              <span class="panel-note">PROPERTIES · {{ properties.length }}</span>
+              <div class="panel-head-actions">
+                <span class="panel-note">PROPERTIES · {{ properties.length }}</span>
+                <a-button size="small" @click="openTableEditModal(project.id, db.id, db, table)">
+                  <template #icon><EditOutlined /></template>
+                  编辑注释与属性
+                </a-button>
+              </div>
             </div>
             <div v-if="properties.length" class="props-list">
               <div v-for="item in properties" :key="item.key" class="props-row">
