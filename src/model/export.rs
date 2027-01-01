@@ -1,6 +1,7 @@
 //! Export path: merge overrides back into the original model JSON shape.
 
 use super::*;
+use serde_json::{json, Map};
 
 /// Build a downloadable model document in the same JSON shape as the
 /// originally imported file, with all dbManer edits merged in.  JDBC credentials
