@@ -95,7 +95,7 @@
 - 导出合并会尝试从当前模型重建连接 URL 与类型支持；对非常规第三方模型字段或缺失字段 ID 的极端文件，导出后重新导入可能存在细微差异。
 - 浏览器 E2E 脚本未提交到仓库，目前仓库内自动化仅 Rust 单元测试；后续可补 Playwright 用例。
 - 项目状态已分片为 `projects/<projectId>/state.json`，单项目损坏不会影响其他项目；每次编辑只重写目标项目分片并在写锁外落盘。
-- 发布工作流通过 `DBMANER_BUILD_VERSION` 将 tag 版本注入 Rust 二进制，`dbManer --version` 与 macOS `.app` 版本一致；本地构建未设置该环境变量时仍回退为 `Cargo.toml` 的 `0.1.0`。
+- 发布工作流通过 `DBMANER_BUILD_VERSION` 将 tag 版本注入 Rust 二进制，`dbManer --version` 与 macOS `.app` 版本一致；本地构建未设置该环境变量时仍回退为 `Cargo.toml` 的 `0.2.0`。
 - 变更接口响应仍返回整个项目结构（前端依赖完整 payload 刷新缓存），模型很大时 payload 偏大，尚未评估改为增量响应。
 - 巨型模块已做部分拆分（`model/export.rs`、`store/tests.rs`），`model.rs` 与 `store.rs` 仍超过 2000 行。
 - 当前软件按第一版处理，不兼容旧版 `dbv` 数据目录 / `DBV_DATA_DIR` / `.dbv-data`。
