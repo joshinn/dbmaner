@@ -21,6 +21,7 @@ import {
 import {
   openDeleteFieldModal,
   openDeleteIndexModal,
+  openDeleteTableModal,
   openDeleteRelationModal,
   openFieldFormModal,
   openIndexFormModal,
@@ -66,6 +67,18 @@ const fieldColumns = [
   { title: '备注', key: 'comment' },
   { title: '操作', key: 'actions', width: 96, fixed: 'right' },
 ];
+const fieldTableScrollX = fieldColumns.reduce((sum, column) => sum + (column.width || 0), 0);
+
+function handleDeleteTable() {
+  openDeleteTableModal(
+    props.project.id,
+    props.db.id,
+    props.db,
+    props.table.key,
+    props.table.name,
+    props.project.name
+  );
+}
 
 async function handleCopy(text) {
   if (!text) return;
@@ -106,9 +119,9 @@ function rowClassName(record) {
             <template #icon><EditOutlined /></template>
             编辑表
           </a-button>
-          <a-button @click="handleCopy(table.key)">
-            <template #icon><CopyOutlined /></template>
-            复制表名
+          <a-button danger @click="handleDeleteTable">
+            <template #icon><DeleteOutlined /></template>
+            删除表
           </a-button>
         </div>
       </div>
@@ -154,7 +167,7 @@ function rowClassName(record) {
             :data-source="filteredFields"
             :pagination="false"
             :row-class-name="rowClassName"
-            :scroll="{ x: 1220 }"
+            :scroll="{ x: fieldTableScrollX }"
             row-key="key"
           >
             <template #bodyCell="{ column, record, index }">

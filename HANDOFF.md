@@ -8,7 +8,7 @@
 - 软件、命令、页面品牌、Cargo 包名与构建产物统一为 **dbManer**；当前按第一版处理，不兼容旧版 `dbv` 的数据目录 / 环境变量。
 - 首页是紧凑的**项目库**：可一次导入多个 JSON（每个文件 = 一个项目），也可手动新建空项目，持久化保存并选择项目查看。
 - 项目概览可编辑项目名称 / describe（描述）、导出与 JSON 导入格式一致的项目文件、对数据库做新增 / 删除 / 改名。
-- 数据库详情页可编辑完整**数据库信息**（名称、引擎、主机、端口、数据库名、JDBC 驱动）；左侧树可新建 / 重命名分组、新建 / 删除 / 编辑表；右侧可编辑表名 / 显示名称 / 分组、增删改字段（字段名、中文名称、数据类型、约束、默认值、备注）以及增删改关联关系。
+- 数据库详情页可编辑完整**数据库信息**（名称、引擎、主机、端口、数据库名、JDBC 驱动）；左侧树可新建 / 重命名分组、新建表；右侧数据表详情可编辑表名 / 显示名称 / 分组 / 表注释 / 自定义属性、删除表，增删改字段（字段名、中文名称、数据类型、约束、默认值、备注、数据域 / 数据字典绑定）、索引与关联关系；项目概览的「模型数据」可管理数据字典、数据域、基础数据类型映射与多表透视（视图）。
 - 交付单个可执行文件：`target/release/dbManer`。HTML / CSS / JS 通过 `include_str!` 嵌入；默认监听 `127.0.0.1`（可用 `--host 0.0.0.0` 显式允许局域网访问）并自动打开浏览器首页。
 - 首页顶部右侧有版本号边框按钮（`v{版本}`，版本来自 `GET /api/meta` 的 `version`；同一响应还返回 `repository: joshinn/dbmaner`）；每次进入首页都会静默检查 GitHub `releases/latest`（按 `localStorage` 的 `dbmaner:update-check` 记录最近检查时间，最小间隔 1 小时，失败也计入间隔），发现新版本时在版本按钮右上角显示红色圆点并缓存 release 信息（后续进入首页仍显示红点，不弹窗、不报错）；点击按钮则主动检查并弹出更新提示，确认后按浏览器平台与 CPU 架构选择 release 资产（Windows `.exe`、macOS `.dmg`、Linux `.tar.gz`，均区分 `x86_64` / `arm64`）并触发下载，找不到匹配资产时给出发布页入口。`Content-Security-Policy` 的 `connect-src` 额外放行 `https://api.github.com` 与本机回环端口（`http://127.0.0.1:*`、`http://localhost:*`）。版本按钮右侧有同风格设置图标按钮，点击弹出「软件设置」配置软件端口（端口下方提示修改后软件会重启）；保存经 `PUT /api/settings/port` 校验并持久化到 `<store>/settings.json`，随后释放单实例锁、拉起使用新端口的独立新进程并优雅退出旧进程，前端轮询新端口 `/api/health` 就绪后自动跳转到新地址，新进程按原 `--no-open` 设置决定是否打开浏览器。「本地项目库」左侧有无边框 Poweroff 关闭按钮（28×28，运行色 `#FF7A3D`、关闭后 `#7E8993`，距右侧 30px），确认后调用 `POST /api/shutdown` 优雅停机并显示「dbManer 已关闭」遮罩。
 - 原始 JSON 文件不改写；所有界面编辑以覆盖数据形式持久化在本地项目索引中；导出时再合并为与导入文件同结构的完整 JSON。
@@ -25,22 +25,22 @@
 - Git 同步本地元数据全部位于 `<store>/.dbmaner/sync/`（不属于项目数据、不提交到 Git）：`config.json`（全局仓库 / 项目级全局或自定义仓库设置）、`base/<projectId>/`（上次同步基线快照）、`conflicts/<projectId>/`（冲突元数据与远端快照）、`repos/<key>/`（按仓库 URL 建立的 Git 缓存 clone）。
 - 上传限制：单个 JSON 最大 32 MB；仅接受 UTF-8 JSON，根节点必须是对象。
 - 安全：模型中的 JDBC 用户名 / 密码在解析后丢弃，不进入任何 API 响应或页面；导出的 JSON 只保留 `driver_class_name` / `url` 并递归清除未知字段中的凭据类键名；原始模型文件在 Unix 上以 `0600` 权限保存；默认仅本机监听；写接口校验 `Origin` 同源，导入接口要求 `Content-Type: application/json`；响应带 CSP / `X-Frame-Options: DENY` / `Referrer-Policy`。`PDManer` 不在页面 / 二进制中出现。
-- 质量门槛：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cd web && npm ci && npm run build && npm test`；由 `.github/workflows/ci.yml` 在 push / PR 执行，`release.yml` 依赖该检查通过。
+- 质量门槛：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`、`cd web && npm ci && npm run build && npm test`；由 `.github/workflows/ci.yml` 在 push / PR 执行，`release.yml` 依赖该检查通过。Windows 本地可使用 `build.ps1`（与 `build.sh` 功能等价：前端构建与测试 → fmt → clippy → Rust 测试 → release，自动加载 MSVC 与 Windows SDK 环境、清理 Git Bash `link.exe` 干扰并定位 `rc.exe`）。
 - 发布产物：`target/release/dbManer`（Linux / macOS 无后缀 ELF / Mach-O，Windows 为 `dbManer.exe`，已内嵌品牌图标与前端产物）；GitHub Release 附件：Linux 为 `.tar.gz`（附带 `dbmaner.png` 与 `dbmaner.desktop`），Windows 直接提供独立 `.exe`（x86_64 / ARM64，内嵌多尺寸 ICO 与版本资源），macOS 提供 `.dmg`（内含带 `AppIcon.icns` 的 `dbManer.app` 与 `Applications` 快捷方式，临时签名）。
 
 ## 3. 当前代码状态
 
-- Git 最新代码：`main` 包含 P0 建模能力（索引 / 表注释属性 / 数据域与字典绑定 / 数据字典 / 数据域 / 基础数据类型 / 多表透视）与版本号 `0.3.0`（根目录的 `将 web 代码更换为 vue+antd.miora` 为 WorkBuddy 自动生成的会话文件，未纳入版本控制）。软件版本 `0.3.0`，`Cargo.toml` 为权威来源，`build.rs` 注入 `DBMANER_VERSION`，发布工作流以 `DBMANER_BUILD_VERSION` 覆盖为 tag 版本。
+- Git 最新代码：`main` 已推送 `e6088eb feat: P0 建模能力并升级版本至 0.3.0`（P0 建模能力：索引 / 表注释属性 / 数据域与字典绑定 / 数据字典 / 数据域 / 基础数据类型 / 多表透视、`build.ps1` 与版本号 `0.3.0`），并在其后提交界面调整（左侧树移除表删除按钮、数据表详情顶部「编辑表」旁新增「删除表」按钮并移除「复制表名」按钮、数据表详情内容区放宽并修正字段表格横向滚动条，`web/dist` 已重建）。根目录的 `将 web 代码更换为 vue+antd.miora` 为 WorkBuddy 自动生成的会话文件，未纳入版本控制。软件版本 `0.3.0`，`Cargo.toml` 为权威来源，`build.rs` 注入 `DBMANER_VERSION`，发布工作流以 `DBMANER_BUILD_VERSION` 覆盖为 tag 版本。
 - 可执行文件：`target/release/dbManer`（Windows 下为 `dbManer.exe`，约 5.6 MB，已编译最新版本，内嵌前端产物与图标）。
 - 模块：
   - `src/main.rs`：CLI、存储初始化、启动、自动打开浏览器、优雅退出；帮助与版本输出均为 `dbManer`。
   - `src/model.rs`：JSON 解析；统一引擎目录 `ENGINE_DEFINITIONS`；`DatabaseSpec` 数据库列表；`SchemaOverrides`（表增删改与字段覆盖、新建 / 重命名分组、关联关系删除与新增 / 编辑、表注释与属性、索引增删改、字段数据域 / 字典绑定）；`ProjectDataOverrides`（数据字典、数据域、基础数据类型映射、多表透视）；按引擎的数据域类型映射；分组、索引、关系图解析；重命名时同步映射索引字段、关联关系。
   - `src/model/export.rs`：项目 JSON 导出合并、数据库 / 结构覆盖写回、凭据字段清洗。
   - `src/store.rs`：项目库持久化（单项目 `state.json` 分片、单实例文件锁、fsync 原子写、写锁外磁盘 I/O）；新建空项目；项目名称 / describe 编辑；数据库增删改与完整信息编辑（新增数据库同样支持完整字段）；分组新建 / 重命名；表新建 / 删除 / 编辑（表名、显示名称、分组、表注释、自定义属性，查找与重名检查统一大小写不敏感）；字段增删改（含数据域 / 数据字典绑定）；索引增删改（字段顺序 / 升降序 / 唯一约束）；关联关系增删改与重命名同步 / 删除清理；数据字典、数据域、基础数据类型、多表透视图 CRUD；项目导出；损坏分片跳过与隔离。
-  - `src/sync.rs`：Git 多用户同步引擎（配置读写、按仓库 URL 缓存的 Git cache clone、`git ls-tree`/`git show` 读取远端快照、规范化内容指纹与 L/R/B 三路分类、选择性拉取/上传、冲突快照记录与解决（保留本地自动 commit/rebase/push、采用远端覆盖本地、`custom` 逐项合并）、项目级全局/自定义仓库解析；冲突项细分到字段级 / 属性级 / 条目级，忽略 `endpoint` / `engine` / `dbTypeId` 派生字段重复对比并归一化 `tableOverrides` / `fieldOverrides` 的 `None` 与空键继承语义；所有 `git` 子进程设 `GIT_TERMINAL_PROMPT=0`、`.stdin(Stdio::null())`，Windows 下加 `CREATE_NO_WINDOW`，不弹凭据输入框也不弹控制台窗口；含分类矩阵与规范化相等单元测试）。
-  - `src/store/tests.rs`：存储层、锁、导出回环单元测试。
+  - `src/sync.rs`：Git 多用户同步引擎（配置读写、按仓库 URL 缓存的 Git cache clone、`git ls-tree`/`git show` 读取远端快照、规范化内容指纹与 L/R/B 三路分类、选择性拉取/上传、冲突快照记录与解决（保留本地自动 commit/rebase/push、采用远端覆盖本地、`custom` 逐项合并）、项目级全局/自定义仓库解析；冲突项细分到字段级 / 属性级 / 条目级，忽略 `endpoint` / `engine` / `dbTypeId` 派生字段重复对比并归一化 `tableOverrides` / `fieldOverrides` 的 `None` 与空键继承语义；所有 `git` 子进程设 `GIT_TERMINAL_PROMPT=0`、`.stdin(Stdio::null())`，Windows 下加 `CREATE_NO_WINDOW` 并把 Git Bash / MSYS 风格的 `HOME`（如 `/c/Users/name`）转换为 Windows 路径（避免子进程 ssh 读取私钥失败），不弹凭据输入框也不弹控制台窗口；项目级模型数据 `dicts` / `domains` / `dataTypes` / `views` 按条目 id 拆分冲突项并合并，表注释 / 属性 / 索引与字段 `domain` / `dict` 同样支持逐项合并；含分类矩阵、规范化相等与模型数据逐项合并单元测试）。
+  - `src/store/tests.rs`：存储层、锁、导出回环单元测试，含 P0 建模能力测试（索引 / 表注释与属性 / 字典 / 数据域 / 数据类型 / 多表透视 / 字段绑定）。
   - `src/server.rs`：内嵌资源（含 `/favicon.ico` 返回品牌 ICO）、JSON API、`GET /api/meta`（引擎目录、长度上限、`version`、`repository` 与当前 `port`）、上传大小限制、导出下载响应、Origin 同源校验、安全响应头（CSP 放行 `https://api.github.com` 与本机回环端口）、`PUT /api/settings/port`、`POST /api/shutdown`、`/api/sync/*` 与冲突解决接口、列表/详情附带 `syncState` / `syncConflict`，以及 HTTP 集成测试。
-  - `build.rs`：校验 `web/dist` 三个内嵌产物存在；从 `DBMANER_BUILD_VERSION`（release tag）注入 `DBMANER_VERSION`；Windows 目标下通过 `winres` 将 `packaging/icons/windows/app.ico` 嵌入 exe（GNU 目标下额外把 `resource.o` 直接传给链接器，避免 `--gc-sections` 丢弃 `.rsrc`）。
+  - `build.rs`：校验 `web/dist` 三个内嵌产物存在；从 `DBMANER_BUILD_VERSION`（release tag）注入 `DBMANER_VERSION`；Windows 目标下通过 `winres` 将 `packaging/icons/windows/app.ico` 嵌入 exe（支持 `DBMANER_RC_TOOLKIT_PATH` / `WindowsSdkDir` 直接定位 `rc.exe`，不依赖受限环境下可能被拦截的 `reg.exe`；GNU 目标下额外把 `resource.o` 直接传给链接器，避免 `--gc-sections` 丢弃 `.rsrc`）。
   - `web/src/`：Vue 3 + Ant Design Vue 单页应用（首页项目库、项目概览、数据库详情、弹窗与移动端抽屉、自定义冲突解决页、首页自动更新红点与软件设置弹窗、关闭程序按钮、全局同步 loading）；`web/dist/` 为构建产物，由 `src/server.rs` 内嵌。
   - `.github/workflows/release.yml`：推送任意 tag 自动构建前端 + Linux / Windows / macOS 的 x86_64 与 ARM64 产物并发布 GitHub Release；Windows 直接提供独立 `.exe`（内嵌图标），Linux 压缩包附带 `dbmaner.png` 与 `dbmaner.desktop`，macOS 打包 `dbManer.app`（含 `AppIcon.icns`）并生成包含 `Applications` 快捷方式的 `.dmg`，临时签名后上传。
   - `packaging/macos/Info.plist`：macOS `.app` 包信息模板（`CFBundleShortVersionString` / `CFBundleVersion` 由工作流按 tag 去掉前缀 `v` 替换）；`CFBundleIconFile` / `CFBundleIconName` 指向 `AppIcon.icns`；声明 `LSUIElement=true`，作为后台辅助应用运行（不显示 Dock 图标、避免 CLI 二进制在 Dock 持续弹跳），退出用活动监视器或 `pkill -x dbManer`。
@@ -57,11 +57,16 @@
   - `POST /api/projects/{id}/groups`、`PATCH /api/projects/{id}/groups/{groupId}`（新建 / 重命名项目级分组）
   - `POST /api/projects/{id}/tables`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}`
   - `POST /api/projects/{id}/tables/{tableKey}/fields`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}`
+  - `POST /api/projects/{id}/tables/{tableKey}/indexes`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}/indexes/{indexKey}`（索引增删改）
+  - `POST /api/projects/{id}/dicts`、`PATCH / DELETE /api/projects/{id}/dicts/{dictId}`（数据字典）
+  - `POST /api/projects/{id}/domains`、`PATCH / DELETE /api/projects/{id}/domains/{domainId}`（数据域）
+  - `POST /api/projects/{id}/data-types`、`PATCH / DELETE /api/projects/{id}/data-types/{typeId}`（基础数据类型映射）
+  - `POST /api/projects/{id}/views`、`PATCH / DELETE /api/projects/{id}/views/{viewId}`（多表透视）
   - `POST /api/projects/{id}/relations`、`PATCH / DELETE /api/projects/{id}/relations/{relationId}`
   - `GET /api/projects/{id}/conflict/compare`（列出本地与远端逐项冲突对比）、`POST /api/projects/{id}/conflict/resolve`（`{ choice: "local" | "remote" | "custom", selections?: [{ key, choice }] }`，解决同步冲突并自动回写 Git；`custom` 按逐项选择合并）
   - `POST /api/shutdown`（首页「本地项目库」左侧 Poweroff 关闭按钮的确认弹窗调用，触发优雅停机并退出进程）；`PUT /api/settings/port`（校验 1–65535 并检测占用，持久化端口后释放单实例锁并拉起新进程，旧进程优雅退出）
   - `GET /api/sync/status`、`POST /api/sync/compare`（fetch + 三路对比，返回远端差异 `remoteChanges` 与本地待上传 `localChanges`，不改本地数据）、`POST /api/sync/apply`（`{ sync, uploads }` 选择性拉取/标记冲突/上传，首页同步全部、项目页仅同步当前项目）、`GET / PUT /api/sync/settings`（全局仓库与项目级全局/自定义设置，落 `.dbmaner/sync/config.json`）
-- 当前测试：51 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试、端口占用回退与 sync 分类/规范化测试），clippy / fmt 干净，`npm run build` 与 `npm test`（7 项）通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
+- 当前测试：54 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试、端口占用回退、sync 分类/规范化/模型数据逐项合并测试，以及 P0 索引 / 表注释属性 / 字典 / 数据域 / 数据类型 / 多表透视 / 字段绑定测试），clippy / fmt 干净，`npm run build` 与 `npm test`（7 项）通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
 
 ## 4. 已确认结论
 
@@ -74,7 +79,7 @@
 - 项目概览的数据库快捷编辑只改数据库名称；新增数据库表单字段与「编辑数据库信息」一致（名称、引擎、主机、端口、数据库名、JDBC 驱动），默认引擎为「逻辑模型」；项目尚无任何分组时，新增数据库会自动创建「默认分组」；允许删除到 0 个数据库。
 - 数据库详情页「编辑数据库信息」支持引擎：MySQL、GBase 8s、Oracle、PostgreSQL、SQL Server、达梦 DM、GaussDB、KingbaseES、SQLite、IBM Db2、MaxCompute、Hive、Apache Doris、逻辑模型；切换引擎自动填默认驱动并重映射数据域字段类型；逻辑模型会清空连接信息。引擎目录与输入长度上限由 `GET /api/meta` 下发给前端作为单一来源。
 - 数据库详情页右上角按钮为「返回项目」，点击回到当前项目的项目概览页；项目概览页自身按钮仍返回项目库。
-- 左侧树：最上层数据库根节点右侧有仅图标、无边框的「新建分组」按钮（文件夹加号图标）；每个分组行右侧有编辑图标，可修改分组名称；每个表项右侧有仅图标、无边框的删除按钮；侧栏使用独立滚动区域，展开全部或单个分组时底部不会丢失背景或无法滚动。
+- 左侧树：最上层数据库根节点右侧有仅图标、无边框的「新建分组」按钮（文件夹加号图标）；每个分组行右侧有编辑图标，可修改分组名称；表项仅用于选择 / 跳转，不显示删除按钮；侧栏使用独立滚动区域，展开全部或单个分组时底部不会丢失背景或无法滚动。
 - 表、字段、分组与关联关系属于**项目级结构**，同一项目的所有数据库共享同一套结构；表名 / 显示名称 / 分组及字段均可在表详情页编辑（含原始表与新建表）；仅修改中文名称、约束、默认值或备注时数据域字段保留按引擎类型映射，修改数据类型后保存为显式类型；重命名会同步映射索引字段与关联关系。
 - 字段编辑弹窗：数据类型为下拉选择常见数据库数据类型（兼容当前字段的自定义 / 旧类型显示为「当前」）；默认值与备注各占一整行；可编辑字段名、中文名称、数据类型、长度 / 精度、主键 / 非空 / 自增约束、默认值、备注。
 - 关联关系支持增删改：新增 / 编辑弹窗可修改关联类型、关系图名称，并按「源分组 → 源表 → 源字段」「目标分组 → 目标表 → 目标字段」选择；表 / 字段重命名同步关联引用；删除表 / 字段清理相关自定义关联；导出时新增 / 编辑关系写入关系图（必要时创建关系图 / 表节点），删除关系移除对应关系图连线。
@@ -82,7 +87,9 @@
 - 分组属于项目级结构：支持新建与重命名，名称必填 ≤80 字符且同项目内不能重名；重命名保持分组 ID 不变，同步显示在该项目的所有数据库下；导出时写入原始 JSON 的 `viewGroups`，空分组也会保留。
 - P0 模型能力（索引、表注释 / 属性、字段数据域 / 字典绑定、数据字典、数据域、基础数据类型、多表透视）以覆盖层写回 `state.json`（`schema.tableOverrides` / `schema.addedTables` 与项目级 `dicts` / `domains` / `dataTypes` / `views`），不改写原始模型文件；导出 JSON 时合并写回 `indexes` / `comment` / `properties` / `domain` / `refDict` / `dicts` / `domains` / `dataTypeMapping` / `views`。同步引擎已为这些字段补齐字段级冲突项与合并逻辑（`entry:dict:*` / `entry:domain:*` / `entry:dataType:*` / `entry:view:*`、表注释 / 属性 / 索引、字段 `domain` / `dict`）。
 - 原始 JSON 的 `dbConn` 只决定首次导入时的初始数据库列表；之后的数据库与表结构变更由 `projects/<projectId>/state.json` 中的 `databases`、`schema.deletedTables`、`schema.addedTables`、`schema.tableOverrides`、`schema.addedGroups`、`schema.groupOverrides`、`schema.deletedRelations`、`schema.relationOverrides` 覆盖。
-- UI 弹窗均支持窄屏滚动；移动端左侧树为抽屉，新建 / 删除表等按钮在触屏可见。
+- UI 弹窗均支持窄屏滚动；移动端左侧树为抽屉，新建表等按钮在触屏可见；删除表位于右侧数据表详情页顶部「编辑表」旁的「删除表」按钮（左侧树表项不再显示删除按钮）；顶部不再提供「复制表名」按钮，表名可通过标题下的代码胶囊点击复制。
+- 数据表详情页字段表格：内容区在表格页最大宽度提升为 1760px（其他页面保持 1280px），表格 `scroll.x` 由各列宽度求和得到（1233），避免宽屏下仍出现横向滚动条。
+- Windows 同步排障：若服务从 Git Bash 启动，子进程曾继承 POSIX 风格 `HOME=/c/Users/...` 导致 `git fetch` 的 ssh 报 `Load key ... Permission denied`；`sync.rs` 现已将此类 `HOME` 转换为 Windows 路径。
 
 ## 5. 待解决的问题 / 已知限制
 

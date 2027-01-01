@@ -17,7 +17,6 @@ import {
   currentDb,
   loadProject,
   openDatabaseInfoModal,
-  openDeleteTableModal,
   openGroupEditModal,
   openGroupFormModal,
   openTableFormModal,
@@ -170,17 +169,6 @@ function handleEditGroup(group) {
   if (project.value) openGroupEditModal(project.value.id, group);
 }
 
-function handleDeleteTable(tableItem) {
-  if (!project.value || !db.value) return;
-  openDeleteTableModal(
-    project.value.id,
-    db.value.id,
-    db.value,
-    tableItem.key,
-    tableItem.name,
-    project.value.name
-  );
-}
 
 </script>
 
@@ -213,7 +201,6 @@ function handleDeleteTable(tableItem) {
           @add-table="handleAddTable"
           @add-group="handleAddGroup"
           @edit-group="handleEditGroup"
-          @delete-table="handleDeleteTable"
           @close="closeSidebar"
         />
       </aside>
@@ -227,7 +214,7 @@ function handleDeleteTable(tableItem) {
           <span class="mobile-current">{{ table ? table.key : '数据库概览' }}</span>
         </div>
 
-        <div class="content-inner">
+        <div class="content-inner" :class="{ 'is-table-view': table }">
           <a-skeleton
             v-if="store.project.status === 'loading' || store.project.status === 'idle'"
             active

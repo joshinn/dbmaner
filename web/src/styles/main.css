@@ -305,6 +305,8 @@ code, kbd { font-family: var(--font-mono); }
 
 .content { min-height: calc(100vh - var(--topbar-h)); }
 .content-inner { max-width: 1280px; margin: 0 auto; padding: 32px 28px 54px; }
+/* 数据表详情页放宽内容区，让字段表格充分利用宽屏空间，避免不必要的横向滚动条。 */
+.content-inner.is-table-view { max-width: 1760px; }
 .page-kicker {
   display: flex; align-items: center; gap: 8px;
   font-size: 11px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase;
@@ -544,14 +546,6 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
 .tree-table-key { font-family: var(--font-mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-table-name { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tree-table-name.is-match { color: var(--accent); }
-.tree-table-delete {
-  appearance: none; -webkit-appearance: none;
-  flex: 0 0 auto; width: 26px; height: 26px; padding: 0;
-  border: 0; border-radius: 6px; background: transparent; box-shadow: none;
-  display: grid; place-items: center; color: var(--muted); opacity: 0; cursor: pointer;
-}
-.tree-table-item:hover .tree-table-delete, .tree-table-item:focus-within .tree-table-delete, .tree-table-row.is-active + .tree-table-delete { opacity: 1; }
-.tree-table-delete:hover { background: var(--danger-soft); color: var(--danger); }
 .tree-empty { text-align: center; padding: 24px 12px; color: var(--muted); font-size: 12px; }
 .tree-empty .anticon { font-size: 22px; color: var(--line-strong); margin-bottom: 8px; }
 .tree-empty strong { display: block; color: var(--ink); font-size: 13px; }
@@ -699,7 +693,7 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
 }
 
 @media (pointer: coarse) {
-  .db-card-actions, .tree-table-delete { opacity: 1; }
+  .db-card-actions { opacity: 1; }
 }
 
 /* --------------------------------------------------------------------------

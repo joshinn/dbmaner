@@ -7,7 +7,6 @@ import {
   UpOutlined,
   CloseOutlined,
   DatabaseOutlined,
-  DeleteOutlined,
   EditOutlined,
   FolderAddOutlined,
   FolderOutlined,
@@ -26,7 +25,7 @@ const props = defineProps({
   drawer: { type: Boolean, default: false },
 });
 
-const emit = defineEmits(['add-table', 'add-group', 'edit-group', 'delete-table', 'close']);
+const emit = defineEmits(['add-table', 'add-group', 'edit-group', 'close']);
 const router = useRouter();
 const searchInput = ref(null);
 
@@ -221,15 +220,6 @@ function openTable(tableKey) {
                       </span>
                       <span class="tree-field-count" :title="`${table.fieldCount} 个字段`">{{ table.fieldCount }}</span>
                     </a>
-                    <button
-                      type="button"
-                      class="tree-table-delete"
-                      :title="`删除数据表 ${table.key}`"
-                      :aria-label="`删除数据表 ${table.key}`"
-                      @click="emit('delete-table', table)"
-                    >
-                      <DeleteOutlined />
-                    </button>
                   </div>
                 </div>
               </div>
