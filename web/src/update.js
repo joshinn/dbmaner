@@ -1,6 +1,17 @@
 // Helpers for the "check for updates" button on the project library page.
 
+export const UPDATE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+export const UPDATE_STATE_KEY = 'dbmaner:update-check';
+
 export const PLATFORM_LABELS = { windows: 'Windows', macos: 'macOS', linux: 'Linux' };
+
+/** True on the first check or when at least one hour has passed since the last check. */
+export function shouldCheckForUpdate(lastCheckAt, now = Date.now()) {
+  const parsed = Number(lastCheckAt);
+  if (!Number.isFinite(parsed) || parsed <= 0) return true;
+  return now - parsed >= UPDATE_CHECK_INTERVAL_MS;
+}
+
 export const ARCH_LABELS = { x86_64: 'x64', arm64: 'ARM64' };
 
 export function normalizeVersion(raw) {

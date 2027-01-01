@@ -15,9 +15,13 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use crate::model::{DatabaseDetail, ProjectInfo, ProjectSummary, ENGINE_DEFINITIONS};
+use crate::settings;
 use crate::store::{
     DatabaseEditError, DatabaseInfoUpdate, FieldEdit, ProjectEditError, ProjectStore, ProjectView,
     RelationEdit, TableEditError, MAX_DATABASE_NAME_CHARS, MAX_DB_NAME_CHARS, MAX_DRIVER_CHARS,
@@ -32,14 +36,29 @@ use crate::sync::{self, ApplyRequest, ConflictSelection, SettingsUpdate};
 pub const INDEX_HTML: &str = include_str!("../web/dist/index.html");
 pub const STYLES_CSS: &str = include_str!("../web/dist/assets/app.css");
 pub const APP_JS: &str = include_str!("../web/dist/assets/app.js");
+pub const FAVICON_ICO: &[u8] = include_bytes!("../packaging/icons/windows/app.ico");
 
 /// Maximum accepted JSON payload for one imported project.
 pub const MAX_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Information needed to relaunch the executable on a different port.
+#[derive(Clone)]
+pub struct RuntimeInfo {
+    pub port: u16,
+    pub host: IpAddr,
+    pub executable: PathBuf,
+    pub store_dir: PathBuf,
+    pub no_open: bool,
+}
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<ProjectStore>,
     sync_lock: Arc<Mutex<()>>,
+    /// Notified by `POST /api/shutdown` or a port restart; consumed by the
+    /// graceful shutdown future in `main.rs`.
+    shutdown: Arc<tokio::sync::Notify>,
+    runtime: Option<RuntimeInfo>,
 }
 
 impl AppState {
@@ -47,7 +66,20 @@ impl AppState {
         Self {
             store: Arc::new(store),
             sync_lock: Arc::new(Mutex::new(())),
+            shutdown: Arc::new(tokio::sync::Notify::new()),
+            runtime: None,
         }
+    }
+
+    pub fn with_runtime(store: ProjectStore, runtime: RuntimeInfo) -> Self {
+        Self {
+            runtime: Some(runtime),
+            ..Self::new(store)
+        }
+    }
+
+    pub fn shutdown_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.shutdown.clone()
     }
 
     fn lock_sync(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -65,6 +97,8 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/app.js", get(script))
         .route("/api/health", get(health))
         .route("/api/meta", get(meta))
+        .route("/api/shutdown", post(shutdown))
+        .route("/api/settings/port", axum::routing::put(update_port))
         .route("/api/projects", get(list_projects).post(create_project))
         .route("/api/projects/import", post(import_project))
         .route(
@@ -152,7 +186,7 @@ async fn origin_guard(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://api.github.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://api.github.com http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 /// GitHub repository used for update checks (`/releases/latest`).
 const UPDATE_REPOSITORY: &str = "joshinn/dbmaner";
 
@@ -238,7 +272,14 @@ async fn index() -> Response {
 }
 
 async fn favicon() -> Response {
-    StatusCode::NO_CONTENT.into_response()
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("image/x-icon"),
+        )],
+        FAVICON_ICO,
+    )
+        .into_response()
 }
 
 async fn styles() -> Response {
@@ -249,7 +290,7 @@ async fn script() -> Response {
     asset_response(APP_JS, "text/javascript; charset=utf-8")
 }
 
-async fn meta() -> Response {
+async fn meta(State(state): State<AppState>) -> Response {
     let engines: Vec<Value> = ENGINE_DEFINITIONS
         .iter()
         .map(|definition| {
@@ -264,6 +305,7 @@ async fn meta() -> Response {
     json_no_store(json!({
         "version": env!("DBMANER_VERSION"),
         "repository": UPDATE_REPOSITORY,
+        "port": state.runtime.as_ref().map(|runtime| runtime.port),
         "engines": engines,
         "limits": {
             "filename": MAX_FILENAME_CHARS,
@@ -286,6 +328,89 @@ async fn meta() -> Response {
             "driver": MAX_DRIVER_CHARS,
         }
     }))
+}
+
+/// Ask the running server process to shut down gracefully.  The response is
+/// sent first; the server stops accepting connections and exits once in-flight
+/// requests finish.
+async fn shutdown(State(state): State<AppState>) -> Response {
+    state.shutdown.notify_one();
+    json_no_store(json!({ "shuttingDown": true }))
+}
+
+#[derive(Deserialize)]
+struct PortUpdate {
+    port: u16,
+}
+
+/// Persist a new listening port and relaunch the executable on that port.
+async fn update_port(
+    State(state): State<AppState>,
+    payload: Result<Json<PortUpdate>, JsonRejection>,
+) -> Response {
+    let payload = match payload {
+        Ok(Json(payload)) => payload,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "请提供有效的端口号（1-65535）。"),
+    };
+    if payload.port == 0 {
+        return json_error(StatusCode::BAD_REQUEST, "端口号需在 1-65535 之间。");
+    }
+    let Some(runtime) = state.runtime.clone() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "当前环境不支持重启服务。");
+    };
+    if payload.port == runtime.port {
+        return json_no_store(json!({ "port": runtime.port, "restarting": false }));
+    }
+    if let Err(err) = TcpListener::bind(SocketAddr::new(runtime.host, payload.port)) {
+        return json_error(
+            StatusCode::CONFLICT,
+            format!("端口 {} 已被占用或无法监听：{err}", payload.port),
+        );
+    }
+    if let Err(err) = settings::save_port(&runtime.store_dir, payload.port) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    }
+    if let Err(err) = spawn_restart(&runtime, payload.port) {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("无法启动新端口的服务进程：{err}"),
+        );
+    }
+    // Release the single-instance lock so the new process can open the store.
+    state.store.release_lock();
+    state.shutdown.notify_one();
+    println!("  端口已修改为 {}，正在重启 dbManer…", payload.port);
+    json_no_store(json!({ "port": payload.port, "restarting": true }))
+}
+
+fn spawn_restart(runtime: &RuntimeInfo, port: u16) -> std::io::Result<()> {
+    let mut command = Command::new(&runtime.executable);
+    command
+        .arg("--store")
+        .arg(&runtime.store_dir)
+        .arg("--host")
+        .arg(runtime.host.to_string())
+        .arg("--port")
+        .arg(port.to_string());
+    if runtime.no_open {
+        command.arg("--no-open");
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: survive parent exit.
+        command.creation_flags(0x0000_0008 | 0x0000_0200);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn().map(|_| ())
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -1120,6 +1245,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_endpoint_notifies_and_returns_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "dbmaner-server-shutdown-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ProjectStore::open(&dir).unwrap();
+        let state = AppState::new(store);
+        let notifier = state.shutdown_notifier();
+        let app = router(state);
+
+        let response = send(
+            &app,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/shutdown")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(body["shuttingDown"], true);
+        tokio::time::timeout(std::time::Duration::from_secs(1), notifier.notified())
+            .await
+            .expect("shutdown notifier should be triggered");
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn port_endpoint_validates_port_requires_runtime() {
+        let dir = std::env::temp_dir().join(format!(
+            "dbmaner-server-port-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ProjectStore::open(&dir).unwrap();
+        let app = router(AppState::new(store));
+
+        let invalid = send(
+            &app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings/port")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"port":0}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let no_runtime = send(
+            &app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings/port")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"port":4123}"#))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(no_runtime.status(), StatusCode::SERVICE_UNAVAILABLE);
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn serves_home_meta_and_security_headers() {
         let (app, dir) = test_app("home");
         let response = send(
@@ -1156,7 +1352,26 @@ mod tests {
             .any(|engine| engine["key"] == "generic" && engine["label"] == "逻辑模型"));
         assert_eq!(meta_json["limits"]["projectName"], 80);
         assert_eq!(meta_json["repository"], "joshinn/dbmaner");
+        assert!(meta_json.get("port").is_some());
         assert!(!meta_json["version"].as_str().unwrap_or("").is_empty());
+
+        let favicon = send(
+            &app,
+            Request::builder()
+                .uri("/favicon.ico")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(favicon.status(), StatusCode::OK);
+        assert_eq!(
+            favicon.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/x-icon"
+        );
+        let icon_bytes = axum::body::to_bytes(favicon.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&icon_bytes[..4], b"\x00\x00\x01\x00");
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
     }

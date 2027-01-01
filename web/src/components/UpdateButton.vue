@@ -8,6 +8,8 @@ import {
   normalizeVersion,
   pickReleaseAsset,
   platformLabel,
+  shouldCheckForUpdate,
+  UPDATE_STATE_KEY,
 } from '../update';
 
 const DEFAULT_REPOSITORY = 'joshinn/dbmaner';
@@ -15,6 +17,8 @@ const DEFAULT_REPOSITORY = 'joshinn/dbmaner';
 const version = ref('');
 const repository = ref(DEFAULT_REPOSITORY);
 const checking = ref(false);
+const hasUpdate = ref(false);
+const checkedAt = ref(0);
 const updateOpen = ref(false);
 const updateRelease = ref(null);
 const target = ref({ os: 'windows', arch: 'x86_64' });
@@ -35,6 +39,38 @@ const releaseNotes = computed(() => {
   if (!body) return '';
   return body.length > 4000 ? `${body.slice(0, 4000)}…` : body;
 });
+const buttonTitle = computed(() =>
+  hasUpdate.value
+    ? `发现新版本 v${latestVersion.value}，点击查看并下载`
+    : `当前版本 v${version.value}，点击检查更新`
+);
+
+function isValidRelease(release) {
+  return Boolean(release?.tag_name && Array.isArray(release.assets));
+}
+
+function readUpdateState() {
+  try {
+    const raw = window.localStorage.getItem(UPDATE_STATE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeUpdateState(release) {
+  checkedAt.value = Date.now();
+  try {
+    window.localStorage.setItem(
+      UPDATE_STATE_KEY,
+      JSON.stringify({ checkedAt: checkedAt.value, release })
+    );
+  } catch {
+    // Ignore storage failures (private mode / disabled storage).
+  }
+}
 
 onMounted(async () => {
   try {
@@ -45,7 +81,20 @@ onMounted(async () => {
     }
   } catch {
     // Keep the button hidden when metadata is unavailable.
+    return;
   }
+
+  const cached = readUpdateState();
+  const at = Number(cached?.checkedAt);
+  if (Number.isFinite(at) && at > 0) checkedAt.value = at;
+  const cachedRelease = isValidRelease(cached?.release) ? cached.release : null;
+  updateRelease.value = cachedRelease;
+  hasUpdate.value = Boolean(
+    cachedRelease && compareVersions(cachedRelease.tag_name, version.value) > 0
+  );
+
+  // Every visit to the home page triggers a silent check, throttled to 1 hour.
+  autoCheck();
 });
 
 async function fetchLatestRelease(repo) {
@@ -67,18 +116,38 @@ async function fetchLatestRelease(repo) {
   return response.json();
 }
 
+async function autoCheck() {
+  if (!version.value || checking.value || !shouldCheckForUpdate(checkedAt.value)) return;
+  // Record the attempt before fetching so failures still honor the 1-hour interval.
+  writeUpdateState(hasUpdate.value ? updateRelease.value : null);
+  try {
+    const release = await fetchLatestRelease(repository.value);
+    if (checking.value) return; // A manual check is in flight; don't overwrite its result.
+    const newer = Boolean(release?.tag_name && compareVersions(release.tag_name, version.value) > 0);
+    hasUpdate.value = newer;
+    updateRelease.value = newer ? release : null;
+    writeUpdateState(newer ? release : null);
+  } catch {
+    // Silent auto-check: keep the cached red-dot state and don't show an error toast.
+  }
+}
+
 async function checkForUpdate() {
   if (checking.value || !version.value) return;
   checking.value = true;
   try {
     const release = await fetchLatestRelease(repository.value);
-    if (!release || !release.tag_name || compareVersions(release.tag_name, version.value) <= 0) {
+    const newer = Boolean(release?.tag_name && compareVersions(release.tag_name, version.value) > 0);
+    hasUpdate.value = newer;
+    updateRelease.value = newer ? release : null;
+    writeUpdateState(newer ? release : null);
+    if (!newer) {
+      asset.value = null;
       toastSuccess(`当前已是最新版本 v${version.value}`);
       return;
     }
     target.value = await detectTarget();
     asset.value = pickReleaseAsset(release.assets, target.value.os, target.value.arch);
-    updateRelease.value = release;
     updateOpen.value = true;
   } catch (error) {
     toastError(errorMessage(error, '检查更新失败，请稍后重试。'));
@@ -113,12 +182,14 @@ function confirmDownload() {
   <a-button
     v-if="version"
     class="version-btn"
+    :class="{ 'has-update': hasUpdate }"
     :loading="checking"
-    :aria-label="`当前版本 v${version}，点击检查更新`"
-    :title="`当前版本 v${version}，点击检查更新`"
+    :aria-label="buttonTitle"
+    :title="buttonTitle"
     @click="checkForUpdate"
   >
     v{{ version }}
+    <span v-if="hasUpdate" class="version-update-dot" aria-hidden="true"></span>
   </a-button>
 
   <a-modal v-model:open="updateOpen" :title="null" :footer="null" :width="580" centered>

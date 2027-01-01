@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=dbManer
+GenericName=Database Structure Browser
+Comment=本地数据库结构浏览器
+Exec=dbManer
+Icon=dbmaner
+Terminal=false
+Categories=Development;Database;
+StartupNotify=false

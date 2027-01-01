@@ -243,8 +243,9 @@ pub struct ProjectStore {
     /// the `projects` lock.
     mutation_lock: Mutex<()>,
     id_counter: AtomicU64,
-    /// Cross-process single-instance lock; released automatically on drop.
-    _lock: fs::File,
+    /// Cross-process single-instance lock; released automatically on drop,
+    /// and explicitly before a self-restart so the new process can acquire it.
+    lock_handle: Arc<Mutex<Option<fs::File>>>,
 }
 
 impl ProjectStore {
@@ -276,8 +277,15 @@ impl ProjectStore {
             projects: RwLock::new(projects),
             mutation_lock: Mutex::new(()),
             id_counter: AtomicU64::new(0),
-            _lock: lock,
+            lock_handle: Arc::new(Mutex::new(Some(lock))),
         })
+    }
+
+    /// Release the single-instance lock before spawning a replacement process.
+    pub fn release_lock(&self) {
+        if let Ok(mut guard) = self.lock_handle.lock() {
+            drop(guard.take());
+        }
     }
 
     fn lock_mutations(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {

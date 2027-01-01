@@ -12,6 +12,30 @@ fn main() {
         }
     }
 
+    // Embed the brand mark as the Windows executable icon (CI MSVC uses rc.exe,
+    // GNU toolchains use windres).
+    println!("cargo:rerun-if-changed=packaging/icons/app.svg");
+    println!("cargo:rerun-if-changed=packaging/icons/windows/app.ico");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let mut resource = winres::WindowsResource::new();
+        resource.set_icon("packaging/icons/windows/app.ico");
+        resource.set("FileDescription", "dbManer - Database Structure Browser");
+        resource.set("ProductName", "dbManer");
+        resource.set("CompanyName", "dbManer");
+        if let Err(err) = resource.compile() {
+            println!("cargo:warning=无法嵌入 Windows 图标资源：{err}");
+        } else if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+            // GNU linkers may drop an unreferenced object from a static archive;
+            // pass the resource object directly so .rsrc survives --gc-sections.
+            if let Ok(out_dir) = std::env::var("OUT_DIR") {
+                let object = Path::new(&out_dir).join("resource.o");
+                if object.exists() {
+                    println!("cargo:rustc-link-arg={}", object.display());
+                }
+            }
+        }
+    }
+
     println!("cargo:rerun-if-env-changed=DBMANER_BUILD_VERSION");
     let version = std::env::var("DBMANER_BUILD_VERSION")
         .ok()

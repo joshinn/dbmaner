@@ -2,6 +2,8 @@
 import { DatabaseOutlined, ArrowLeftOutlined, AppstoreOutlined } from '@ant-design/icons-vue';
 import { dbUrl, projectUrl } from '../utils';
 import UpdateButton from './UpdateButton.vue';
+import AppSettingsButton from './AppSettingsButton.vue';
+import CloseAppButton from './CloseAppButton.vue';
 
 const props = defineProps({
   mode: { type: String, default: 'site' }, // site | simple | detail
@@ -25,12 +27,14 @@ const props = defineProps({
         </span>
       </router-link>
       <div class="header-meta">
+        <CloseAppButton />
         <span class="status-dot" aria-hidden="true"></span>
         <span>本地项目库</span>
         <span v-if="projectCount !== null" class="header-count" :title="`本地已保存 ${projectCount} 个项目`">
           {{ projectCount }} 个项目
         </span>
         <UpdateButton />
+        <AppSettingsButton />
       </div>
     </div>
   </header>

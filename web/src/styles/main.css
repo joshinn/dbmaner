@@ -893,12 +893,21 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
    Version / update check button and modal
    -------------------------------------------------------------------------- */
 .version-btn.ant-btn {
+  position: relative; overflow: visible;
   display: inline-flex; align-items: center; justify-content: center;
   height: 28px; padding: 0 12px; border-radius: 7px;
   border-color: var(--line); color: var(--ink-2); font-size: 12px; line-height: 1;
   font-variant-numeric: tabular-nums; font-weight: 600;
 }
 .version-btn.ant-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent-strong); }
+.version-update-dot {
+  position: absolute; top: -3px; right: -3px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: #ff4d4f; box-shadow: 0 0 0 2px var(--surface);
+  pointer-events: none;
+}
+.app-settings-btn.ant-btn { width: 28px; padding: 0; font-size: 14px; }
+.app-settings-btn.ant-btn .anticon { font-size: 14px; }
 .update-modal .dbmaner-modal-title { margin: 0 0 6px; font-size: 18px; font-weight: 700; color: var(--ink); }
 .update-modal .dbmaner-modal-desc { margin: 0 0 12px; color: var(--muted); font-size: 13px; line-height: 1.6; }
 .update-notes {
@@ -923,3 +932,61 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
   color: var(--accent); font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
 }
 .update-link:hover { color: var(--accent-strong); text-decoration: underline; }
+
+
+/* --------------------------------------------------------------------------
+   Close-app button (next to the brand) and closed overlay
+   -------------------------------------------------------------------------- */
+.app-close-btn.ant-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 28px; padding: 0; border-radius: 7px;
+  margin-right: 21px; /* + header-meta 9px gap = 30px to the right neighbor */
+  border: 0; box-shadow: none; background: transparent; color: #FF7A3D;
+  font-size: 16px;
+}
+.app-close-btn.ant-btn .anticon { font-size: 16px; }
+.app-close-btn.ant-btn:hover:not(:disabled),
+.app-close-btn.ant-btn:focus-visible:not(:disabled) {
+  border: 0; color: #e5672c; background: #fff3ec;
+}
+.app-close-btn.ant-btn:not(:disabled):active { background: #ffe6d8; }
+.app-close-btn.ant-btn.is-closed,
+.app-close-btn.ant-btn:disabled,
+.app-close-btn.ant-btn:disabled:hover {
+  border: 0; background: transparent; box-shadow: none;
+  color: #7E8993; cursor: default;
+}
+.close-app-modal .dbmaner-modal-title { margin: 0 0 6px; font-size: 18px; font-weight: 700; color: var(--ink); }
+.close-app-modal .dbmaner-modal-desc { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.65; }
+.app-closed-overlay {
+  position: fixed; inset: 0; z-index: 3500;
+  display: grid; place-items: center; padding: 24px;
+  background: rgba(20, 32, 28, 0.55); backdrop-filter: blur(2px);
+}
+.app-closed-card {
+  max-width: 420px; padding: 22px 24px; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-md);
+  text-align: center;
+}
+.app-closed-card h2 { margin: 0 0 8px; font-size: 18px; color: var(--ink); }
+.app-closed-card p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.65; }
+
+.app-restart-overlay {
+  position: fixed; inset: 0; z-index: 3600;
+  display: grid; place-items: center; padding: 24px;
+  background: rgba(20, 32, 28, 0.55); backdrop-filter: blur(2px);
+}
+.app-restart-card {
+  max-width: 420px; padding: 22px 24px; border-radius: var(--radius);
+  background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-md);
+  text-align: center;
+}
+.app-restart-card h2 { margin: 0 0 8px; font-size: 18px; color: var(--ink); }
+.app-restart-card p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.65; }
+.app-restart-card a { color: var(--accent); font-weight: 600; }
+.app-restart-spinner {
+  width: 26px; height: 26px; margin: 0 auto 12px;
+  border: 2px solid var(--line); border-top-color: var(--accent);
+  border-radius: 50%; animation: app-restart-spin 0.8s linear infinite;
+}
+@keyframes app-restart-spin { to { transform: rotate(360deg); } }

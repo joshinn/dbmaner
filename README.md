@@ -54,7 +54,9 @@ cargo build --release
 ./target/release/dbManer
 ```
 
-默认会在 `127.0.0.1:3860` 启动服务（仅本机可访问），终端会打印本机地址并自动打开默认浏览器访问项目库首页。如果 `3860` 已被占用，会自动换用一个空闲端口。终端按 `Ctrl+C` 停止服务。
+默认会在 `127.0.0.1:3860` 启动服务（仅本机可访问），终端会打印本机地址并自动打开默认浏览器访问项目库首页。每次启动时都会检查目标端口（来自 `--port`、软件设置或默认 `3860`）是否被占用，若被占用则自动更换一个空闲端口启动，并在终端提示实际监听地址。终端按 `Ctrl+C` 停止服务，也可以点击首页「本地项目库」左侧的电源按钮关闭程序。
+
+首页版本按钮右侧的设置图标可打开「软件设置」修改监听端口：保存后 dbManer 会自动重启，并使用新端口重新打开软件；新端口会持久化到存储目录的 `settings.json`，下次启动继续生效（命令行 `--port` 优先级更高）。
 
 > 局域网访问时，若其他设备打不开，请检查本机防火墙是否放行 `dbManer.exe` 或对应端口（Windows 首次启动可能弹出「允许访问网络」提示，需勾选专用网络）。
 
@@ -72,7 +74,7 @@ cargo build --release
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
   --data <PATH>   启动时导入指定的 JSON 项目文件并保存到项目库（可选，可多次使用）
   --host <ADDR>   指定监听地址（默认 127.0.0.1，仅本机可访问；设为 0.0.0.0 允许局域网访问）
-  --port <PORT>   指定监听端口（默认 3860；默认端口被占用时自动改用空闲端口）
+  --port <PORT>   指定监听端口（默认 3860；端口被占用时自动改用空闲端口）
   --no-open       启动后不自动打开默认浏览器
   -h, --help      显示帮助
   -V, --version   显示版本号
@@ -200,7 +202,8 @@ dbv/
 | `GET /`、`GET /projects/...` | 返回内嵌单页应用，支持前端路由刷新与深链接 |
 | `GET /assets/app.css`、`GET /assets/app.js` | 返回内嵌静态资源 |
 | `GET /api/health` | 健康检查与项目数量 |
-| `GET /api/meta` | 返回后端引擎目录（`engines`：`key`、`label`、`supportKey`、`defaultDriver`）与输入长度上限（`limits`）；前端启动时加载以保持与后端单一来源一致 |
+| `GET /api/meta` | 返回当前监听端口 `port`、版本 `version`、仓库 `repository`、后端引擎目录（`engines`：`key`、`label`、`supportKey`、`defaultDriver`）与输入长度上限（`limits`）；前端启动时加载以保持与后端单一来源一致 |
+| `PUT /api/settings/port` | 修改监听端口。请求体 `{ "port": 3861 }`，端口范围 1-65535；若与当前端口相同则不重启，若被占用返回 `409`。保存后自动拉起新进程并优雅退出旧进程 |
 | `GET /api/projects` | 项目库列表：每个项目的摘要（按最新导入排序，不含完整表结构） |
 | `POST /api/projects` | 在项目库中新建空项目。请求体 `{ "name": "项目名", "description": "项目描述" }`（也兼容 `describe` 字段）；`name` 必填且最多 80 个字符，描述最多 300 个字符；成功返回 `201` 和 `{ project }`（新项目摘要，初始 0 个数据库、0 张表） |
 | `POST /api/projects/import?filename=<name>` | 导入 JSON 项目。请求体为文件原始内容，`Content-Type` 必须为 `application/json`（否则 `415`）；若携带 `Origin` 必须与 `Host` 同源（否则 `403`）。成功返回 `201` 和 `{ created, project }`，重复内容返回 `200`、`created: false`，校验失败返回 `400`，存储失败返回 `500` |
@@ -248,9 +251,26 @@ Rust 测试覆盖：模型解析与计数、引擎类型映射、关系解析、
 
 推送任意 Git tag 后，`.github/workflows/release.yml` 会自动构建前端和 Rust 可执行文件，并创建对应 tag 的 GitHub Release。Release 附件：
 
-- Linux x86_64 / ARM64：`dbManer-<tag>-linux-x86_64.tar.gz`、`dbManer-<tag>-linux-arm64.tar.gz`（压缩包内为无后缀 ELF 可执行文件 `dbManer`）
-- Windows x86_64 / ARM64：`dbManer-<tag>-windows-x86_64.exe`、`dbManer-<tag>-windows-arm64.exe`（直接下载的独立 `.exe`）
-- macOS x86_64 / ARM64：`dbManer-<tag>-macos-x86_64.dmg`、`dbManer-<tag>-macos-arm64.dmg`（DMG 内包含 `dbManer.app` 及 `Applications` 快捷方式，使用 `packaging/macos/Info.plist` 生成并做临时签名）
+- Linux x86_64 / ARM64：`dbManer-<tag>-linux-x86_64.tar.gz`、`dbManer-<tag>-linux-arm64.tar.gz`（压缩包内为无后缀 ELF 可执行文件 `dbManer`、`dbmaner.png` 与 `dbmaner.desktop`）
+- Windows x86_64 / ARM64：`dbManer-<tag>-windows-x86_64.exe`、`dbManer-<tag>-windows-arm64.exe`（直接下载的独立 `.exe`，已内嵌软件图标）
+- macOS x86_64 / ARM64：`dbManer-<tag>-macos-x86_64.dmg`、`dbManer-<tag>-macos-arm64.dmg`（DMG 内包含 `dbManer.app` 及 `Applications` 快捷方式，使用 `packaging/macos/Info.plist` 和 `packaging/icons/macos/AppIcon.icns` 生成并做临时签名）
+
+### 软件图标
+
+三平台图标统一来自首页左上角品牌标识（深绿圆角底 + 薄荷绿 Ant Design `DatabaseOutlined` 机柜图标），权威源文件为 `packaging/icons/app.svg`，与 `web/index.html` 的浏览器标签页图标及 `/favicon.ico` 同款；运行 `python packaging/icons/generate.py` 可重新生成全部尺寸（仅依赖 Python 标准库）。
+
+- **Windows**：`packaging/icons/windows/app.ico` 含 16/24/32/48/64/128/256 七种尺寸，由 `build.rs` 通过 `winres` 嵌入 `dbManer.exe`（MSVC 用 `rc.exe`，GNU 用 `windres`）；本地服务同时通过 `/favicon.ico` 提供同一图标。
+- **macOS**：`packaging/icons/macos/AppIcon.icns` 含 16–1024 及 @2x Retina 尺寸，背景铺满画布（圆角由 macOS 系统自动裁切）；`Info.plist` 中 `CFBundleIconFile` / `CFBundleIconName` 指向 `AppIcon.icns`，发布工作流将其复制到 `dbManer.app/Contents/Resources/` 后再签名。
+- **Linux**：`packaging/icons/linux/hicolor/<尺寸>x<尺寸>/apps/dbmaner.png` 提供 16–512 像素图标，遵循 freedesktop 图标主题规范，配套 `dbmaner.desktop`。手动安装桌面图标示例：
+
+```bash
+mkdir -p ~/.local/share/icons/hicolor/512x512/apps ~/.local/share/applications
+cp dbmaner.png ~/.local/share/icons/hicolor/512x512/apps/dbmaner.png
+cp dbmaner.desktop ~/.local/share/applications/
+chmod +x dbManer
+```
+
+macOS 使用说明：`dbManer.app` 在 `Info.plist` 中声明了 `LSUIElement`，属于后台辅助应用（不在 Dock 显示图标、也不会出现图标一直弹跳）；启动后会在后台运行本地服务并自动打开浏览器。退出时在「活动监视器」中结束 `dbManer` 进程，或在终端执行 `pkill -x dbManer`。首次从网络下载的 dmg 可能带隔离属性并被 Gatekeeper 拦截（提示无法验证开发者或已损坏），可右键「打开」，或执行 `xattr -dr com.apple.quarantine /Applications/dbManer.app`。
 
 工作流会把 tag 名称（去掉前缀 `v`）通过 `DBMANER_BUILD_VERSION` 注入 Rust 构建，`dbManer --version` 与 macOS `.app` 版本保持一致。
 

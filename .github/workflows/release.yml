@@ -96,7 +96,8 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/dbManer" "dist/dbManer"
           chmod +x dist/dbManer
-          tar -C dist -czf "dist/dbManer-${{ github.ref_name }}-${{ matrix.asset }}" dbManer
+          cp packaging/icons/linux/dbmaner.png packaging/icons/linux/dbmaner.desktop dist/
+          tar -C dist -czf "dist/dbManer-${{ github.ref_name }}-${{ matrix.asset }}" dbManer dbmaner.png dbmaner.desktop
 
       - name: Package (Windows .exe)
         if: matrix.platform == 'windows'
@@ -118,6 +119,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/dbManer" "$APP_DIR/Contents/MacOS/dbManer"
           chmod +x "$APP_DIR/Contents/MacOS/dbManer"
           sed "s/__VERSION__/${APP_VERSION}/g" packaging/macos/Info.plist > "$APP_DIR/Contents/Info.plist"
+          cp packaging/icons/macos/AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
           codesign --force --deep --sign - "$APP_DIR"
           mkdir -p "$DMG_ROOT"
           cp -R "$APP_DIR" "$DMG_ROOT/dbManer.app"

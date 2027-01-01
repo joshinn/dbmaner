@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assetSuffix, compareVersions, normalizeVersion, pickReleaseAsset, platformLabel } from '../src/update.js';
+import {
+  assetSuffix,
+  compareVersions,
+  normalizeVersion,
+  pickReleaseAsset,
+  platformLabel,
+  shouldCheckForUpdate,
+  UPDATE_CHECK_INTERVAL_MS,
+} from '../src/update.js';
 
 test('normalizeVersion strips leading v', () => {
   assert.equal(normalizeVersion('v1.2.3'), '1.2.3');
@@ -31,4 +39,14 @@ test('pickReleaseAsset matches platform and cpu suffix', () => {
   assert.equal(pickReleaseAsset(assets, 'macos', 'x86_64').name, 'dbManer-v0.2.0-macos-x86_64.dmg');
   assert.equal(pickReleaseAsset(assets, 'linux', 'arm64'), null);
   assert.equal(platformLabel('macos', 'arm64'), 'macOS ARM64');
+});
+
+test('shouldCheckForUpdate enforces a minimum one-hour interval', () => {
+  const now = Date.UTC(2027, 0, 1, 12, 0, 0);
+  assert.equal(UPDATE_CHECK_INTERVAL_MS, 60 * 60 * 1000);
+  assert.equal(shouldCheckForUpdate(0, now), true);
+  assert.equal(shouldCheckForUpdate(null, now), true);
+  assert.equal(shouldCheckForUpdate(now - UPDATE_CHECK_INTERVAL_MS + 1, now), false);
+  assert.equal(shouldCheckForUpdate(now - UPDATE_CHECK_INTERVAL_MS, now), true);
+  assert.equal(shouldCheckForUpdate(now - UPDATE_CHECK_INTERVAL_MS * 2, now), true);
 });

@@ -10,14 +10,14 @@
 - 项目概览可编辑项目名称 / describe（描述）、导出与 JSON 导入格式一致的项目文件、对数据库做新增 / 删除 / 改名。
 - 数据库详情页可编辑完整**数据库信息**（名称、引擎、主机、端口、数据库名、JDBC 驱动）；左侧树可新建 / 重命名分组、新建 / 删除 / 编辑表；右侧可编辑表名 / 显示名称 / 分组、增删改字段（字段名、中文名称、数据类型、约束、默认值、备注）以及增删改关联关系。
 - 交付单个可执行文件：`target/release/dbManer`。HTML / CSS / JS 通过 `include_str!` 嵌入；默认监听 `127.0.0.1`（可用 `--host 0.0.0.0` 显式允许局域网访问）并自动打开浏览器首页。
-- 首页顶部右侧有版本号边框按钮（`v{版本}`，版本来自 `GET /api/meta` 的 `version`；同一响应还返回 `repository: joshinn/dbmaner`）；点击后浏览器直接请求 GitHub `releases/latest` 与当前版本做数值比较，有新版本时弹出更新提示，确认后按浏览器平台与 CPU 架构选择 release 资产（Windows `.exe`、macOS `.dmg`、Linux `.tar.gz`，均区分 `x86_64` / `arm64`）并触发下载，找不到匹配资产时给出发布页入口。`Content-Security-Policy` 的 `connect-src` 仅额外放行 `https://api.github.com`。
+- 首页顶部右侧有版本号边框按钮（`v{版本}`，版本来自 `GET /api/meta` 的 `version`；同一响应还返回 `repository: joshinn/dbmaner`）；每次进入首页都会静默检查 GitHub `releases/latest`（按 `localStorage` 的 `dbmaner:update-check` 记录最近检查时间，最小间隔 1 小时，失败也计入间隔），发现新版本时在版本按钮右上角显示红色圆点并缓存 release 信息（后续进入首页仍显示红点，不弹窗、不报错）；点击按钮则主动检查并弹出更新提示，确认后按浏览器平台与 CPU 架构选择 release 资产（Windows `.exe`、macOS `.dmg`、Linux `.tar.gz`，均区分 `x86_64` / `arm64`）并触发下载，找不到匹配资产时给出发布页入口。`Content-Security-Policy` 的 `connect-src` 额外放行 `https://api.github.com` 与本机回环端口（`http://127.0.0.1:*`、`http://localhost:*`）。版本按钮右侧有同风格设置图标按钮，点击弹出「软件设置」配置软件端口（端口下方提示修改后软件会重启）；保存经 `PUT /api/settings/port` 校验并持久化到 `<store>/settings.json`，随后释放单实例锁、拉起使用新端口的独立新进程并优雅退出旧进程，前端轮询新端口 `/api/health` 就绪后自动跳转到新地址，新进程按原 `--no-open` 设置决定是否打开浏览器。
 - 原始 JSON 文件不改写；所有界面编辑以覆盖数据形式持久化在本地项目索引中；导出时再合并为与导入文件同结构的完整 JSON。
 
 ## 2. 技术约束
 
 - Rust 2021；依赖仅 `axum 0.8`、`tokio`、`serde` / `serde_json`。
 - 前端与 Node.js 版本固定为 `24.24.0`（`.nvmrc`，CI / 发布工作流 `setup-node` 同版本）；前端为 Vue 3 + Ant Design Vue 4 + Vue Router 4，由 Vite 构建到 `web/dist`，产物通过 `include_str!` 嵌入；运行时不依赖 Node、CDN 或外网资源。前端包名为 `dbmaner-web`。
-- 默认仅监听 `127.0.0.1`（仅本机可访问）；显式 `--host 0.0.0.0` 才允许局域网访问并在启动时打印无鉴权风险提示；默认端口 `3860`，被占用时自动换空闲端口。
+- 默认仅监听 `127.0.0.1`（仅本机可访问）；显式 `--host 0.0.0.0` 才允许局域网访问并在启动时打印无鉴权风险提示；默认端口 `3860`。端口优先级：`--port` > `<store>/settings.json` 持久化的端口 > 默认 `3860`；每次启动均以实际 `bind` 检查端口占用，无论端口来自哪里，只要被占用就自动改用系统分配的空闲端口启动并打印提示（不改写已保存的端口设置，占用解除后恢复原端口）。
 - 启动参数：`--store <DIR>`、`--data <PATH>`（可多次）、`--host <ADDR>`、`--port <PORT>`、`--no-open`、`-h` / `--help`、`-V` / `--version`；同时支持 `--key=value` 写法。
 - 存储目录优先级：`--store` > 环境变量 `DBMANER_DATA_DIR` > 系统应用数据目录（macOS 为 `~/Library/Application Support/dbManer`，Windows 为 `%APPDATA%\dbManer`，Linux 为 `$XDG_DATA_HOME/dbManer` 或 `~/.local/share/dbManer`）> `./.dbManer-data`。
 - 存储结构：`projects/<projectId>/state.json`（单项目状态分片）+ `models/<projectId>.json` + `.dbmaner.lock` 单实例文件锁；写入使用临时文件 + `fsync` + 重命名 + 目录 `fsync`。内部生成的实体 / 字段 / 关系 / 关系图 / 类型支持 ID 使用 `dbManer-` 前缀。
@@ -40,10 +40,11 @@
   - `src/sync.rs`：Git 多用户同步引擎（配置读写、按仓库 URL 缓存的 Git cache clone、`git ls-tree`/`git show` 读取远端快照、规范化内容指纹与 L/R/B 三路分类、选择性拉取/上传、冲突快照记录与解决（保留本地自动 commit/rebase/push 或采用远端覆盖本地）、项目级全局/自定义仓库解析；含分类矩阵与规范化相等单元测试）。
   - `src/store/tests.rs`：存储层、锁、导出回环单元测试。
   - `src/server.rs`：内嵌资源、JSON API、`GET /api/meta`（引擎目录与长度上限）、上传大小限制、导出下载响应、Origin 同源校验、安全响应头、`/api/sync/*` 与冲突解决接口、列表/详情附带 `syncState` / `syncConflict`，以及 HTTP 集成测试。
-  - `build.rs`：校验 `web/dist` 三个内嵌产物存在；从 `DBMANER_BUILD_VERSION`（release tag）注入 `DBMANER_VERSION`。
+  - `build.rs`：校验 `web/dist` 三个内嵌产物存在；从 `DBMANER_BUILD_VERSION`（release tag）注入 `DBMANER_VERSION`；Windows 目标下通过 `winres` 将 `packaging/icons/windows/app.ico` 嵌入 exe（GNU 目标下额外把 `resource.o` 直接传给链接器，避免 `--gc-sections` 丢弃 `.rsrc`）。
   - `web/src/`：Vue 3 + Ant Design Vue 单页应用（首页项目库、项目概览、数据库详情、弹窗与移动端抽屉）；`web/dist/` 为构建产物，由 `src/server.rs` 内嵌。
-  - `.github/workflows/release.yml`：推送任意 tag 自动构建前端 + Linux / Windows / macOS 的 x86_64 与 ARM64 产物并发布 GitHub Release；Windows 直接提供独立 `.exe`，macOS 打包 `dbManer.app` 并生成包含 `Applications` 快捷方式的 `.dmg`，临时签名后上传。
-  - `packaging/macos/Info.plist`：macOS `.app` 包信息模板（`CFBundleShortVersionString` / `CFBundleVersion` 由工作流按 tag 去掉前缀 `v` 替换）。
+  - `.github/workflows/release.yml`：推送任意 tag 自动构建前端 + Linux / Windows / macOS 的 x86_64 与 ARM64 产物并发布 GitHub Release；Windows 直接提供独立 `.exe`（内嵌图标），Linux 压缩包附带 `dbmaner.png` 与 `dbmaner.desktop`，macOS 打包 `dbManer.app`（含 `AppIcon.icns`）并生成包含 `Applications` 快捷方式的 `.dmg`，临时签名后上传。
+  - `packaging/macos/Info.plist`：macOS `.app` 包信息模板（`CFBundleShortVersionString` / `CFBundleVersion` 由工作流按 tag 去掉前缀 `v` 替换）；`CFBundleIconFile` / `CFBundleIconName` 指向 `AppIcon.icns`；声明 `LSUIElement=true`，作为后台辅助应用运行（不显示 Dock 图标、避免 CLI 二进制在 Dock 持续弹跳），退出用活动监视器或 `pkill -x dbManer`。
+  - `packaging/icons/`：统一软件图标资产，源为 `app.svg`（首页左上角深绿圆角底 + 薄荷绿 Ant Design `DatabaseOutlined` 机柜图标，与 `web/index.html` favicon 及 `/favicon.ico` 同款）；`generate.py` 用纯 Python 标准库光栅化并生成 `windows/app.ico`（16–256 七尺寸，`build.rs` 嵌入 exe，`/favicon.ico` 同源提供）、`macos/AppIcon.icns`（16–1024 与 @2x，铺满画布由系统裁圆角）、`linux/hicolor/<n>x<n>/apps/dbmaner.png`（16–512）与 `dbmaner.desktop`。
   - `tests/fixtures/sample.pdma.json`：仅单元测试用样例，不在运行时加载；已纳入版本控制。
   - `.github/workflows/ci.yml`：push / PR 执行质量门槛。
   - `README.md`：使用说明、数据规则、API 文档。
@@ -58,6 +59,7 @@
   - `POST /api/projects/{id}/tables/{tableKey}/fields`、`PATCH / DELETE /api/projects/{id}/tables/{tableKey}/fields/{fieldKey}`
   - `POST /api/projects/{id}/relations`、`PATCH / DELETE /api/projects/{id}/relations/{relationId}`
   - `GET /api/projects/{id}/conflict/compare`（列出本地与远端逐项冲突对比）、`POST /api/projects/{id}/conflict/resolve`（`{ choice: "local" | "remote" | "custom", selections?: [{ key, choice }] }`，解决同步冲突并自动回写 Git；`custom` 按逐项选择合并）
+  - `POST /api/shutdown`（首页左上角品牌右侧关闭按钮的确认弹窗调用，触发优雅停机并退出进程）
   - `GET /api/sync/status`、`POST /api/sync/compare`（fetch + 三路对比，返回远端差异 `remoteChanges` 与本地待上传 `localChanges`，不改本地数据）、`POST /api/sync/apply`（`{ sync, uploads }` 选择性拉取/标记冲突/上传）、`GET / PUT /api/sync/settings`（全局仓库与项目级全局/自定义设置，落 `.dbmaner/sync/config.json`）
 - 当前测试：45 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试与 sync 分类/规范化测试），clippy / fmt 干净，`npm run build` 与 `npm test` 通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
 

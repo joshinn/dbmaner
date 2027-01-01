@@ -1,5 +1,6 @@
 mod model;
 mod server;
+mod settings;
 mod store;
 mod sync;
 
@@ -12,6 +13,7 @@ use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 
 use crate::store::{ImportOutcome, ProjectStore};
 
@@ -44,7 +46,7 @@ fn print_help() {
   --store <DIR>   指定本地项目存储目录（默认使用系统应用数据目录）
   --data <PATH>   启动时导入指定的 JSON 项目文件并保存到项目库（可选，可多次使用）
   --host <ADDR>   指定监听地址（默认 127.0.0.1，仅本机可访问；设为 0.0.0.0 允许局域网访问）
-  --port <PORT>   指定监听端口（默认 {DEFAULT_PORT}；默认端口被占用时自动改用空闲端口）
+  --port <PORT>   指定监听端口（默认 {DEFAULT_PORT}；端口被占用时自动改用空闲端口）
   --no-open       启动后不自动打开默认浏览器
   -h, --help      显示本帮助
   -V, --version   显示版本号
@@ -60,6 +62,23 @@ fn print_help() {
 
 fn bind_host(host: Option<IpAddr>) -> IpAddr {
     host.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// Try the preferred port (CLI / settings / default), and fall back to an
+/// OS-assigned free port whenever it is already occupied. Binding itself is
+/// the occupancy check, so there is no race between probing and listening.
+async fn bind_listener(host: IpAddr, requested_port: Option<u16>) -> Result<TcpListener, String> {
+    let preferred = requested_port.unwrap_or(DEFAULT_PORT);
+    match TcpListener::bind(SocketAddr::new(host, preferred)).await {
+        Ok(listener) => Ok(listener),
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+            eprintln!("提示：端口 {preferred} 已被占用，自动改用空闲端口。");
+            TcpListener::bind(SocketAddr::new(host, 0))
+                .await
+                .map_err(|err| format!("无法监听 {host} 的空闲端口：{err}"))
+        }
+        Err(err) => Err(format!("无法监听 {host}:{preferred}：{err}")),
+    }
 }
 
 fn parse_host(text: &str) -> Result<IpAddr, String> {
@@ -241,6 +260,10 @@ async fn run(options: Options) -> Result<(), String> {
         )
     })?;
 
+    let requested_port = options
+        .port
+        .or_else(|| settings::load_settings(&store_dir).port);
+
     let mut startup_notes: Vec<String> = Vec::new();
     for path in &options.data {
         let text = fs::read_to_string(path)
@@ -270,23 +293,7 @@ async fn run(options: Options) -> Result<(), String> {
 
     // 2. Bind to loopback by default; LAN access must be opted into explicitly.
     let host = bind_host(options.host);
-    let listener = match options.port {
-        Some(port) => TcpListener::bind(SocketAddr::new(host, port))
-            .await
-            .map_err(|err| format!("无法监听 {host}:{port}：{err}"))?,
-        None => match TcpListener::bind(SocketAddr::new(host, DEFAULT_PORT)).await {
-            Ok(listener) => listener,
-            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-                eprintln!("提示：默认端口 {DEFAULT_PORT} 已被占用，自动改用空闲端口。");
-                TcpListener::bind(SocketAddr::new(host, 0))
-                    .await
-                    .map_err(|err| format!("无法监听 {host} 的空闲端口：{err}"))?
-            }
-            Err(err) => {
-                return Err(format!("无法监听 {host}:{DEFAULT_PORT}：{err}"));
-            }
-        },
-    };
+    let listener = bind_listener(host, requested_port).await?;
 
     let port = listener
         .local_addr()
@@ -342,10 +349,19 @@ async fn run(options: Options) -> Result<(), String> {
         }
     }
 
-    // 5. Serve until interrupted.
-    let app = server::router(server::AppState::new(store));
+    // 5. Serve until interrupted, closed from the web page, or restarted on a new port.
+    let runtime = server::RuntimeInfo {
+        port,
+        host,
+        executable: env::current_exe().unwrap_or_else(|_| PathBuf::from("dbManer")),
+        store_dir: store_dir.clone(),
+        no_open: options.no_open,
+    };
+    let state = server::AppState::with_runtime(store, runtime);
+    let shutdown = state.shutdown_notifier();
+    let app = server::router(state);
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown))
         .await
         .map_err(|err| format!("HTTP 服务异常退出：{err}"))?;
     Ok(())
@@ -394,7 +410,7 @@ fn open_browser(_url: &str) -> io::Result<()> {
     ))
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(web_shutdown: std::sync::Arc<Notify>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -413,6 +429,9 @@ async fn shutdown_signal() {
 
     tokio::select! {
         _ = ctrl_c => {},
+        _ = web_shutdown.notified() => {
+            println!("  收到关闭请求，正在退出…");
+        },
         _ = terminate => {},
     }
 }
@@ -486,5 +505,20 @@ mod tests {
             parse_args(["--help".to_string()]).unwrap(),
             Cli::Help
         ));
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_free_port_when_preferred_port_is_busy() {
+        let host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let occupied = TcpListener::bind(SocketAddr::new(host, 0)).await.unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        let listener = bind_listener(host, Some(busy_port)).await.unwrap();
+        let actual_port = listener.local_addr().unwrap().port();
+        assert_ne!(actual_port, busy_port);
+        assert!(actual_port > 0);
+
+        let free = bind_listener(host, Some(0)).await.unwrap();
+        assert!(free.local_addr().unwrap().port() > 0);
     }
 }
