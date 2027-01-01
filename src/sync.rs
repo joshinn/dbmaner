@@ -262,6 +262,41 @@ fn repo_key(url: &str) -> String {
     fnv_hex(url.trim().as_bytes())
 }
 
+/// Validates a configured Git remote URL before it is stored or handed to
+/// `git clone` / `git remote set-url`.  Rejects option-like values (leading
+/// `-`), whitespace/control characters, and `ext::`-style remote helpers that
+/// would let a URL run arbitrary commands.
+fn validate_repo_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("请输入 Git 仓库地址。".to_string());
+    }
+    if url.starts_with('-') {
+        return Err("Git 仓库地址不能以「-」开头。".to_string());
+    }
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("Git 仓库地址不能包含空白或控制字符。".to_string());
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("::") {
+        return Err("不支持 Git 远端辅助命令（如 ext::）形式的仓库地址。".to_string());
+    }
+    let supported = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ssh://")
+        || lower.starts_with("git://")
+        || lower.starts_with("file://")
+        || Path::new(url).is_absolute()
+        || (url.contains('@') && url.contains(':'));
+    if !supported {
+        return Err(
+            "Git 仓库地址格式不受支持，请使用 http(s)://、ssh://、git@host:path 或本地绝对路径。"
+                .to_string(),
+        );
+    }
+    Ok(url.to_string())
+}
+
 fn sync_root(store_dir: &Path) -> PathBuf {
     store_dir.join(".dbmaner").join("sync")
 }
@@ -286,6 +321,9 @@ fn is_safe_id(id: &str) -> bool {
 }
 
 fn read_local_files(store_dir: &Path, id: &str) -> Option<ProjectFiles> {
+    if !is_safe_id(id) {
+        return None;
+    }
     let model = fs::read(store_dir.join("models").join(format!("{id}.json"))).ok()?;
     let state = fs::read(store_dir.join("projects").join(id).join("state.json")).ok()?;
     Some(ProjectFiles { state, model })
@@ -348,11 +386,7 @@ pub fn update_settings(store: &ProjectStore, update: SettingsUpdate) -> Result<S
     let mut config = read_config(dir);
     match update.target.as_deref().unwrap_or("global") {
         "global" => {
-            let repo = update.repo.trim();
-            if repo.is_empty() {
-                return Err("请输入 Git 仓库地址。".to_string());
-            }
-            config.global_repo = repo.to_string();
+            config.global_repo = validate_repo_url(&update.repo)?;
         }
         "project" => {
             let id = update.project_id.unwrap_or_default();
@@ -362,15 +396,12 @@ pub fn update_settings(store: &ProjectStore, update: SettingsUpdate) -> Result<S
             let id = id.trim().to_string();
             let mode = update.mode.unwrap_or_else(|| "global".to_string());
             if mode == "custom" {
-                let repo = update.repo.trim();
-                if repo.is_empty() {
-                    return Err("请输入 Git 仓库地址。".to_string());
-                }
+                let repo = validate_repo_url(&update.repo)?;
                 config.projects.insert(
                     id,
                     ProjectRepoSettings {
                         mode: "custom".to_string(),
-                        repo: repo.to_string(),
+                        repo,
                     },
                 );
             } else {
@@ -396,10 +427,16 @@ fn conflict_dir(root: &Path, id: &str) -> PathBuf {
 }
 
 fn read_baseline_meta(root: &Path, id: &str) -> Option<BaselineMeta> {
+    if !is_safe_id(id) {
+        return None;
+    }
     read_json::<BaselineMeta>(&baseline_dir(root, id).join("meta.json"))
 }
 
 fn read_baseline_files(root: &Path, id: &str) -> Option<ProjectFiles> {
+    if !is_safe_id(id) {
+        return None;
+    }
     let dir = baseline_dir(root, id);
     let state = fs::read(dir.join("state.json")).ok()?;
     let model = fs::read(dir.join("model.json")).ok()?;
@@ -478,6 +515,9 @@ pub fn conflict_map(store_dir: &Path) -> HashMap<String, ConflictMeta> {
 }
 
 fn read_conflict(root: &Path, id: &str) -> Option<(ConflictMeta, Option<ProjectFiles>)> {
+    if !is_safe_id(id) {
+        return None;
+    }
     let dir = conflict_dir(root, id);
     let meta = read_json::<ConflictMeta>(&dir.join("meta.json"))?;
     let snapshot = if meta.remote_hash == "absent" {
@@ -657,11 +697,8 @@ fn detect_branch(cache: &Path) -> String {
 }
 
 fn ensure_repo(store_dir: &Path, url: &str) -> Result<CacheRepo, String> {
-    let url = url.trim();
-    if url.is_empty() {
-        return Err("未配置 Git 仓库地址。".to_string());
-    }
-    let cache_dir = sync_root(store_dir).join("repos").join(repo_key(url));
+    let url = validate_repo_url(url)?;
+    let cache_dir = sync_root(store_dir).join("repos").join(repo_key(&url));
     if !cache_dir.join(".git").exists() {
         if cache_dir.exists() {
             let _ = fs::remove_dir_all(&cache_dir);
@@ -670,13 +707,13 @@ fn ensure_repo(store_dir: &Path, url: &str) -> Result<CacheRepo, String> {
             fs::create_dir_all(parent).map_err(|err| format!("无法创建同步目录：{err}"))?;
         }
         let cache_text = cache_dir.to_string_lossy().into_owned();
-        let output = run_git(None, &["clone", "--quiet", url, &cache_text])?;
+        let output = run_git(None, &["clone", "--quiet", &url, &cache_text])?;
         if !output.status.success() {
             let _ = fs::remove_dir_all(&cache_dir);
             return Err(format!("无法克隆 Git 仓库 {url}：{}", stderr_text(&output)));
         }
     } else {
-        let _ = run_git(Some(&cache_dir), &["remote", "set-url", "origin", url]);
+        let _ = run_git(Some(&cache_dir), &["remote", "set-url", "origin", &url]);
         let output = run_git(Some(&cache_dir), &["fetch", "--quiet", "--prune", "origin"])?;
         if !output.status.success() {
             return Err(format!("无法拉取 Git 仓库 {url}：{}", stderr_text(&output)));
@@ -1232,6 +1269,9 @@ fn apply_project_to_worktree(
     id: &str,
     intended: Option<&ProjectFiles>,
 ) -> Result<(), String> {
+    if !is_safe_id(id) {
+        return Err("项目 ID 不合法。".to_string());
+    }
     let state_path = cache_dir.join("projects").join(id).join("state.json");
     let model_path = cache_dir.join("models").join(format!("{id}.json"));
     match intended {
@@ -2975,6 +3015,9 @@ fn build_conflict_items(
 }
 
 pub fn compare_conflict(store: &ProjectStore, id: &str) -> Result<ConflictCompareResult, String> {
+    if !is_safe_id(id) {
+        return Err("项目 ID 不合法。".to_string());
+    }
     let root = sync_root(store.dir());
     let (meta, remote_snapshot) =
         read_conflict(&root, id).ok_or_else(|| "该项目没有待处理的同步冲突。".to_string())?;
@@ -3788,6 +3831,9 @@ pub fn resolve_conflict(
     choice: &str,
     selections: &[ConflictSelection],
 ) -> Result<(), String> {
+    if !is_safe_id(id) {
+        return Err("项目 ID 不合法。".to_string());
+    }
     let dir = store.dir().to_path_buf();
     let root = sync_root(&dir);
     let (meta, remote_snapshot) =
@@ -4458,5 +4504,57 @@ mod tests {
         let spec = &entry["schema"]["tableOverrides"][0];
         assert_eq!(spec["comment"], "远端注释");
         assert_eq!(spec["properties"][0]["value"], "1");
+    }
+}
+
+#[cfg(test)]
+mod p1_tests {
+    use super::*;
+
+    #[test]
+    fn repo_url_validation_blocks_option_injection_and_remote_helpers() {
+        assert!(validate_repo_url("-uhttp://evil.example/repo.git").is_err());
+        assert!(validate_repo_url("--upload-pack=sh").is_err());
+        assert!(validate_repo_url("ext::sh -c whoami").is_err());
+        assert!(validate_repo_url("ext::whoami").is_err());
+        assert!(validate_repo_url("https://example.com/repo.git\n--foo").is_err());
+        assert!(validate_repo_url("not a url").is_err());
+        assert!(validate_repo_url("   ").is_err());
+        assert_eq!(
+            validate_repo_url("  https://example.com/repo.git  ").unwrap(),
+            "https://example.com/repo.git"
+        );
+        assert!(validate_repo_url("git@github.com:org/repo.git").is_ok());
+        assert!(validate_repo_url("ssh://git@example.com/org/repo.git").is_ok());
+        assert!(validate_repo_url("file:///tmp/repo.git").is_ok());
+    }
+
+    #[test]
+    fn unsafe_project_ids_are_rejected_before_touching_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "dbmaner-sync-safeid-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let store = ProjectStore::open(root.join("store")).unwrap();
+        for bad in ["../escape", "a/b", "a\\b", "", "x y"] {
+            assert!(read_local_files(store.dir(), bad).is_none());
+            assert!(read_conflict(&sync_root(store.dir()), bad).is_none());
+            let err = compare_conflict(&store, bad).unwrap_err();
+            assert!(
+                err.contains("不合法"),
+                "unexpected error for {bad:?}: {err}"
+            );
+            let err = resolve_conflict(&store, bad, "local", &[]).unwrap_err();
+            assert!(
+                err.contains("不合法"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+        assert!(!root.join("escape").exists());
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
     }
 }

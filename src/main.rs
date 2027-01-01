@@ -317,9 +317,11 @@ async fn run(options: Options) -> Result<(), String> {
     println!();
     println!("  dbManer · 数据库结构浏览器  v{VERSION}");
     println!("  ────────────────────────────────────────────────────────");
-    println!("  本地地址    {url}");
+    println!("  本地地址    {browser_url}");
     if let Some(lan_url) = &lan_url {
-        println!("  局域网地址  {lan_url}");
+        if lan_url != &browser_url {
+            println!("  局域网地址  {lan_url}");
+        }
     }
     if host.is_unspecified() {
         println!("  安全提示    当前监听 0.0.0.0 且无鉴权，同网段设备可访问并修改项目库");

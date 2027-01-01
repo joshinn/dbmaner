@@ -15,10 +15,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::net::{IpAddr, SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::model::{
     DataTypeMappingDef, DatabaseDetail, DictDef, DomainDef, ProjectInfo, ProjectSummary, Property,
@@ -419,20 +420,80 @@ async fn update_port(
     if let Err(err) = settings::save_port(&runtime.store_dir, payload.port) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
-    if let Err(err) = spawn_restart(&runtime, payload.port) {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("无法启动新端口的服务进程：{err}"),
-        );
-    }
-    // Release the single-instance lock so the new process can open the store.
+    // The replacement process has to acquire the store's single-instance lock
+    // itself, so release it first and take it back if the replacement fails.
     state.store.release_lock();
+    let mut child = match spawn_restart(&runtime, payload.port) {
+        Ok(child) => child,
+        Err(err) => {
+            restore_after_failed_restart(&state, &runtime);
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("无法启动新端口的服务进程：{err}"),
+            );
+        }
+    };
+    if let Err(message) = wait_for_new_process(&runtime, payload.port, &mut child).await {
+        let _ = child.kill();
+        let _ = child.wait();
+        restore_after_failed_restart(&state, &runtime);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, message);
+    }
     state.shutdown.notify_one();
     println!("  端口已修改为 {}，正在重启 dbManer…", payload.port);
     json_no_store(json!({ "port": payload.port, "restarting": true }))
 }
 
-fn spawn_restart(runtime: &RuntimeInfo, port: u16) -> std::io::Result<()> {
+/// Reverts the saved port and re-acquires the store lock after a failed
+/// restart so the current process keeps running as the single instance.
+fn restore_after_failed_restart(state: &AppState, runtime: &RuntimeInfo) {
+    let _ = settings::save_port(&runtime.store_dir, runtime.port);
+    if let Err(err) = state.store.reacquire_lock() {
+        eprintln!("警告：端口切换失败后无法重新获取单实例锁：{err}");
+    }
+}
+
+/// Waits until the replacement process accepts connections on the target port
+/// or exits.  Bounds the wait so a stuck child never blocks the response.
+async fn wait_for_new_process(
+    runtime: &RuntimeInfo,
+    port: u16,
+    child: &mut Child,
+) -> Result<(), String> {
+    let connect_host = if runtime.host.is_unspecified() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        runtime.host
+    };
+    let addr = SocketAddr::new(connect_host, port);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!(
+                "新服务进程提前退出（{status}），端口已恢复为 {}。",
+                runtime.port
+            ));
+        }
+        let connected = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .is_ok_and(|result| result.is_ok());
+        if connected {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "新服务未能在端口 {port} 上就绪，端口已恢复为 {}。",
+                runtime.port
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn spawn_restart(runtime: &RuntimeInfo, port: u16) -> std::io::Result<Child> {
     let mut command = Command::new(&runtime.executable);
     command
         .arg("--store")
@@ -459,7 +520,7 @@ fn spawn_restart(runtime: &RuntimeInfo, port: u16) -> std::io::Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn().map(|_| ())
+    command.spawn()
 }
 
 async fn health(State(state): State<AppState>) -> Response {
@@ -990,6 +1051,24 @@ async fn rename_group(
     }
 }
 
+fn table_details_edit(payload: CreateTableRequest) -> TableDetailsEdit {
+    TableDetailsEdit {
+        key: payload.key,
+        name: payload.name,
+        group_id: payload.group_id,
+        comment: payload.comment,
+        properties: payload.properties.map(|items| {
+            items
+                .into_iter()
+                .map(|item| Property {
+                    key: item.key,
+                    value: item.value,
+                })
+                .collect()
+        }),
+    }
+}
+
 async fn create_table(
     State(state): State<AppState>,
     Path(project_id): Path<String>,
@@ -1000,7 +1079,7 @@ async fn create_table(
     };
     match state
         .store
-        .add_table(&project_id, &payload.key, &payload.name, &payload.group_id)
+        .add_table_with_details(&project_id, &table_details_edit(payload))
     {
         Ok(view) => project_payload_response(&view, StatusCode::CREATED),
         Err(error) => table_error_response(error),
@@ -1015,24 +1094,9 @@ async fn update_table(
     let Ok(Json(payload)) = payload else {
         return json_error(StatusCode::BAD_REQUEST, "请求内容格式不正确。");
     };
-    let edit = TableDetailsEdit {
-        key: payload.key,
-        name: payload.name,
-        group_id: payload.group_id,
-        comment: payload.comment,
-        properties: payload.properties.map(|items| {
-            items
-                .into_iter()
-                .map(|item| Property {
-                    key: item.key,
-                    value: item.value,
-                })
-                .collect()
-        }),
-    };
     match state
         .store
-        .update_table_details(&project_id, &table_key, &edit)
+        .update_table_details(&project_id, &table_key, &table_details_edit(payload))
     {
         Ok(view) => project_payload_response(&view, StatusCode::OK),
         Err(error) => table_error_response(error),
@@ -1999,5 +2063,104 @@ mod tests {
         assert_eq!(json["project"]["name"], "导入项目");
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn create_table_keeps_comment_and_properties() {
+        let (app, dir) = test_app("create-table-details");
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdma.json");
+        let payload = std::fs::read_to_string(fixture).unwrap();
+        let imported = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/api/projects/import?filename=sample.json")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(imported.status(), StatusCode::CREATED);
+        let imported = json_body(imported).await;
+        let id = imported["project"]["id"].as_str().unwrap().to_string();
+
+        let create = send(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/projects/{id}/tables"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"key":"audit_log","name":"审计日志","groupId":"sl","comment":"操作审计","properties":[{"key":"engine","value":"InnoDB"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let created = json_body(create).await;
+        let table = created["databases"][0]["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| group["tables"].as_array().unwrap())
+            .find(|table| table["key"] == "audit_log")
+            .expect("created table should be present in the response");
+        assert_eq!(table["comment"], "操作审计");
+        assert_eq!(table["properties"][0]["key"], "engine");
+        assert_eq!(table["properties"][0]["value"], "InnoDB");
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_port_restart_restores_port_and_store_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "dbmaner-server-restart-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        settings::save_port(&dir, 3860).unwrap();
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let new_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let store = ProjectStore::open(&dir).unwrap();
+        let state = AppState::with_runtime(
+            store,
+            RuntimeInfo {
+                port: 3860,
+                host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                executable: dir.join("missing-dbmaner-binary"),
+                store_dir: dir.clone(),
+                no_open: true,
+            },
+        );
+        let app = router(state);
+        let response = send(
+            &app,
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/settings/port")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(r#"{{"port":{new_port}}}"#)))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = json_body(response).await;
+        assert!(body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("无法启动新端口"));
+        assert_eq!(settings::load_settings(&dir).port, Some(3860));
+        assert!(
+            ProjectStore::open(&dir).is_err(),
+            "store lock must be re-acquired after a failed restart"
+        );
+        drop(app);
+        assert!(ProjectStore::open(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

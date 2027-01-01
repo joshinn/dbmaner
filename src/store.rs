@@ -389,6 +389,18 @@ impl ProjectStore {
         }
     }
 
+    /// Take the single-instance lock back when a port restart failed and this
+    /// process keeps serving.
+    pub fn reacquire_lock(&self) -> Result<(), String> {
+        let lock = acquire_store_lock(&self.dir)?;
+        let mut guard = self
+            .lock_handle
+            .lock()
+            .map_err(|_| "项目库锁状态异常。".to_string())?;
+        *guard = Some(lock);
+        Ok(())
+    }
+
     fn lock_mutations(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
         self.mutation_lock.lock().map_err(|_| {
             eprintln!("错误：项目库写入锁已中毒（先前线程异常退出），请重启 dbManer。");
@@ -1013,6 +1025,7 @@ impl ProjectStore {
     }
 
     /// Add a custom (initially empty) table to the project schema.
+    #[cfg(test)]
     pub fn add_table(
         &self,
         project_id: &str,
@@ -1020,8 +1033,36 @@ impl ProjectStore {
         name: &str,
         group_id: &str,
     ) -> Result<ProjectView, TableEditError> {
-        let clean_key = normalize_table_key(key).map_err(TableEditError::Invalid)?;
-        let clean_name = normalize_table_name(name).map_err(TableEditError::Invalid)?;
+        self.add_table_with_details(
+            project_id,
+            &TableDetailsEdit {
+                key: key.to_string(),
+                name: name.to_string(),
+                group_id: group_id.to_string(),
+                comment: None,
+                properties: None,
+            },
+        )
+    }
+
+    /// Create a table together with its comment and custom properties so the
+    /// create endpoint accepts the same fields as the update endpoint.
+    pub fn add_table_with_details(
+        &self,
+        project_id: &str,
+        input: &TableDetailsEdit,
+    ) -> Result<ProjectView, TableEditError> {
+        let clean_key = normalize_table_key(&input.key).map_err(TableEditError::Invalid)?;
+        let clean_name = normalize_table_name(&input.name).map_err(TableEditError::Invalid)?;
+        let clean_comment = match &input.comment {
+            Some(raw) => normalize_limited_text(raw, "表注释", MAX_FIELD_COMMENT_CHARS)
+                .map_err(TableEditError::Invalid)?,
+            None => String::new(),
+        };
+        let clean_properties = match &input.properties {
+            Some(list) => normalize_properties(list).map_err(TableEditError::Invalid)?,
+            None => Vec::new(),
+        };
         let _mutation = self.lock_mutations().map_err(TableEditError::Storage)?;
         let projects = self.read_projects();
         let Some(position) = projects.iter().position(|project| project.id == project_id) else {
@@ -1064,7 +1105,7 @@ impl ProjectStore {
                 "已存在同名数据表「{table_key}」，请换一个名称。"
             )));
         }
-        let requested_group = group_id.trim();
+        let requested_group = input.group_id.trim();
         let effective_group_id = if groups.is_empty() {
             String::new()
         } else if requested_group.is_empty() {
@@ -1093,11 +1134,11 @@ impl ProjectStore {
             id: new_id,
             key: clean_key,
             name: clean_name,
-            comment: String::new(),
+            comment: clean_comment,
             group_id: effective_group_id,
             fields: Vec::new(),
             indexes: Vec::new(),
-            properties: Vec::new(),
+            properties: clean_properties,
         });
         let specs = current.model.database_specs();
         let rebuilt = rebuild_project_with_schema(current, &specs, &overrides)

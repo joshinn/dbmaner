@@ -2786,3 +2786,56 @@ fn failed_raw_write_rolls_back_state_without_deleting_model() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn add_table_with_details_persists_comment_and_properties() {
+    let dir = temp_store_dir("add-table-details");
+    let source = sample_source();
+    let store = ProjectStore::open(&dir).unwrap();
+    let imported = store.import_str("建表详情.json", &source).unwrap();
+    let pid = imported.view().id.clone();
+
+    let created = store
+        .add_table_with_details(
+            &pid,
+            &TableDetailsEdit {
+                key: "audit_log".to_string(),
+                name: "审计日志".to_string(),
+                group_id: "sl".to_string(),
+                comment: Some(" 操作审计 ".to_string()),
+                properties: Some(vec![Property {
+                    key: "engine".to_string(),
+                    value: "InnoDB".to_string(),
+                }]),
+            },
+        )
+        .unwrap();
+    let table = test_table(&created, "audit_log").unwrap();
+    assert_eq!(table.comment, "操作审计");
+    assert_eq!(table.properties[0].key, "engine");
+    assert_eq!(table.properties[0].value, "InnoDB");
+
+    // Invalid details must be rejected before the table is created.
+    let err = store
+        .add_table_with_details(
+            &pid,
+            &TableDetailsEdit {
+                key: "bad_table".to_string(),
+                name: "坏表".to_string(),
+                group_id: "sl".to_string(),
+                comment: Some("第一行\n第二行".to_string()),
+                properties: None,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, TableEditError::Invalid(_)));
+    assert!(test_table(&store.get(&pid).unwrap(), "bad_table").is_none());
+
+    drop(store);
+    let reopened = ProjectStore::open(&dir).unwrap();
+    let persisted = test_table(&reopened.get(&pid).unwrap(), "audit_log").unwrap();
+    assert_eq!(persisted.comment, "操作审计");
+    assert_eq!(persisted.properties[0].value, "InnoDB");
+    drop(reopened);
+    let _ = fs::remove_dir_all(&dir);
+}
