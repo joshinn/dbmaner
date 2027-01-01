@@ -4620,3 +4620,153 @@ mod p1_tests {
         let _ = fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn run_git_in(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git should be installed for sync tests");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn sample_source() -> String {
+        fs::read_to_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdma.json"),
+        )
+        .expect("sample fixture should be readable")
+    }
+
+    fn configure_repo(store: &ProjectStore, repo: &str) {
+        update_settings(
+            store,
+            SettingsUpdate {
+                target: Some("global".to_string()),
+                project_id: None,
+                mode: None,
+                repo: repo.to_string(),
+            },
+        )
+        .expect("global repo setting should be accepted");
+    }
+
+    #[test]
+    fn push_pull_and_conflict_resolution_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "dbmaner-sync-e2e-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let remote = root.join("remote.git");
+        fs::create_dir_all(&remote).unwrap();
+        run_git_in(&remote, &["init", "--bare", "--quiet"]);
+        let repo_url = remote.to_string_lossy().into_owned();
+
+        // A creates a project and uploads it.
+        let store_a = ProjectStore::open(root.join("store-a")).unwrap();
+        let imported = store_a.import_str("端到端.json", &sample_source()).unwrap();
+        let id = imported.view().id.clone();
+        let name = imported.view().model.project.name.clone();
+        configure_repo(&store_a, &repo_url);
+
+        let plan = compare(&store_a).unwrap();
+        assert!(plan.remote_changes.is_empty());
+        assert!(
+            plan.local_changes.iter().any(|item| item.project_id == id),
+            "new local project should be listed for upload"
+        );
+        let uploaded = apply(
+            &store_a,
+            &ApplyRequest {
+                sync: Vec::new(),
+                uploads: vec![id.clone()],
+            },
+        )
+        .unwrap();
+        assert_eq!(uploaded.uploaded, vec![id.clone()]);
+        let after_push = compare(&store_a).unwrap();
+        assert!(after_push.local_changes.is_empty());
+        assert!(after_push.remote_changes.is_empty());
+
+        // B clones the same repo and pulls the project.
+        let store_b = ProjectStore::open(root.join("store-b")).unwrap();
+        configure_repo(&store_b, &repo_url);
+        let b_plan = compare(&store_b).unwrap();
+        assert_eq!(b_plan.remote_changes.len(), 1);
+        assert_eq!(b_plan.remote_changes[0].project_id, id);
+        assert_eq!(b_plan.remote_changes[0].kind, "new");
+        let pulled = apply(
+            &store_b,
+            &ApplyRequest {
+                sync: vec![id.clone()],
+                uploads: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(pulled.synced, vec![id.clone()]);
+        assert_eq!(store_b.get(&id).unwrap().model.project.name, name);
+
+        // Divergent edits produce a conflict on A after B pushes.
+        store_a.update_details(&id, "A 侧改名", None).unwrap();
+        store_b.update_details(&id, "B 侧改名", None).unwrap();
+        let b_upload = apply(
+            &store_b,
+            &ApplyRequest {
+                sync: Vec::new(),
+                uploads: vec![id.clone()],
+            },
+        )
+        .unwrap();
+        assert_eq!(b_upload.uploaded, vec![id.clone()]);
+
+        let conflict_plan = compare(&store_a).unwrap();
+        let remote_item = conflict_plan
+            .remote_changes
+            .iter()
+            .find(|item| item.project_id == id)
+            .expect("conflicting remote change should be reported");
+        assert_eq!(remote_item.kind, "conflict");
+        assert_eq!(remote_item.conflict_type.as_deref(), Some("both-modified"));
+
+        let marked = apply(
+            &store_a,
+            &ApplyRequest {
+                sync: vec![id.clone()],
+                uploads: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(marked.conflicts.len(), 1);
+        assert_eq!(marked.conflicts[0].project_id, id);
+        assert_eq!(
+            marked.conflicts[0].conflict_type.as_deref(),
+            Some("both-modified")
+        );
+        let compare_view = compare_conflict(&store_a, &id).unwrap();
+        assert!(compare_view.local_exists && compare_view.remote_exists);
+
+        // Resolving with the remote version adopts B's name and clears the conflict.
+        resolve_conflict(&store_a, &id, "remote", &[]).unwrap();
+        let resolved = store_a.get(&id).unwrap();
+        assert_eq!(resolved.model.project.name, "B 侧改名");
+        assert!(list_conflicts(store_a.dir()).is_empty());
+        let final_plan = compare(&store_a).unwrap();
+        assert!(final_plan.remote_changes.is_empty());
+        assert!(final_plan.local_changes.is_empty());
+
+        drop(store_a);
+        drop(store_b);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
