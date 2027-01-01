@@ -119,6 +119,8 @@ cargo build --release
 ```text
 <store>/
 ├── .dbmaner.lock           # 跨进程单实例文件锁（进程退出自动释放）
+├── .dbmaner/
+│   └── sync/               # Git 同步元数据：config.json、基线、待处理冲突与仓库缓存
 ├── projects/
 │   └── <projectId>/
 │       └── state.json      # 单项目状态：文件名、导入时间、显示名称、描述、数据库列表、表增删覆盖
@@ -136,6 +138,7 @@ cargo build --release
 - 编辑项目名称、描述、数据库信息或表结构只更新该项目自己的 `state.json` 覆盖字段，不重写其他项目、也不改写已保存的原始 JSON 文件；重启后仍以状态文件中的内容为准。原始 JSON 中的 `dbConn` 只在首次导入且状态尚未记录数据库列表时用于生成初始数据库列表。
 - 表结构覆盖保存在项目状态的 `schema` 字段中：`deletedTables` 记录被隐藏的原始表名，`addedTables` 记录在 dbManer 中新建的表及其字段，`tableOverrides` 记录对原始表的重命名 / 显示名称 / 分组 / 字段增删改，`addedGroups` 记录在 dbManer 中新建的分组，`groupOverrides` 记录重命名的原始分组，`deletedRelations` / `relationOverrides` 记录关联关系的删除与新增 / 编辑。新建或重命名的表名、字段名只允许字母、数字、下划线、连字符和 `$`，最长 64 个字符。
 - 启动时如果某个项目的状态文件或模型文件缺失、损坏或版本不受支持，只会跳过该条目并在终端给出提示，其余项目照常加载。
+- Git 同步的配置与元数据保存在 `<store>/.dbmaner/sync/`（`config.json`、`base/` 基线、`conflicts/` 冲突快照、`repos/` 仓库缓存）；仓库地址在保存前会校验，拒绝以 `-` 开头、包含空白或控制字符、以及 `ext::` 形式的地址。
 - 项目 ID 由时间戳和计数器生成（如 `p-1a2c09ce09e-0`），所有页面路由都带有项目 ID，因此不同项目中相同的数据库 ID／表名互不干扰。
 
 ## 数据解析规则
@@ -176,18 +179,34 @@ cargo build --release
 ## 项目结构
 
 ```text
-dbv/
+dbManer/
 ├── Cargo.toml
 ├── Cargo.lock
 ├── build.rs                   # 校验 web/dist 构建产物并注入 DBMANER_VERSION
 ├── README.md
 ├── src/
 │   ├── main.rs                # 命令行解析、项目存储初始化、启动、自动打开浏览器
-│   ├── model.rs               # 模型解析、引擎目录与类型映射、分组与关系构建、项目摘要
-│   ├── model/export.rs        # 导出路径：覆盖合并、凭据字段清洗
-│   ├── store.rs               # 本地项目库：导入、持久化、去重、移除、分片状态与单实例锁
-│   ├── store/tests.rs         # 存储层与导出回环单元测试
-│   └── server.rs              # Axum 路由、内嵌前端资源、JSON API、安全中间件
+│   ├── settings.rs            # 本地设置（监听端口）读写
+│   ├── model.rs               # 模型数据结构、摘要与类型映射出口
+│   ├── model/
+│   │   ├── raw.rs             # PDManer 原始 JSON 结构
+│   │   ├── build.rs           # 模型构建、覆盖合并与新增实体
+│   │   ├── engine.rs          # 引擎与 JDBC URL 解析辅助
+│   │   ├── export.rs          # 导出路径：覆盖合并、凭据字段清洗
+│   │   └── tests.rs           # 模型单元测试
+│   ├── store.rs               # 本地项目库核心：导入、持久化、去重、移除、分片状态与单实例锁
+│   ├── store/
+│   │   ├── schema.rs          # 数据库、分组、表、字段、关系与索引编辑
+│   │   ├── assets.rs          # 字典、域、数据类型、视图编辑
+│   │   └── tests.rs           # 存储层与导出回环单元测试
+│   ├── sync.rs                # Git 同步公共类型、配置、基线与同步计划
+│   ├── sync/
+│   │   ├── git.rs             # Git 子进程调用、仓库缓存、拉取与推送
+│   │   └── conflict.rs        # 字段级冲突比较、自定义合并与冲突解决
+│   ├── server.rs              # Axum 路由、中间件、内嵌前端资源与运行状态
+│   └── server/
+│       ├── api.rs             # JSON API 处理函数
+│       └── tests.rs           # HTTP 接口集成测试
 ├── tests/
 │   └── fixtures/
 │       └── sample.pdma.json   # 仅用于单元测试的样例模型
@@ -196,6 +215,8 @@ dbv/
     ├── vite.config.js         # 固定产物名配置（assets/app.js、assets/app.css）
     ├── index.html             # Vite 入口页面
     ├── src/                   # Vue 组件、路由、API、状态管理与样式
+    │   └── store/             # 状态容器（core.js）与模态框流程（modals.js），store.js 统一导出
+    ├── tests/                 # node:test 单元测试（utils / update / store）
     └── dist/                  # 构建产物（include_str! 嵌入，随仓库提供）
         ├── index.html
         └── assets/
@@ -258,7 +279,7 @@ cd web && npm ci && npm run build && npm test
 
 `cargo test` 同时运行 Rust 单元测试与 `src/server.rs` 中的 HTTP 集成测试（`tower::ServiceExt::oneshot`，覆盖 `/api/meta`、安全响应头、项目生命周期与导入接口的 Content-Type / Origin 校验）；`web/tests/` 下的 Node 单元测试覆盖路由拼接、字符计数与 `/api/meta` 应用逻辑。CI 工作流（`.github/workflows/ci.yml`）在 push / PR 时运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --locked`、前端构建与 `npm test`；发布工作流依赖该检查通过。
 
-Rust 测试覆盖：模型解析与计数、引擎类型映射、关系解析、非对象 JSON 根节点拒绝、JDBC URL 解析、空集合／`null` 容错、凭据不序列化、项目库新建空项目／导入／持久化／去重／改名与描述编辑／数据库新增（完整连接信息）与增删改／完整数据库信息编辑（多引擎切换与新增引擎往返）／分组新建、重命名与持久化／表的增删改与持久化（含分组移动、字段增删改、数据域类型保留、重命名后的索引与关联关系映射、新建空表与同名重建、表名大小写语义）／关联关系增删改与重命名同步／项目导出与重新导入往返（含逻辑数据库、零数据库、空分组、自定义关联关系、凭据与未知字段凭据清洗）／移除／分片损坏与隔离／单实例文件锁／锁中毒恢复／索引版本校验／命令行参数解析、HTTP 接口集成测试等。
+Rust 测试覆盖：模型解析与计数、引擎类型映射、关系解析、非对象 JSON 根节点拒绝、JDBC URL 解析、空集合／`null` 容错、凭据不序列化、项目库新建空项目／导入／持久化／去重／改名与描述编辑／数据库新增（完整连接信息）与增删改／完整数据库信息编辑（多引擎切换与新增引擎往返）／分组新建、重命名与持久化／表的增删改与持久化（含分组移动、字段增删改、数据域类型保留、重命名后的索引与关联关系映射、新建空表与同名重建、表名大小写语义）／关联关系增删改与重命名同步／项目导出与重新导入往返（含逻辑数据库、零数据库、空分组、自定义关联关系、凭据与未知字段凭据清洗）／移除／分片损坏与隔离／单实例文件锁／锁中毒恢复／索引版本校验／命令行参数解析、真实 Git 仓库的推送 / 拉取 / 字段级冲突解决端到端测试、HTTP 接口集成测试等。前端 `npm test` 覆盖工具函数、更新检查与 store 层（加载、导入、表编辑请求体与校验）流程。
 
 ## GitHub 发布
 
