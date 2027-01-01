@@ -1024,3 +1024,31 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
 .prop-row > .ant-select,
 .prop-row > .ant-input { flex: 1; }
 .index-meta-group { display: inline-flex; align-items: center; gap: 6px; }
+
+/* --------------------------------------------------------------------------
+   Change history modal
+   -------------------------------------------------------------------------- */
+.history-modal .dbmaner-modal-title { margin: 0 0 6px; font-size: 18px; font-weight: 700; color: var(--ink); }
+.history-modal .dbmaner-modal-desc { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.history-state { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 24px 0; color: var(--muted); font-size: 13px; }
+.history-state.is-error { justify-content: space-between; color: var(--danger); }
+.history-groups { max-height: 420px; overflow-y: auto; padding-right: 4px; }
+.history-group + .history-group { margin-top: 16px; }
+.history-date {
+  display: flex; align-items: center; gap: 8px; margin: 0 0 8px;
+  font-size: 13px; font-weight: 700; color: var(--ink-2);
+}
+.history-date-count { margin-left: auto; font-size: 11px; font-weight: 600; color: var(--muted); }
+.history-entries { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.history-entry {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 9px 12px; background: var(--surface-soft);
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm);
+}
+.history-entry-lines { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.history-line { font-size: 13px; color: var(--ink-2); line-height: 1.5; word-break: break-word; }
+.history-author {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: var(--muted); white-space: nowrap; padding-top: 1px;
+}
+.history-author .anticon { font-size: 12px; }

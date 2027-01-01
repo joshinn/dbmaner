@@ -1468,6 +1468,32 @@ fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<Proje
             return None;
         }
     };
+    project_view_from_source(entry, source, true)
+}
+
+/// Rebuild a project view from persisted model/state bytes, e.g. a historical
+/// Git snapshot.  Uses the same validation as loading a local project.
+pub(crate) fn project_view_from_snapshot(
+    id: &str,
+    model_bytes: &[u8],
+    state_bytes: &[u8],
+) -> Option<ProjectView> {
+    if !is_safe_id(id) {
+        return None;
+    }
+    let source = std::str::from_utf8(model_bytes).ok()?.to_string();
+    let state_text = std::str::from_utf8(state_bytes).ok()?;
+    let state = serde_json::from_str::<ProjectStateFile>(state_text).ok()?;
+    if state.version != 0 && state.version != INDEX_VERSION {
+        return None;
+    }
+    if state.entry.id != id {
+        return None;
+    }
+    project_view_from_source(state.entry, source, false)
+}
+
+fn project_view_from_source(entry: IndexEntry, source: String, warn: bool) -> Option<ProjectView> {
     let file_name = if entry.file_name.trim().is_empty() || is_generated_placeholder_source(&source)
     {
         String::new()
@@ -1489,10 +1515,9 @@ fn load_project_from_entry(models_dir: &Path, entry: IndexEntry) -> Option<Proje
     ) {
         Ok(model) => model,
         Err(err) => {
-            eprintln!(
-                "提示：跳过无法解析的项目文件 {}（{err}）。",
-                path.as_path().display()
-            );
+            if warn {
+                eprintln!("提示：跳过无法解析的项目文件「{}」（{err}）。", entry.id);
+            }
             return None;
         }
     };

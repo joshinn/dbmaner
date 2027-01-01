@@ -15,9 +15,11 @@
 
 mod conflict;
 mod git;
+mod history;
 
 pub use conflict::{compare_conflict, resolve_conflict, ConflictSelection};
 use git::*;
+pub use history::{database_history, project_history, table_history};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -1757,6 +1759,7 @@ mod p1_tests {
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+    use crate::store::{FieldEdit, TableDetailsEdit};
     use std::process::Command;
 
     fn run_git_in(dir: &Path, args: &[&str]) {
@@ -1777,6 +1780,20 @@ mod e2e_tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.pdma.json"),
         )
         .expect("sample fixture should be readable")
+    }
+
+    fn configured_author() -> String {
+        let output = Command::new("git")
+            .current_dir(std::env::temp_dir())
+            .args(["config", "--get", "user.name"])
+            .output()
+            .ok();
+        output
+            .filter(|item| item.status.success())
+            .and_then(|item| String::from_utf8(item.stdout).ok())
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "dbManer".to_string())
     }
 
     fn configure_repo(store: &ProjectStore, repo: &str) {
@@ -1900,6 +1917,171 @@ mod e2e_tests {
 
         drop(store_a);
         drop(store_b);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_reports_project_database_and_table_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "dbmaner-sync-history-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let remote = root.join("remote.git");
+        fs::create_dir_all(&remote).unwrap();
+        run_git_in(&remote, &["init", "--bare", "--quiet"]);
+        let repo_url = remote.to_string_lossy().into_owned();
+
+        let store = ProjectStore::open(root.join("store")).unwrap();
+        let imported = store.import_str("历史.json", &sample_source()).unwrap();
+        let id = imported.view().id.clone();
+
+        match project_history(&store, &id) {
+            Err(SyncError::Invalid(message)) => assert!(message.contains("Git 仓库")),
+            other => panic!("expected invalid repo error, got {other:?}"),
+        }
+
+        configure_repo(&store, &repo_url);
+        let upload = |store: &ProjectStore| {
+            let result = apply(
+                store,
+                &ApplyRequest {
+                    sync: Vec::new(),
+                    uploads: vec![id.clone()],
+                },
+            )
+            .unwrap();
+            assert_eq!(result.uploaded, vec![id.clone()]);
+        };
+
+        let view = store.get(&id).unwrap();
+        let db_a = view.model.databases[0].spec.id.clone();
+        let db_b = view.model.databases[1].spec.id.clone();
+        let db_a_name = view.model.databases[0].detail.summary.name.clone();
+        let db_b_name = view.model.databases[1].detail.summary.name.clone();
+        let target = view.model.databases[0]
+            .detail
+            .groups
+            .iter()
+            .flat_map(|group| group.tables.iter())
+            .find(|table| table.key == "inspection_area")
+            .expect("sample table should exist")
+            .clone();
+        let table_name = target.name.clone();
+        let group_id = target.group_id.clone();
+
+        // Commit 1: project creation.
+        upload(&store);
+        let project = project_history(&store, &id).unwrap();
+        assert_eq!(project.len(), 1);
+        assert_eq!(project[0].author, configured_author());
+        assert!(!project[0].deleted);
+        assert!(project[0].databases.contains(&db_a_name));
+        assert!(project[0].databases.contains(&db_b_name));
+        let db_history = database_history(&store, &id, &db_a).unwrap();
+        assert_eq!(db_history.len(), 1);
+        assert_eq!(db_history[0].action, "added");
+        let table_entries = table_history(&store, &id, &db_a, "inspection_area").unwrap();
+        assert_eq!(table_entries.len(), 1);
+        assert!(table_entries[0].changes[0].contains("新增数据表"));
+
+        // Commit 2: table comment + new field.
+        store
+            .update_table_details(
+                &id,
+                "inspection_area",
+                &TableDetailsEdit {
+                    key: "inspection_area".to_string(),
+                    name: table_name,
+                    group_id,
+                    comment: Some("新的表注释".to_string()),
+                    properties: None,
+                },
+            )
+            .unwrap();
+        store
+            .add_field(
+                &id,
+                "inspection_area",
+                &FieldEdit {
+                    key: "audit_owner".to_string(),
+                    name: "审计负责人".to_string(),
+                    data_type: "VARCHAR".to_string(),
+                    length: "64".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        upload(&store);
+
+        let project = project_history(&store, &id).unwrap();
+        assert_eq!(project.len(), 2);
+        assert!(project[0].databases.contains(&db_a_name));
+        assert!(project[0].databases.contains(&db_b_name));
+        let db_entries = database_history(&store, &id, &db_a).unwrap();
+        assert_eq!(db_entries.len(), 2);
+        assert_eq!(db_entries[0].action, "updated");
+        assert!(db_entries[0]
+            .tables
+            .iter()
+            .any(|name| name.contains("inspection_area")));
+        assert_eq!(db_entries[1].action, "added");
+        let table_entries = table_history(&store, &id, &db_a, "inspection_area").unwrap();
+        assert_eq!(table_entries.len(), 2);
+        assert!(table_entries[0]
+            .changes
+            .iter()
+            .any(|line| line.contains("修改表注释") && line.contains("新的表注释")));
+        assert!(table_entries[0]
+            .changes
+            .iter()
+            .any(|line| line.contains("新增字段") && line.contains("audit_owner")));
+        assert!(table_entries[1].changes[0].contains("新增数据表"));
+
+        // Commit 3: database rename only affects that database.
+        store.update_database(&id, &db_a, "主库改名").unwrap();
+        upload(&store);
+        let project = project_history(&store, &id).unwrap();
+        assert_eq!(project.len(), 3);
+        let renamed = "主库改名".to_string();
+        assert!(project[0].databases.contains(&renamed));
+        assert!(!project[0].databases.contains(&db_b_name));
+        let db_entries = database_history(&store, &id, &db_a).unwrap();
+        assert_eq!(db_entries.len(), 3);
+        assert_eq!(db_entries[0].action, "updated");
+        assert!(db_entries[0].tables.is_empty());
+        assert_eq!(db_entries[0].hash, project[0].hash);
+        let other_db_entries = database_history(&store, &id, &db_b).unwrap();
+        assert_eq!(other_db_entries.len(), 2);
+        assert_eq!(other_db_entries[0].hash, project[1].hash);
+
+        // Commit 4: project rename does not show up as a database or table change.
+        store.update_details(&id, "历史页项目改名", None).unwrap();
+        upload(&store);
+        let project = project_history(&store, &id).unwrap();
+        assert_eq!(project.len(), 4);
+        assert!(project[0].databases.is_empty());
+        assert!(!project[0].deleted);
+        assert_eq!(database_history(&store, &id, &db_a).unwrap().len(), 3);
+        assert_eq!(
+            table_history(&store, &id, &db_a, "inspection_area")
+                .unwrap()
+                .len(),
+            2
+        );
+
+        assert!(matches!(
+            project_history(&store, "../bad"),
+            Err(SyncError::Invalid(_))
+        ));
+        assert!(matches!(
+            table_history(&store, &id, &db_a, "  "),
+            Err(SyncError::Invalid(_))
+        ));
+
+        drop(store);
         let _ = fs::remove_dir_all(&root);
     }
 }

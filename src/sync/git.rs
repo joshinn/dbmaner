@@ -354,6 +354,30 @@ pub(super) fn refresh_repo(cache: &CacheRepo, repo_url: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Commit author identity: use the user's Git configuration when available so
+/// history attributes changes to the actual person, falling back to dbManer
+/// on machines without a configured identity.
+pub(super) fn commit_identity(cache: &Path) -> (String, String) {
+    let read = |key: &str| -> Option<String> {
+        let bytes = git_ok(cache, &["config", "--get", key]).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        let cleaned: String = text
+            .chars()
+            .filter(|ch| !ch.is_control() || *ch == ' ')
+            .collect();
+        let value = cleaned.trim().to_string();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value)
+        }
+    };
+    (
+        read("user.name").unwrap_or_else(|| "dbManer".to_string()),
+        read("user.email").unwrap_or_else(|| "dbmaner@local".to_string()),
+    )
+}
+
 pub(super) fn push_project_change(
     cache: &CacheRepo,
     repo_url: &str,
@@ -409,17 +433,13 @@ pub(super) fn push_project_change(
         if !has_changes {
             return Ok(PushOutcome::Unchanged { remote });
         }
+        let (name, email) = commit_identity(&cache.path);
+        let name_arg = format!("user.name={name}");
+        let email_arg = format!("user.email={email}");
         git_ok(
             &cache.path,
             &[
-                "-c",
-                "user.name=dbManer",
-                "-c",
-                "user.email=dbmaner@local",
-                "commit",
-                "-q",
-                "-m",
-                message,
+                "-c", &name_arg, "-c", &email_arg, "commit", "-q", "-m", message,
             ],
         )?;
         let refspec_out = format!("HEAD:refs/heads/{branch}");

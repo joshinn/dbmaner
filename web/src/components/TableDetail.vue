@@ -18,6 +18,7 @@ import {
   SearchOutlined,
   TableOutlined,
 } from '@ant-design/icons-vue';
+import ChangeHistoryButton from './ChangeHistoryButton.vue';
 import {
   openDeleteFieldModal,
   openDeleteIndexModal,
@@ -115,6 +116,13 @@ function rowClassName(record) {
           </div>
         </div>
         <div class="table-title-actions">
+          <ChangeHistoryButton
+            target="table"
+            :project-id="project.id"
+            :db-id="db.id"
+            :table-key="table.key"
+            :subject="table.name || table.key"
+          />
           <a-button @click="openTableEditModal(project.id, db.id, db, table)">
             <template #icon><EditOutlined /></template>
             编辑表

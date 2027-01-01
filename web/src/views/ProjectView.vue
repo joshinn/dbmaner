@@ -20,6 +20,7 @@ import {
   ExclamationCircleOutlined,
 } from '@ant-design/icons-vue';
 import AppHeader from '../components/AppHeader.vue';
+import ChangeHistoryButton from '../components/ChangeHistoryButton.vue';
 import GlobalSyncLoading from '../components/GlobalSyncLoading.vue';
 import StatCards from '../components/StatCards.vue';
 import SyncControls from '../components/SyncControls.vue';
@@ -394,6 +395,11 @@ function onDatabaseDeleted(targetPid) {
               </div>
             </div>
             <div class="project-head-actions">
+              <ChangeHistoryButton
+                target="project"
+                :project-id="pid"
+                :subject="project.name"
+              />
               <SyncControls
                 target="project"
                 :project-id="pid"

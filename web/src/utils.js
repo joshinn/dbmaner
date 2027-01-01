@@ -302,3 +302,29 @@ export async function copyText(text) {
 export function charLength(value) {
   return Array.from(String(value == null ? '' : value)).length;
 }
+
+export function historyDateKey(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '未知日期';
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+/**
+ * Groups history entries by their local calendar date while preserving the
+ * original order of both groups and entries.
+ */
+export function groupHistoryByDate(entries) {
+  const groups = [];
+  const byDate = new Map();
+  for (const entry of entries || []) {
+    const date = historyDateKey(entry?.time);
+    let group = byDate.get(date);
+    if (!group) {
+      group = { date, entries: [] };
+      byDate.set(date, group);
+      groups.push(group);
+    }
+    group.entries.push(entry);
+  }
+  return groups;
+}

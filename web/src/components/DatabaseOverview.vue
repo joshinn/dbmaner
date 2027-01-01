@@ -12,6 +12,7 @@ import {
   NodeIndexOutlined,
   ClusterOutlined,
 } from '@ant-design/icons-vue';
+import ChangeHistoryButton from './ChangeHistoryButton.vue';
 import StatCards from './StatCards.vue';
 import { formatCount, formatTimestamp, tableUrl } from '../utils';
 
@@ -70,6 +71,12 @@ function firstTableKey() {
         <p class="overview-desc">{{ overviewDescription }}</p>
       </div>
       <div class="overview-actions">
+        <ChangeHistoryButton
+          target="database"
+          :project-id="project.id"
+          :db-id="db.id"
+          :subject="db.name"
+        />
         <a-button @click="emit('edit-info')">
           <template #icon><EditOutlined /></template>
           编辑数据库信息

@@ -1340,6 +1340,58 @@ pub(super) async fn resolve_conflict(
     }
 }
 
+pub(super) async fn project_history(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let result = {
+        let id = id.clone();
+        run_locked_sync(&state, move |state| {
+            sync::project_history(&state.store, &id)
+        })
+        .await
+    };
+    match result {
+        Ok(Ok(entries)) => json_no_store(json!({ "entries": entries })),
+        Ok(Err(error)) => sync_error_response(error),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+pub(super) async fn database_history(
+    State(state): State<AppState>,
+    Path((id, db_id)): Path<(String, String)>,
+) -> Response {
+    let result = {
+        run_locked_sync(&state, move |state| {
+            sync::database_history(&state.store, &id, &db_id)
+        })
+        .await
+    };
+    match result {
+        Ok(Ok(entries)) => json_no_store(json!({ "entries": entries })),
+        Ok(Err(error)) => sync_error_response(error),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
+pub(super) async fn table_history(
+    State(state): State<AppState>,
+    Path((id, db_id, table_key)): Path<(String, String, String)>,
+) -> Response {
+    let result = {
+        run_locked_sync(&state, move |state| {
+            sync::table_history(&state.store, &id, &db_id, &table_key)
+        })
+        .await
+    };
+    match result {
+        Ok(Ok(entries)) => json_no_store(json!({ "entries": entries })),
+        Ok(Err(error)) => sync_error_response(error),
+        Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
 pub(super) async fn delete_project(
     State(state): State<AppState>,
     Path(id): Path<String>,

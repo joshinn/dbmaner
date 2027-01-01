@@ -130,6 +130,15 @@ pub fn router(state: AppState) -> Router {
                 .delete(delete_project),
         )
         .route("/api/projects/{id}/export", get(export_project))
+        .route("/api/projects/{id}/history", get(project_history))
+        .route(
+            "/api/projects/{id}/databases/{db_id}/history",
+            get(database_history),
+        )
+        .route(
+            "/api/projects/{id}/databases/{db_id}/tables/{table_key}/history",
+            get(table_history),
+        )
         .route("/api/projects/{id}/databases", post(create_database))
         .route(
             "/api/projects/{id}/databases/{db_id}",

@@ -464,3 +464,57 @@ async fn sync_errors_distinguish_validation_from_runtime_failures() {
     drop(app);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn history_endpoints_require_repo_and_return_entries() {
+    let (app, dir) = test_app("history");
+
+    let missing = send(
+        &app,
+        Request::builder()
+            .uri("/api/projects/p1/history")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    assert!(json_body(missing).await["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("Git 仓库"));
+
+    let remote = dir.join("remote.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    let status = Command::new("git")
+        .current_dir(&remote)
+        .args(["init", "--bare", "--quiet"])
+        .status()
+        .expect("git should be installed for history tests");
+    assert!(status.success());
+    let config = sync::SyncConfig {
+        global_repo: remote.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    sync::write_config(&dir, &config).unwrap();
+
+    for uri in [
+        "/api/projects/p1/history",
+        "/api/projects/p1/databases/db1/history",
+        "/api/projects/p1/databases/db1/tables/t1/history",
+    ] {
+        let response = send(
+            &app,
+            Request::builder().uri(uri).body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "unexpected status for {uri}"
+        );
+        let body = json_body(response).await;
+        assert_eq!(body["entries"].as_array().unwrap().len(), 0);
+    }
+    drop(app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
