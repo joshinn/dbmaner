@@ -1986,8 +1986,14 @@ mod e2e_tests {
         assert_eq!(project.len(), 1);
         assert_eq!(project[0].author, configured_author());
         assert!(!project[0].deleted);
-        assert!(project[0].databases.contains(&db_a_name));
-        assert!(project[0].databases.contains(&db_b_name));
+        assert!(project[0]
+            .databases
+            .iter()
+            .any(|db| db.id == db_a && db.name == db_a_name && db.exists));
+        assert!(project[0]
+            .databases
+            .iter()
+            .any(|db| db.id == db_b && db.name == db_b_name && db.exists));
         let db_history = database_history(&store, &id, &db_a, false, false)
             .unwrap()
             .entries;
@@ -2043,17 +2049,22 @@ mod e2e_tests {
 
         let project = project_history(&store, &id, false, false).unwrap().entries;
         assert_eq!(project.len(), 2);
-        assert!(project[0].databases.contains(&db_a_name));
-        assert!(project[0].databases.contains(&db_b_name));
+        assert!(project[0]
+            .databases
+            .iter()
+            .any(|db| db.id == db_a && db.name == db_a_name && db.exists));
+        assert!(project[0]
+            .databases
+            .iter()
+            .any(|db| db.id == db_b && db.name == db_b_name && db.exists));
         let db_entries = database_history(&store, &id, &db_a, false, false)
             .unwrap()
             .entries;
         assert_eq!(db_entries.len(), 2);
         assert_eq!(db_entries[0].action, "updated");
-        assert!(db_entries[0]
-            .tables
-            .iter()
-            .any(|name| name.contains("inspection_area")));
+        assert!(db_entries[0].tables.iter().any(|table| {
+            table.key == "inspection_area" && table.name.contains("inspection_area") && table.exists
+        }));
         assert_eq!(db_entries[1].action, "added");
         let table_entries = table_history(&store, &id, &db_a, "inspection_area", false, false)
             .unwrap()
@@ -2075,8 +2086,11 @@ mod e2e_tests {
         let project = project_history(&store, &id, false, false).unwrap().entries;
         assert_eq!(project.len(), 3);
         let renamed = "主库改名".to_string();
-        assert!(project[0].databases.contains(&renamed));
-        assert!(!project[0].databases.contains(&db_b_name));
+        assert!(project[0]
+            .databases
+            .iter()
+            .any(|db| db.id == db_a && db.name == renamed && db.exists));
+        assert!(!project[0].databases.iter().any(|db| db.name == db_b_name));
         let db_entries = database_history(&store, &id, &db_a, false, false)
             .unwrap()
             .entries;
@@ -2111,6 +2125,34 @@ mod e2e_tests {
                 .len(),
             2
         );
+
+        // Commit 5: deleting a table and a database marks them non-navigable.
+        store.remove_table(&id, "inspection_area").unwrap();
+        store.remove_database(&id, &db_b).unwrap();
+        upload(&store);
+
+        let project = project_history(&store, &id, false, false).unwrap().entries;
+        assert_eq!(project.len(), 5);
+        assert!(project[0]
+            .databases
+            .iter()
+            .any(|db| db.id == db_b && db.name == db_b_name && !db.exists));
+        assert!(project[0]
+            .databases
+            .iter()
+            .any(|db| db.id == db_a && db.exists));
+        let db_entries = database_history(&store, &id, &db_a, false, false)
+            .unwrap()
+            .entries;
+        assert!(db_entries[0]
+            .tables
+            .iter()
+            .any(|table| table.key == "inspection_area" && !table.exists));
+        let table_entries = table_history(&store, &id, &db_a, "inspection_area", false, false)
+            .unwrap()
+            .entries;
+        assert!(table_entries[0].deleted);
+        assert!(table_entries[0].changes[0].contains("删除数据表"));
 
         assert!(matches!(
             project_history(&store, "../bad", false, false),

@@ -7,7 +7,8 @@ import {
   UserOutlined,
 } from '@ant-design/icons-vue';
 import { apiGet, errorMessage } from '../api';
-import { formatTimestamp, groupHistoryByDate } from '../utils';
+import { store } from '../store';
+import { dbUrl, formatTimestamp, groupHistoryByDate, tableUrl } from '../utils';
 
 const props = defineProps({
   /** project：项目改动；database：数据库改动；table：数据表最细粒度改动。 */
@@ -47,6 +48,33 @@ const subjectText = computed(() =>
   props.subject ? `${targetLabel.value}「${props.subject}」` : targetLabel.value
 );
 const groups = computed(() => groupHistoryByDate(entries.value));
+
+// Only link to targets that still exist in the currently loaded project, so
+// historical or deleted records never navigate to a missing page.
+const availableDbIds = computed(() => {
+  const ids = new Set();
+  for (const db of store.project.data?.databases || []) ids.add(db.id);
+  return ids;
+});
+
+const availableTableKeys = computed(() => {
+  const database = (store.project.data?.databases || []).find((db) => db.id === props.dbId);
+  const keys = new Set();
+  for (const group of database?.groups || []) {
+    for (const table of group.tables || []) keys.add(table.key);
+  }
+  return keys;
+});
+
+function databaseLink(db) {
+  if (!db?.exists || !db.id || !availableDbIds.value.has(db.id)) return null;
+  return dbUrl(props.projectId, db.id);
+}
+
+function tableLink(table) {
+  if (!table?.exists || !table.key || !availableTableKeys.value.has(table.key)) return null;
+  return tableUrl(props.projectId, props.dbId, table.key);
+}
 
 /**
  * Stale-while-revalidate: show the local cache immediately (cacheOnly), then
@@ -127,21 +155,29 @@ watch(
   }
 );
 
+function changeLine(prefix, label, suffix, link = null) {
+  return { prefix, label, suffix, link };
+}
+
 function linesFor(entry) {
   if (props.target === 'project') {
-    if (entry.deleted) return ['项目已删除'];
-    const lines = (entry.databases || []).map((name) => `数据库「${name}」有改动`);
-    return lines.length ? lines : ['项目信息有改动'];
+    if (entry.deleted) return [changeLine('', '项目已删除', '')];
+    const lines = (entry.databases || []).map((db) =>
+      changeLine('数据库「', db.name, '」有改动', databaseLink(db))
+    );
+    return lines.length ? lines : [changeLine('', '项目信息有改动', '')];
   }
   if (props.target === 'database') {
-    if (entry.action === 'added') return ['数据库已新增'];
-    if (entry.action === 'deleted') return ['数据库已删除'];
-    const lines = (entry.tables || []).map((name) => `数据表「${name}」有改动`);
-    return lines.length ? lines : ['数据库信息有改动'];
+    if (entry.action === 'added') return [changeLine('', '数据库已新增', '')];
+    if (entry.action === 'deleted') return [changeLine('', '数据库已删除', '')];
+    const lines = (entry.tables || []).map((table) =>
+      changeLine('数据表「', table.name, '」有改动', tableLink(table))
+    );
+    return lines.length ? lines : [changeLine('', '数据库信息有改动', '')];
   }
   const lines = entry.changes || [];
-  if (lines.length) return lines;
-  return [entry.deleted ? '数据表已删除' : '数据表有改动'];
+  const list = lines.length ? lines : [entry.deleted ? '数据表已删除' : '数据表有改动'];
+  return list.map((label) => changeLine('', label, ''));
 }
 
 function commitTitle(entry) {
@@ -219,7 +255,14 @@ function commitTitle(entry) {
                   :key="index"
                   class="history-line"
                 >
-                  {{ line }}
+                  <template v-if="line.link">
+                    {{ line.prefix }}<router-link
+                      class="history-link"
+                      :to="line.link"
+                      @click="open = false"
+                    >{{ line.label }}</router-link>{{ line.suffix }}
+                  </template>
+                  <template v-else>{{ line.prefix }}{{ line.label }}{{ line.suffix }}</template>
                 </div>
               </div>
               <div class="history-author">

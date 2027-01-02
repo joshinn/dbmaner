@@ -7,7 +7,9 @@
 //! raw JSON paths.
 
 use super::*;
-use crate::model::{DatabaseDetail, DatabaseSummary, Field, Index, Property, Relation, Table};
+use crate::model::{
+    DatabaseDetail, DatabaseRecord, DatabaseSummary, Field, Index, Property, Relation, Table,
+};
 use crate::store::ProjectView;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,6 +90,16 @@ fn last_fetch_time(cache_dir: &Path) -> Option<u64> {
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
 }
 
+/// Database referenced by a history entry.  `exists` is false for databases
+/// removed in that commit (such records are not navigable).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryDatabaseRef {
+    pub id: String,
+    pub name: String,
+    pub exists: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectHistoryEntry {
@@ -95,10 +107,20 @@ pub struct ProjectHistoryEntry {
     pub author: String,
     pub time: String,
     pub message: String,
-    /// Names of databases changed in this commit.
-    pub databases: Vec<String>,
+    /// Databases changed in this commit, with ids for navigation.
+    pub databases: Vec<HistoryDatabaseRef>,
     /// True when the commit removed the project from the repository.
     pub deleted: bool,
+}
+
+/// Table referenced by a database history entry.  `exists` is false for
+/// tables removed in that commit (such records are not navigable).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryTableRef {
+    pub key: String,
+    pub name: String,
+    pub exists: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -110,8 +132,8 @@ pub struct DatabaseHistoryEntry {
     pub message: String,
     /// `updated` | `added` | `deleted`
     pub action: String,
-    /// Names of tables changed in this commit.
-    pub tables: Vec<String>,
+    /// Tables changed in this commit, with keys for navigation.
+    pub tables: Vec<HistoryTableRef>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -406,7 +428,7 @@ pub fn database_history(
             (None, Some(_)) => ("added", Vec::new()),
             (Some(_), None) => ("deleted", Vec::new()),
             (Some(old), Some(new)) => {
-                let tables = changed_table_names(old, new);
+                let tables = changed_tables(old, new);
                 if tables.is_empty() && !database_meta_changed(old, new) {
                     previous = current;
                     continue;
@@ -581,12 +603,6 @@ fn table_identity(table: &Table) -> String {
     }
 }
 
-fn push_unique(list: &mut Vec<String>, value: String) {
-    if !value.is_empty() && !list.iter().any(|item| item == &value) {
-        list.push(value);
-    }
-}
-
 fn serde_equal<T: Serialize>(left: &T, right: &T) -> bool {
     match (serde_json::to_value(left), serde_json::to_value(right)) {
         (Ok(a), Ok(b)) => a == b,
@@ -598,13 +614,34 @@ fn serde_equal<T: Serialize>(left: &T, right: &T) -> bool {
 // Project-level diff
 // ---------------------------------------------------------------------------
 
-fn project_changed_databases(old: Option<&ProjectView>, new: Option<&ProjectView>) -> Vec<String> {
+fn database_ref(db: &DatabaseRecord, exists: bool) -> HistoryDatabaseRef {
+    HistoryDatabaseRef {
+        id: db.spec.id.clone(),
+        name: db_name(&db.detail),
+        exists,
+    }
+}
+
+fn push_database_ref(list: &mut Vec<HistoryDatabaseRef>, item: HistoryDatabaseRef) {
+    if !item.id.is_empty()
+        && !list
+            .iter()
+            .any(|existing| existing.id == item.id && existing.exists == item.exists)
+    {
+        list.push(item);
+    }
+}
+
+fn project_changed_databases(
+    old: Option<&ProjectView>,
+    new: Option<&ProjectView>,
+) -> Vec<HistoryDatabaseRef> {
     match (old, new) {
         (None, Some(new)) => new
             .model
             .databases
             .iter()
-            .map(|db| db_name(&db.detail))
+            .map(|db| database_ref(db, true))
             .collect(),
         (Some(old), Some(new)) => {
             let mut changed = Vec::new();
@@ -615,10 +652,10 @@ fn project_changed_databases(old: Option<&ProjectView>, new: Option<&ProjectView
                     .iter()
                     .find(|item| item.spec.id == db.spec.id)
                 {
-                    None => push_unique(&mut changed, db_name(&db.detail)),
+                    None => push_database_ref(&mut changed, database_ref(db, true)),
                     Some(previous) => {
                         if !serde_equal(&previous.detail, &db.detail) {
-                            push_unique(&mut changed, db_name(&db.detail));
+                            push_database_ref(&mut changed, database_ref(db, true));
                         }
                     }
                 }
@@ -630,7 +667,7 @@ fn project_changed_databases(old: Option<&ProjectView>, new: Option<&ProjectView
                     .iter()
                     .any(|item| item.spec.id == db.spec.id)
                 {
-                    push_unique(&mut changed, db_name(&db.detail));
+                    push_database_ref(&mut changed, database_ref(db, false));
                 }
             }
             changed
@@ -658,7 +695,25 @@ fn database_meta_changed(old: &DatabaseDetail, new: &DatabaseDetail) -> bool {
     summary_meta_changed(&old.summary, &new.summary)
 }
 
-fn changed_table_names(old: &DatabaseDetail, new: &DatabaseDetail) -> Vec<String> {
+fn table_ref(table: &Table, exists: bool) -> HistoryTableRef {
+    HistoryTableRef {
+        key: table.key.clone(),
+        name: table_label(table),
+        exists,
+    }
+}
+
+fn push_table_ref(list: &mut Vec<HistoryTableRef>, item: HistoryTableRef) {
+    if !item.key.is_empty()
+        && !list.iter().any(|existing| {
+            existing.key == item.key && existing.name == item.name && existing.exists == item.exists
+        })
+    {
+        list.push(item);
+    }
+}
+
+fn changed_tables(old: &DatabaseDetail, new: &DatabaseDetail) -> Vec<HistoryTableRef> {
     let old_tables = all_tables(old);
     let new_tables = all_tables(new);
     let old_map: HashMap<String, &Table> = old_tables
@@ -673,17 +728,17 @@ fn changed_table_names(old: &DatabaseDetail, new: &DatabaseDetail) -> Vec<String
     for table in &new_tables {
         let identity = table_identity(table);
         match old_map.get(&identity) {
-            None => push_unique(&mut changed, table_label(table)),
+            None => push_table_ref(&mut changed, table_ref(table, true)),
             Some(previous) => {
                 if !serde_equal(*previous, *table) {
-                    push_unique(&mut changed, table_label(table));
+                    push_table_ref(&mut changed, table_ref(table, true));
                 }
             }
         }
     }
     for table in &old_tables {
         if !new_ids.contains(&table_identity(table)) {
-            push_unique(&mut changed, table_label(table));
+            push_table_ref(&mut changed, table_ref(table, false));
         }
     }
     changed
