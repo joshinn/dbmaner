@@ -1,6 +1,6 @@
 [package]
 name = "dbManer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.75"
 description = "dbManer - 本地数据库结构浏览器，支持多项目 JSON 导入与持久化"

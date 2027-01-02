@@ -1,7 +1,7 @@
 {
   "name": "dbmaner-web",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "description": "dbManer frontend: Vue 3 + Ant Design Vue, embedded into the Rust binary",
   "scripts": {

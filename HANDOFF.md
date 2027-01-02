@@ -1,6 +1,6 @@
 # dbManer 交接文档
 
-> 更新时间：2027-01-02　版本：0.3.0　代码目录：`D:/github/dbv`（远端 `git@github.com:joshinn/dbmaner.git`）
+> 更新时间：2027-01-02　版本：0.4.0　代码目录：`D:/github/dbv`（远端 `git@github.com:joshinn/dbmaner.git`）
 
 ## 1. 目标
 
@@ -30,7 +30,7 @@
 
 ## 3. 当前代码状态
 
-- Git 最新代码：`main` 已推送 `e6088eb feat: P0 建模能力并升级版本至 0.3.0`（P0 建模能力：索引 / 表注释属性 / 数据域与字典绑定 / 数据字典 / 数据域 / 基础数据类型 / 多表透视、`build.ps1` 与版本号 `0.3.0`），并在其后提交界面调整（左侧树移除表删除按钮、数据表详情顶部「编辑表」旁新增「删除表」按钮并移除「复制表名」按钮、数据表详情内容区放宽并修正字段表格横向滚动条，`web/dist` 已重建）。根目录的 `将 web 代码更换为 vue+antd.miora` 为 WorkBuddy 自动生成的会话文件，未纳入版本控制。软件版本 `0.3.0`，`Cargo.toml` 为权威来源，`build.rs` 注入 `DBMANER_VERSION`，发布工作流以 `DBMANER_BUILD_VERSION` 覆盖为 tag 版本。
+- Git 最新代码：`main` 已推送至 `origin/main`，最新版本 `0.4.0`（标签 `v0.4.0`）。包含 P0 建模能力、代码质量重构（sync / server / store / model 子模块拆分，前端 store 拆分）、Git 改动历史（项目 / 数据库 / 数据表三级历史，5 分钟 fetch TTL、缓存优先 + 后台刷新、最近 fetch 时间与手动刷新、记录可点击跳转）等；根目录的 `将 web 代码更换为 vue+antd.miora` 为 WorkBuddy 自动生成的会话文件，已通过 `.gitignore` 忽略。软件版本 `0.4.0`，`Cargo.toml` 为权威来源，`build.rs` 注入 `DBMANER_VERSION`，发布工作流以 `DBMANER_BUILD_VERSION` 覆盖为 tag 版本。
 - 可执行文件：`target/release/dbManer`（Windows 下为 `dbManer.exe`，约 5.6 MB，已编译最新版本，内嵌前端产物与图标）。
 - 模块：
   - `src/main.rs`：CLI、存储初始化、启动、自动打开浏览器、优雅退出；帮助与版本输出均为 `dbManer`。
@@ -67,7 +67,7 @@
   - `POST /api/shutdown`（首页「本地项目库」左侧 Poweroff 关闭按钮的确认弹窗调用，触发优雅停机并退出进程）；`PUT /api/settings/port`（校验 1–65535 并检测占用，持久化端口后释放单实例锁并拉起新进程，旧进程优雅退出）
   - `GET /api/projects/{id}/history`（项目 Git 改动历史；同一仓库 5 分钟内复用本地缓存不重复 fetch，点击同步成功拉取 / 推送后同样计入时间窗；返回 `entries` / `cacheAvailable` / `fetchedAt`（最近 fetch 时间）/ `refreshFailed` / `limit`（单次返回条数上限，界面据此显示“仅显示前 N 条记录”），条目中的数据库 / 数据表带 id/key 与 `exists` 删除标记供前端判断是否可跳转；支持 `?cacheOnly=true` 先返回本地缓存由前端后台刷新、`?force=true` 手动刷新绕过 TTL）、`GET /api/projects/{id}/databases/{dbId}/history`（数据库改动历史）、`GET /api/projects/{id}/databases/{dbId}/tables/{tableKey}/history`（数据表最细粒度改动历史）；读取同步仓库最近 60 条提交，未配置仓库返回 400、Git 失败返回 500
 - `GET /api/sync/status`、`POST /api/sync/compare`（fetch + 三路对比，返回远端差异 `remoteChanges` 与本地待上传 `localChanges`，不改本地数据）、`POST /api/sync/apply`（`{ sync, uploads }` 选择性拉取/标记冲突/上传，首页同步全部、项目页仅同步当前项目）、`GET / PUT /api/sync/settings`（全局仓库与项目级全局/自定义设置，落 `.dbmaner/sync/config.json`）
-- 当前测试：64 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试、端口占用回退、sync 分类/规范化/模型数据逐项合并测试，以及 P0 索引 / 表注释属性 / 字典 / 数据域 / 数据类型 / 多表透视 / 字段绑定测试），clippy / fmt 干净，`npm run build` 与 `npm test`（16 项）通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
+- 当前测试：65 个 Rust 测试通过（含 server HTTP 集成测试、存储分片/锁测试、端口占用回退、sync 分类/规范化/模型数据逐项合并测试，以及 P0 索引 / 表注释属性 / 字典 / 数据域 / 数据类型 / 多表透视 / 字段绑定测试），clippy / fmt 干净，`npm run build` 与 `npm test`（16 项）通过。浏览器端到端脚本在临时目录运行过（仍未纳入仓库），覆盖导入、数据库 CRUD、数据库信息多引擎切换、表增删、重启持久化、移动端与响应式。
 
 ## 4. 已确认结论
 
@@ -105,7 +105,7 @@
 - 导出合并会尝试从当前模型重建连接 URL 与类型支持；对非常规第三方模型字段或缺失字段 ID 的极端文件，导出后重新导入可能存在细微差异。
 - 浏览器 E2E 脚本未提交到仓库，目前仓库内自动化为 Rust 单元测试与 `web/tests/` 下的 Node 单元测试（版本判断、节流与路由辅助等）；后续可补 Playwright 用例。
 - 项目状态已分片为 `projects/<projectId>/state.json`，单项目损坏不会影响其他项目；每次编辑只重写目标项目分片并在写锁外落盘。
-- 发布工作流通过 `DBMANER_BUILD_VERSION` 将 tag 版本注入 Rust 二进制，`dbManer --version` 与 macOS `.app` 版本一致；本地构建未设置该环境变量时仍回退为 `Cargo.toml` 的 `0.3.0`。
+- 发布工作流通过 `DBMANER_BUILD_VERSION` 将 tag 版本注入 Rust 二进制，`dbManer --version` 与 macOS `.app` 版本一致；本地构建未设置该环境变量时仍回退为 `Cargo.toml` 的 `0.4.0`。
 - 变更接口响应仍返回整个项目结构（前端依赖完整 payload 刷新缓存），模型很大时 payload 偏大，尚未评估改为增量响应。
-- 巨型模块已做部分拆分（`model/export.rs`、`store/tests.rs`），`model.rs` 与 `store.rs` 仍超过 2000 行。
+- 巨型模块已完成拆分：`sync`（git/history/conflict）、`server`（api/tests）、`store`（schema/assets/tests）、`model`（raw/build/engine/export/tests）及前端 `store`（core/modals）；`ProjectModals.vue` 仍是单个 modal 按 type 切换的较大模板，后续如有组件测试再拆。
 - 当前软件按第一版处理，不兼容旧版 `dbv` 数据目录 / `DBV_DATA_DIR` / `.dbv-data`。
