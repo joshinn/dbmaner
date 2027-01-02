@@ -27,6 +27,7 @@ const error = ref('');
 const refreshError = ref('');
 const entries = ref([]);
 const fetchedAt = ref(null);
+const entryLimit = ref(null);
 let requestId = 0;
 
 const endpoint = computed(() => {
@@ -90,6 +91,7 @@ async function load({ force = false, keepEntries = false } = {}) {
   if (!keepEntries) {
     entries.value = [];
     fetchedAt.value = null;
+    entryLimit.value = null;
     loading.value = true;
   }
   refreshing.value = false;
@@ -102,6 +104,7 @@ async function load({ force = false, keepEntries = false } = {}) {
       if (cached?.cacheAvailable) {
         entries.value = Array.isArray(cached.entries) ? cached.entries : [];
         fetchedAt.value = typeof cached?.fetchedAt === 'number' ? cached.fetchedAt : null;
+        entryLimit.value = typeof cached?.limit === 'number' ? cached.limit : null;
         hasCache = true;
         loading.value = false;
       }
@@ -120,6 +123,7 @@ async function load({ force = false, keepEntries = false } = {}) {
     if (current !== requestId) return;
     entries.value = Array.isArray(data?.entries) ? data.entries : [];
     fetchedAt.value = typeof data?.fetchedAt === 'number' ? data.fetchedAt : null;
+    entryLimit.value = typeof data?.limit === 'number' ? data.limit : null;
     error.value = '';
     refreshError.value = data?.refreshFailed ? '获取最新记录失败，当前显示本地缓存。' : '';
   } catch (err) {
@@ -204,9 +208,7 @@ function commitTitle(entry) {
     <div class="history-modal">
       <div class="history-head">
         <h2 class="dbmaner-modal-title">{{ modalTitle }}</h2>
-        <p class="dbmaner-modal-desc">
-          {{ subjectText }} 的 Git 改动记录，按日期分组显示。
-        </p>
+        <p class="dbmaner-modal-desc">{{ subjectText }} 的 Git 改动记录<template v-if="entryLimit">，仅显示前{{ entryLimit }}条记录</template>。</p>
       </div>
       <div v-if="!loading" class="history-meta">
         <span>最近获取：{{ fetchedAt ? formatTimestamp(fetchedAt) : '—' }}</span>

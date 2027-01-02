@@ -531,6 +531,7 @@ async fn history_endpoints_require_repo_and_return_entries() {
         assert_eq!(body["cacheAvailable"], true);
         assert!(body["fetchedAt"].is_number());
         assert_eq!(body["refreshFailed"], false);
+        assert_eq!(body["limit"], 60);
     }
 
     let cached = send(

@@ -167,6 +167,8 @@ pub struct HistoryEntries<T> {
     pub fetched_at: Option<u64>,
     /// True when a remote fetch failed and cached data had to be served.
     pub refresh_failed: bool,
+    /// Maximum number of commits returned by one history request.
+    pub limit: usize,
 }
 
 impl<T> HistoryEntries<T> {
@@ -176,6 +178,7 @@ impl<T> HistoryEntries<T> {
             cache_available: false,
             fetched_at: None,
             refresh_failed: false,
+            limit: HISTORY_LIMIT,
         }
     }
 
@@ -185,6 +188,7 @@ impl<T> HistoryEntries<T> {
             cache_available: true,
             fetched_at,
             refresh_failed,
+            limit: HISTORY_LIMIT,
         }
     }
 }
