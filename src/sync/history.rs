@@ -20,8 +20,23 @@ const HISTORY_LIMIT: usize = 60;
 /// only run local `git log` / `git show` commands.
 const HISTORY_FETCH_TTL: Duration = Duration::from_secs(300);
 
-fn fetch_marks() -> &'static Mutex<HashMap<PathBuf, Instant>> {
-    static MARKS: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+#[derive(Debug, Clone, Copy)]
+struct FetchMark {
+    /// Monotonic timestamp used for TTL comparisons.
+    monotonic: Instant,
+    /// Wall-clock epoch milliseconds shown in the history dialog.
+    wall_ms: u64,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn fetch_marks() -> &'static Mutex<HashMap<PathBuf, FetchMark>> {
+    static MARKS: OnceLock<Mutex<HashMap<PathBuf, FetchMark>>> = OnceLock::new();
     MARKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -35,7 +50,7 @@ fn recently_fetched(cache_dir: &Path) -> bool {
     };
     marks
         .get(cache_dir)
-        .is_some_and(|marked| is_fresh(*marked, Instant::now()))
+        .is_some_and(|mark| is_fresh(mark.monotonic, Instant::now()))
 }
 
 /// Records that this cache clone now contains the latest remote state.
@@ -43,8 +58,34 @@ fn recently_fetched(cache_dir: &Path) -> bool {
 /// after a successful push (which updates `refs/remotes/origin/<branch>`).
 pub(super) fn mark_fetched(cache_dir: &Path) {
     if let Ok(mut marks) = fetch_marks().lock() {
-        marks.insert(cache_dir.to_path_buf(), Instant::now());
+        marks.insert(
+            cache_dir.to_path_buf(),
+            FetchMark {
+                monotonic: Instant::now(),
+                wall_ms: now_epoch_ms(),
+            },
+        );
     }
+}
+
+/// Last fetch time in epoch milliseconds: the in-process mark when available,
+/// otherwise the cache's `.git/FETCH_HEAD` modification time so the value
+/// survives restarts.
+fn last_fetch_time(cache_dir: &Path) -> Option<u64> {
+    if let Ok(marks) = fetch_marks().lock() {
+        if let Some(mark) = marks.get(cache_dir) {
+            return Some(mark.wall_ms);
+        }
+    }
+    let git_dir = cache_dir.join(".git");
+    let modified = fs::metadata(git_dir.join("FETCH_HEAD"))
+        .and_then(|meta| meta.modified())
+        .or_else(|_| fs::metadata(&git_dir).and_then(|meta| meta.modified()))
+        .ok()?;
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -100,6 +141,10 @@ struct HistoryCommit {
 pub struct HistoryEntries<T> {
     pub entries: Vec<T>,
     pub cache_available: bool,
+    /// Epoch milliseconds of the latest successful fetch for this cache.
+    pub fetched_at: Option<u64>,
+    /// True when a remote fetch failed and cached data had to be served.
+    pub refresh_failed: bool,
 }
 
 impl<T> HistoryEntries<T> {
@@ -107,13 +152,17 @@ impl<T> HistoryEntries<T> {
         Self {
             entries: Vec::new(),
             cache_available: false,
+            fetched_at: None,
+            refresh_failed: false,
         }
     }
 
-    fn cached(entries: Vec<T>) -> Self {
+    fn cached(entries: Vec<T>, fetched_at: Option<u64>, refresh_failed: bool) -> Self {
         Self {
             entries,
             cache_available: true,
+            fetched_at,
+            refresh_failed,
         }
     }
 }
@@ -126,19 +175,23 @@ struct HistoryWindow {
     cache: CacheRepo,
     commits: Vec<HistoryCommit>,
     skip_first: bool,
+    fetched_at: Option<u64>,
+    refresh_failed: bool,
 }
 
 /// Resolves the repository for `id` and lists commits touching that project.
 ///
 /// * `cache_only`: reads the local clone only; returns `Ok(None)` when no cache
 ///   exists and never contacts the remote repository.
+/// * `force`: bypasses the fetch TTL and contacts the remote even when fresh.
 /// * Otherwise a fetch (or sync pull) within [`HISTORY_FETCH_TTL`] is reused;
 ///   when stale the repository is fetched, and failures fall back to the
-///   existing local cache.
+///   existing local cache with `refresh_failed = true`.
 fn history_window(
     store: &ProjectStore,
     id: &str,
     cache_only: bool,
+    force: bool,
 ) -> Result<Option<HistoryWindow>, SyncError> {
     let dir = store.dir();
     let config = read_config(dir);
@@ -152,6 +205,7 @@ fn history_window(
     }
     let cache_dir = root.join("repos").join(repo_key(&repo));
     let has_cache = cache_dir.join(".git").exists();
+    let mut refresh_failed = false;
     let cache = if cache_only {
         if !has_cache {
             return Ok(None);
@@ -161,7 +215,7 @@ fn history_window(
             path: cache_dir,
             branch,
         }
-    } else if has_cache && recently_fetched(&cache_dir) {
+    } else if !force && has_cache && recently_fetched(&cache_dir) {
         let branch = detect_branch(&cache_dir);
         CacheRepo {
             path: cache_dir,
@@ -172,6 +226,7 @@ fn history_window(
             Ok(cache) => cache,
             Err(err) => {
                 if has_cache {
+                    refresh_failed = true;
                     let branch = detect_branch(&cache_dir);
                     CacheRepo {
                         path: cache_dir,
@@ -185,10 +240,13 @@ fn history_window(
     };
     let commits = list_project_commits(&cache, id)?;
     let skip_first = commits.len() > HISTORY_LIMIT;
+    let fetched_at = last_fetch_time(&cache.path);
     Ok(Some(HistoryWindow {
         cache,
         commits,
         skip_first,
+        fetched_at,
+        refresh_failed,
     }))
 }
 
@@ -261,17 +319,20 @@ pub fn project_history(
     store: &ProjectStore,
     id: &str,
     cache_only: bool,
+    force: bool,
 ) -> Result<HistoryEntries<ProjectHistoryEntry>, SyncError> {
     if !is_safe_id(id) {
         return Err(SyncError::invalid("项目 ID 不合法。"));
     }
-    let Some(window) = history_window(store, id, cache_only)? else {
+    let Some(window) = history_window(store, id, cache_only, force)? else {
         return Ok(HistoryEntries::empty());
     };
     let HistoryWindow {
         cache,
         commits,
         skip_first,
+        fetched_at,
+        refresh_failed,
     } = window;
     let mut entries = Vec::new();
     let mut previous: Option<ProjectView> = None;
@@ -301,7 +362,7 @@ pub fn project_history(
         previous = current;
     }
     entries.reverse();
-    Ok(HistoryEntries::cached(entries))
+    Ok(HistoryEntries::cached(entries, fetched_at, refresh_failed))
 }
 
 pub fn database_history(
@@ -309,6 +370,7 @@ pub fn database_history(
     id: &str,
     db_id: &str,
     cache_only: bool,
+    force: bool,
 ) -> Result<HistoryEntries<DatabaseHistoryEntry>, SyncError> {
     if !is_safe_id(id) {
         return Err(SyncError::invalid("项目 ID 不合法。"));
@@ -316,13 +378,15 @@ pub fn database_history(
     if db_id.trim().is_empty() {
         return Err(SyncError::invalid("数据库 ID 不合法。"));
     }
-    let Some(window) = history_window(store, id, cache_only)? else {
+    let Some(window) = history_window(store, id, cache_only, force)? else {
         return Ok(HistoryEntries::empty());
     };
     let HistoryWindow {
         cache,
         commits,
         skip_first,
+        fetched_at,
+        refresh_failed,
     } = window;
     let mut entries = Vec::new();
     let mut previous: Option<ProjectView> = None;
@@ -362,7 +426,7 @@ pub fn database_history(
         previous = current;
     }
     entries.reverse();
-    Ok(HistoryEntries::cached(entries))
+    Ok(HistoryEntries::cached(entries, fetched_at, refresh_failed))
 }
 
 pub fn table_history(
@@ -371,6 +435,7 @@ pub fn table_history(
     db_id: &str,
     table_key: &str,
     cache_only: bool,
+    force: bool,
 ) -> Result<HistoryEntries<TableHistoryEntry>, SyncError> {
     if !is_safe_id(id) {
         return Err(SyncError::invalid("项目 ID 不合法。"));
@@ -378,13 +443,15 @@ pub fn table_history(
     if db_id.trim().is_empty() || table_key.trim().is_empty() {
         return Err(SyncError::invalid("数据库或数据表标识不合法。"));
     }
-    let Some(window) = history_window(store, id, cache_only)? else {
+    let Some(window) = history_window(store, id, cache_only, force)? else {
         return Ok(HistoryEntries::empty());
     };
     let HistoryWindow {
         cache,
         commits,
         skip_first,
+        fetched_at,
+        refresh_failed,
     } = window;
     let target_id = store
         .get(id)
@@ -440,7 +507,7 @@ pub fn table_history(
         previous = current;
     }
     entries.reverse();
-    Ok(HistoryEntries::cached(entries))
+    Ok(HistoryEntries::cached(entries, fetched_at, refresh_failed))
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,10 +1101,8 @@ mod ttl_tests {
         assert!(recently_fetched(&dir));
         // A mark older than the TTL is treated as stale.
         if let Ok(mut marks) = fetch_marks().lock() {
-            marks.insert(
-                dir.clone(),
-                Instant::now() - HISTORY_FETCH_TTL - Duration::from_secs(1),
-            );
+            let mark = marks.get_mut(&dir).unwrap();
+            mark.monotonic = Instant::now() - HISTORY_FETCH_TTL - Duration::from_secs(1);
         }
         assert!(!recently_fetched(&dir));
         if let Ok(mut marks) = fetch_marks().lock() {

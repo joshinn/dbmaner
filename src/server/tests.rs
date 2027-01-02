@@ -509,6 +509,7 @@ async fn history_endpoints_require_repo_and_return_entries() {
     let cold_body = json_body(cold).await;
     assert_eq!(cold_body["cacheAvailable"], false);
     assert_eq!(cold_body["entries"].as_array().unwrap().len(), 0);
+    assert!(cold_body["fetchedAt"].is_null());
 
     for uri in [
         "/api/projects/p1/history",
@@ -528,6 +529,8 @@ async fn history_endpoints_require_repo_and_return_entries() {
         let body = json_body(response).await;
         assert_eq!(body["entries"].as_array().unwrap().len(), 0);
         assert_eq!(body["cacheAvailable"], true);
+        assert!(body["fetchedAt"].is_number());
+        assert_eq!(body["refreshFailed"], false);
     }
 
     let cached = send(
@@ -542,6 +545,20 @@ async fn history_endpoints_require_repo_and_return_entries() {
     let cached_body = json_body(cached).await;
     assert_eq!(cached_body["cacheAvailable"], true);
     assert_eq!(cached_body["entries"].as_array().unwrap().len(), 0);
+
+    let forced = send(
+        &app,
+        Request::builder()
+            .uri("/api/projects/p1/history?force=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(forced.status(), StatusCode::OK);
+    let forced_body = json_body(forced).await;
+    assert_eq!(forced_body["cacheAvailable"], true);
+    assert!(forced_body["fetchedAt"].is_number());
+    assert_eq!(forced_body["refreshFailed"], false);
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

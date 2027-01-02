@@ -1344,6 +1344,8 @@ pub(super) async fn resolve_conflict(
 #[serde(default, rename_all = "camelCase")]
 pub(super) struct HistoryQuery {
     cache_only: bool,
+    /// Bypass the server-side fetch TTL (manual refresh button).
+    force: bool,
 }
 
 pub(super) async fn project_history(
@@ -1352,10 +1354,11 @@ pub(super) async fn project_history(
     Query(query): Query<HistoryQuery>,
 ) -> Response {
     let cache_only = query.cache_only;
+    let force = query.force;
     let result = {
         let id = id.clone();
         run_locked_sync(&state, move |state| {
-            sync::project_history(&state.store, &id, cache_only)
+            sync::project_history(&state.store, &id, cache_only, force)
         })
         .await
     };
@@ -1372,9 +1375,10 @@ pub(super) async fn database_history(
     Query(query): Query<HistoryQuery>,
 ) -> Response {
     let cache_only = query.cache_only;
+    let force = query.force;
     let result = {
         run_locked_sync(&state, move |state| {
-            sync::database_history(&state.store, &id, &db_id, cache_only)
+            sync::database_history(&state.store, &id, &db_id, cache_only, force)
         })
         .await
     };
@@ -1391,9 +1395,10 @@ pub(super) async fn table_history(
     Query(query): Query<HistoryQuery>,
 ) -> Response {
     let cache_only = query.cache_only;
+    let force = query.force;
     let result = {
         run_locked_sync(&state, move |state| {
-            sync::table_history(&state.store, &id, &db_id, &table_key, cache_only)
+            sync::table_history(&state.store, &id, &db_id, &table_key, cache_only, force)
         })
         .await
     };

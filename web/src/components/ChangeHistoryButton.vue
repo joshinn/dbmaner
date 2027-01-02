@@ -1,8 +1,13 @@
 <script setup>
 import { computed, ref, watch } from 'vue';
-import { CalendarOutlined, HistoryOutlined, UserOutlined } from '@ant-design/icons-vue';
+import {
+  CalendarOutlined,
+  HistoryOutlined,
+  ReloadOutlined,
+  UserOutlined,
+} from '@ant-design/icons-vue';
 import { apiGet, errorMessage } from '../api';
-import { groupHistoryByDate } from '../utils';
+import { formatTimestamp, groupHistoryByDate } from '../utils';
 
 const props = defineProps({
   /** project：项目改动；database：数据库改动；table：数据表最细粒度改动。 */
@@ -20,6 +25,7 @@ const refreshing = ref(false);
 const error = ref('');
 const refreshError = ref('');
 const entries = ref([]);
+const fetchedAt = ref(null);
 let requestId = 0;
 
 const endpoint = computed(() => {
@@ -44,43 +50,53 @@ const groups = computed(() => groupHistoryByDate(entries.value));
 
 /**
  * Stale-while-revalidate: show the local cache immediately (cacheOnly), then
- * ask the backend to refresh from Git (respecting the server-side fetch TTL)
- * and replace the list once fresh data arrives.
+ * ask the backend to refresh from Git (respecting the server-side fetch TTL;
+ * `force` bypasses it for the manual refresh button) and replace the list once
+ * fresh data arrives.
  */
-async function load() {
+async function load({ force = false, keepEntries = false } = {}) {
   if (!props.projectId) return;
   const current = ++requestId;
   error.value = '';
   refreshError.value = '';
-  entries.value = [];
-  loading.value = true;
+  if (!keepEntries) {
+    entries.value = [];
+    fetchedAt.value = null;
+    loading.value = true;
+  }
   refreshing.value = false;
 
   let hasCache = false;
-  try {
-    const cached = await apiGet(`${endpoint.value}?cacheOnly=true`);
-    if (current !== requestId) return;
-    if (cached?.cacheAvailable) {
-      entries.value = Array.isArray(cached.entries) ? cached.entries : [];
-      hasCache = true;
-      loading.value = false;
+  if (!force) {
+    try {
+      const cached = await apiGet(`${endpoint.value}?cacheOnly=true`);
+      if (current !== requestId) return;
+      if (cached?.cacheAvailable) {
+        entries.value = Array.isArray(cached.entries) ? cached.entries : [];
+        fetchedAt.value = typeof cached?.fetchedAt === 'number' ? cached.fetchedAt : null;
+        hasCache = true;
+        loading.value = false;
+      }
+    } catch (_error) {
+      // No local cache yet or repository not configured; the refresh request
+      // below reports the real error to the user.
     }
-  } catch (_error) {
-    // No local cache yet or repository not configured; the refresh request
-    // below reports the real error to the user.
+    if (current !== requestId) return;
+  } else {
+    hasCache = keepEntries && entries.value.length > 0;
   }
-  if (current !== requestId) return;
 
   refreshing.value = true;
   try {
-    const data = await apiGet(endpoint.value);
+    const data = await apiGet(force ? `${endpoint.value}?force=true` : endpoint.value);
     if (current !== requestId) return;
     entries.value = Array.isArray(data?.entries) ? data.entries : [];
+    fetchedAt.value = typeof data?.fetchedAt === 'number' ? data.fetchedAt : null;
     error.value = '';
-    refreshError.value = '';
+    refreshError.value = data?.refreshFailed ? '获取最新记录失败，当前显示本地缓存。' : '';
   } catch (err) {
     if (current !== requestId) return;
-    if (hasCache) {
+    if (hasCache || (keepEntries && entries.value.length > 0)) {
       refreshError.value = '获取最新记录失败，当前显示本地缓存。';
     } else {
       entries.value = [];
@@ -92,6 +108,11 @@ async function load() {
       refreshing.value = false;
     }
   }
+}
+
+function refresh() {
+  if (loading.value || refreshing.value) return;
+  load({ force: true, keepEntries: true });
 }
 
 watch(open, (isOpen) => {
@@ -145,18 +166,34 @@ function commitTitle(entry) {
     @cancel="open = false"
   >
     <div class="history-modal">
-      <h2 class="dbmaner-modal-title">{{ modalTitle }}</h2>
-      <p class="dbmaner-modal-desc">
-        {{ subjectText }} 的 Git 改动记录，按日期分组显示。
-      </p>
-      <div v-if="refreshing && !loading" class="history-refreshing">
-        正在获取最新改动记录…
+      <div class="history-head">
+        <div class="history-head-text">
+          <h2 class="dbmaner-modal-title">{{ modalTitle }}</h2>
+          <p class="dbmaner-modal-desc">
+            {{ subjectText }} 的 Git 改动记录，按日期分组显示。
+          </p>
+        </div>
+        <a-tooltip title="重新获取">
+          <a-button
+            class="history-refresh-btn"
+            :loading="refreshing"
+            :disabled="loading"
+            :aria-label="`重新获取${modalTitle}`"
+            @click="refresh"
+          >
+            <template #icon><ReloadOutlined /></template>
+          </a-button>
+        </a-tooltip>
+      </div>
+      <div v-if="!loading" class="history-meta">
+        <span>最近获取：{{ fetchedAt ? formatTimestamp(fetchedAt) : '—' }}</span>
+        <span v-if="refreshing" class="history-fetching">获取中…</span>
       </div>
       <div v-if="refreshError" class="history-refreshing is-error">{{ refreshError }}</div>
       <div v-if="loading" class="history-state">正在读取改动历史…</div>
       <div v-else-if="error" class="history-state is-error">
         <span>{{ error }}</span>
-        <a-button size="small" @click="load">重试</a-button>
+        <a-button size="small" @click="load()">重试</a-button>
       </div>
       <div v-else-if="!entries.length && refreshing" class="history-state">
         正在获取最新改动记录…

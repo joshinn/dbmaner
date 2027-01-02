@@ -1052,5 +1052,11 @@ button.tree-row { border: 0; background: none; cursor: pointer; }
   font-size: 12px; color: var(--muted); white-space: nowrap; padding-top: 1px;
 }
 .history-author .anticon { font-size: 12px; }
+.history-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.history-head-text { min-width: 0; }
+.history-head .dbmaner-modal-desc { margin-bottom: 0; }
+.history-refresh-btn { flex: 0 0 auto; }
+.history-meta { display: flex; align-items: center; gap: 10px; margin: 0 0 12px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.history-fetching { color: var(--accent); }
 .history-refreshing { margin: -4px 0 10px; font-size: 12px; color: var(--muted); line-height: 1.5; }
 .history-refreshing.is-error { color: var(--danger); }
