@@ -448,6 +448,7 @@ pub(super) fn push_project_change(
             &["push", "--quiet", "origin", &refspec_out],
         )?;
         if output.status.success() {
+            super::history::clear_fetch_mark(&cache.path);
             return Ok(PushOutcome::Pushed);
         }
         if attempt == 2 {

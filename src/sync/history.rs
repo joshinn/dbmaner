@@ -9,9 +9,48 @@
 use super::*;
 use crate::model::{DatabaseDetail, DatabaseSummary, Field, Index, Property, Relation, Table};
 use crate::store::ProjectView;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Maximum number of commits returned by one history request.
 const HISTORY_LIMIT: usize = 60;
+
+/// How long a successful history fetch is reused before fetching the remote
+/// repository again.  Opening the history dialog repeatedly within this window
+/// only runs local `git log`/`git show` commands.
+const HISTORY_FETCH_TTL: Duration = Duration::from_secs(60);
+
+fn fetch_marks() -> &'static Mutex<HashMap<PathBuf, Instant>> {
+    static MARKS: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
+    MARKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_fresh(marked: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(marked) < HISTORY_FETCH_TTL
+}
+
+fn recently_fetched(cache_dir: &Path) -> bool {
+    let Ok(marks) = fetch_marks().lock() else {
+        return false;
+    };
+    marks
+        .get(cache_dir)
+        .is_some_and(|marked| is_fresh(*marked, Instant::now()))
+}
+
+fn mark_fetched(cache_dir: &Path) {
+    if let Ok(mut marks) = fetch_marks().lock() {
+        marks.insert(cache_dir.to_path_buf(), Instant::now());
+    }
+}
+
+/// Drops the freshness mark after this process pushes to the repository so the
+/// next history view fetches and shows the commit that was just pushed.
+pub(super) fn clear_fetch_mark(cache_dir: &Path) {
+    if let Ok(mut marks) = fetch_marks().lock() {
+        marks.remove(cache_dir);
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,9 +102,10 @@ fn history_error(err: String) -> SyncError {
     SyncError::internal(err)
 }
 
-/// Resolves the repository for `id`, refreshes it when possible and lists the
-/// commits touching that project.  Returns `None` when no repository is
-/// configured, and falls back to the local cache when fetching fails offline.
+/// Resolves the repository for `id`, refreshes it when the fetch TTL expired
+/// and lists the commits touching that project.  Repeated views within the TTL
+/// reuse the local cache without contacting the remote; when fetching fails
+/// offline the existing cache is used instead.
 fn history_commits(
     store: &ProjectStore,
     id: &str,
@@ -80,18 +120,30 @@ fn history_commits(
     if repo.is_empty() {
         return Err(SyncError::invalid("尚未配置 Git 仓库，无法查看改动历史。"));
     }
-    let cache = match ensure_repo(dir, &repo) {
-        Ok(cache) => cache,
-        Err(err) => {
-            let cache_dir = root.join("repos").join(repo_key(&repo));
-            if cache_dir.join(".git").exists() {
-                let branch = detect_branch(&cache_dir);
-                CacheRepo {
-                    path: cache_dir,
-                    branch,
+    let cache_dir = root.join("repos").join(repo_key(&repo));
+    let has_cache = cache_dir.join(".git").exists();
+    let cache = if has_cache && recently_fetched(&cache_dir) {
+        let branch = detect_branch(&cache_dir);
+        CacheRepo {
+            path: cache_dir,
+            branch,
+        }
+    } else {
+        match ensure_repo(dir, &repo) {
+            Ok(cache) => {
+                mark_fetched(&cache.path);
+                cache
+            }
+            Err(err) => {
+                if has_cache {
+                    let branch = detect_branch(&cache_dir);
+                    CacheRepo {
+                        path: cache_dir,
+                        branch,
+                    }
+                } else {
+                    return Err(history_error(err));
                 }
-            } else {
-                return Err(history_error(err));
             }
         }
     };
@@ -895,5 +947,32 @@ fn diff_table_relations(
         {
             changes.push(format!("删除关联「{}」", relation_label(relation)));
         }
+    }
+}
+
+#[cfg(test)]
+mod ttl_tests {
+    use super::*;
+
+    #[test]
+    fn fetch_ttl_window_and_invalidation() {
+        let base = Instant::now();
+        assert!(is_fresh(base, base));
+        assert!(is_fresh(
+            base,
+            base + HISTORY_FETCH_TTL - Duration::from_millis(1)
+        ));
+        assert!(!is_fresh(base, base + HISTORY_FETCH_TTL));
+
+        let dir = std::env::temp_dir().join(format!(
+            "dbmaner-history-ttl-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        assert!(!recently_fetched(&dir));
+        mark_fetched(&dir);
+        assert!(recently_fetched(&dir));
+        clear_fetch_mark(&dir);
+        assert!(!recently_fetched(&dir));
     }
 }
