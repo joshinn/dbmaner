@@ -167,14 +167,17 @@ function commitTitle(entry) {
   >
     <div class="history-modal">
       <div class="history-head">
-        <div class="history-head-text">
-          <h2 class="dbmaner-modal-title">{{ modalTitle }}</h2>
-          <p class="dbmaner-modal-desc">
-            {{ subjectText }} 的 Git 改动记录，按日期分组显示。
-          </p>
-        </div>
+        <h2 class="dbmaner-modal-title">{{ modalTitle }}</h2>
+        <p class="dbmaner-modal-desc">
+          {{ subjectText }} 的 Git 改动记录，按日期分组显示。
+        </p>
+      </div>
+      <div v-if="!loading" class="history-meta">
+        <span>最近获取：{{ fetchedAt ? formatTimestamp(fetchedAt) : '—' }}</span>
         <a-tooltip title="重新获取">
           <a-button
+            type="text"
+            size="small"
             class="history-refresh-btn"
             :loading="refreshing"
             :disabled="loading"
@@ -184,9 +187,6 @@ function commitTitle(entry) {
             <template #icon><ReloadOutlined /></template>
           </a-button>
         </a-tooltip>
-      </div>
-      <div v-if="!loading" class="history-meta">
-        <span>最近获取：{{ fetchedAt ? formatTimestamp(fetchedAt) : '—' }}</span>
         <span v-if="refreshing" class="history-fetching">获取中…</span>
       </div>
       <div v-if="refreshError" class="history-refreshing is-error">{{ refreshError }}</div>
