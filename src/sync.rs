@@ -1938,12 +1938,15 @@ mod e2e_tests {
         let imported = store.import_str("历史.json", &sample_source()).unwrap();
         let id = imported.view().id.clone();
 
-        match project_history(&store, &id) {
+        match project_history(&store, &id, false) {
             Err(SyncError::Invalid(message)) => assert!(message.contains("Git 仓库")),
             other => panic!("expected invalid repo error, got {other:?}"),
         }
 
         configure_repo(&store, &repo_url);
+        let cold = project_history(&store, &id, true).unwrap();
+        assert!(!cold.cache_available);
+        assert!(cold.entries.is_empty());
         let upload = |store: &ProjectStore| {
             let result = apply(
                 store,
@@ -1974,18 +1977,27 @@ mod e2e_tests {
 
         // Commit 1: project creation.
         upload(&store);
-        let project = project_history(&store, &id).unwrap();
+        let project_result = project_history(&store, &id, false).unwrap();
+        assert!(project_result.cache_available);
+        let project = project_result.entries;
         assert_eq!(project.len(), 1);
         assert_eq!(project[0].author, configured_author());
         assert!(!project[0].deleted);
         assert!(project[0].databases.contains(&db_a_name));
         assert!(project[0].databases.contains(&db_b_name));
-        let db_history = database_history(&store, &id, &db_a).unwrap();
+        let db_history = database_history(&store, &id, &db_a, false).unwrap().entries;
         assert_eq!(db_history.len(), 1);
         assert_eq!(db_history[0].action, "added");
-        let table_entries = table_history(&store, &id, &db_a, "inspection_area").unwrap();
+        let table_entries = table_history(&store, &id, &db_a, "inspection_area", false)
+            .unwrap()
+            .entries;
         assert_eq!(table_entries.len(), 1);
         assert!(table_entries[0].changes[0].contains("新增数据表"));
+
+        // Cache-only reads reuse the local clone without contacting the remote.
+        let cached = project_history(&store, &id, true).unwrap();
+        assert!(cached.cache_available);
+        assert_eq!(cached.entries.len(), 1);
 
         // Commit 2: table comment + new field.
         store
@@ -2016,11 +2028,11 @@ mod e2e_tests {
             .unwrap();
         upload(&store);
 
-        let project = project_history(&store, &id).unwrap();
+        let project = project_history(&store, &id, false).unwrap().entries;
         assert_eq!(project.len(), 2);
         assert!(project[0].databases.contains(&db_a_name));
         assert!(project[0].databases.contains(&db_b_name));
-        let db_entries = database_history(&store, &id, &db_a).unwrap();
+        let db_entries = database_history(&store, &id, &db_a, false).unwrap().entries;
         assert_eq!(db_entries.len(), 2);
         assert_eq!(db_entries[0].action, "updated");
         assert!(db_entries[0]
@@ -2028,7 +2040,9 @@ mod e2e_tests {
             .iter()
             .any(|name| name.contains("inspection_area")));
         assert_eq!(db_entries[1].action, "added");
-        let table_entries = table_history(&store, &id, &db_a, "inspection_area").unwrap();
+        let table_entries = table_history(&store, &id, &db_a, "inspection_area", false)
+            .unwrap()
+            .entries;
         assert_eq!(table_entries.len(), 2);
         assert!(table_entries[0]
             .changes
@@ -2043,41 +2057,48 @@ mod e2e_tests {
         // Commit 3: database rename only affects that database.
         store.update_database(&id, &db_a, "主库改名").unwrap();
         upload(&store);
-        let project = project_history(&store, &id).unwrap();
+        let project = project_history(&store, &id, false).unwrap().entries;
         assert_eq!(project.len(), 3);
         let renamed = "主库改名".to_string();
         assert!(project[0].databases.contains(&renamed));
         assert!(!project[0].databases.contains(&db_b_name));
-        let db_entries = database_history(&store, &id, &db_a).unwrap();
+        let db_entries = database_history(&store, &id, &db_a, false).unwrap().entries;
         assert_eq!(db_entries.len(), 3);
         assert_eq!(db_entries[0].action, "updated");
         assert!(db_entries[0].tables.is_empty());
         assert_eq!(db_entries[0].hash, project[0].hash);
-        let other_db_entries = database_history(&store, &id, &db_b).unwrap();
+        let other_db_entries = database_history(&store, &id, &db_b, false).unwrap().entries;
         assert_eq!(other_db_entries.len(), 2);
         assert_eq!(other_db_entries[0].hash, project[1].hash);
 
         // Commit 4: project rename does not show up as a database or table change.
         store.update_details(&id, "历史页项目改名", None).unwrap();
         upload(&store);
-        let project = project_history(&store, &id).unwrap();
+        let project = project_history(&store, &id, false).unwrap().entries;
         assert_eq!(project.len(), 4);
         assert!(project[0].databases.is_empty());
         assert!(!project[0].deleted);
-        assert_eq!(database_history(&store, &id, &db_a).unwrap().len(), 3);
         assert_eq!(
-            table_history(&store, &id, &db_a, "inspection_area")
+            database_history(&store, &id, &db_a, false)
                 .unwrap()
+                .entries
+                .len(),
+            3
+        );
+        assert_eq!(
+            table_history(&store, &id, &db_a, "inspection_area", false)
+                .unwrap()
+                .entries
                 .len(),
             2
         );
 
         assert!(matches!(
-            project_history(&store, "../bad"),
+            project_history(&store, "../bad", false),
             Err(SyncError::Invalid(_))
         ));
         assert!(matches!(
-            table_history(&store, &id, &db_a, "  "),
+            table_history(&store, &id, &db_a, "  ", false),
             Err(SyncError::Invalid(_))
         ));
 

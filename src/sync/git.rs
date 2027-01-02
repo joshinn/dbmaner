@@ -143,6 +143,9 @@ pub(super) fn ensure_repo(store_dir: &Path, url: &str) -> Result<CacheRepo, Stri
             return Err(format!("无法拉取 Git 仓库 {url}：{}", stderr_text(&output)));
         }
     }
+    // Any successful clone or fetch makes the local cache fresh for history
+    // views (including the sync button flow).
+    super::history::mark_fetched(&cache_dir);
     let branch = detect_branch(&cache_dir);
     Ok(CacheRepo {
         path: cache_dir,
@@ -448,7 +451,9 @@ pub(super) fn push_project_change(
             &["push", "--quiet", "origin", &refspec_out],
         )?;
         if output.status.success() {
-            super::history::clear_fetch_mark(&cache.path);
+            // `git push` updates refs/remotes/origin/<branch>, so the cache is
+            // fresh for the next history view within the TTL window.
+            super::history::mark_fetched(&cache.path);
             return Ok(PushOutcome::Pushed);
         }
         if attempt == 2 {

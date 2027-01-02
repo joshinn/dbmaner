@@ -16,7 +16,9 @@ const props = defineProps({
 
 const open = ref(false);
 const loading = ref(false);
+const refreshing = ref(false);
 const error = ref('');
+const refreshError = ref('');
 const entries = ref([]);
 let requestId = 0;
 
@@ -40,26 +42,61 @@ const subjectText = computed(() =>
 );
 const groups = computed(() => groupHistoryByDate(entries.value));
 
+/**
+ * Stale-while-revalidate: show the local cache immediately (cacheOnly), then
+ * ask the backend to refresh from Git (respecting the server-side fetch TTL)
+ * and replace the list once fresh data arrives.
+ */
 async function load() {
   if (!props.projectId) return;
   const current = ++requestId;
-  loading.value = true;
   error.value = '';
+  refreshError.value = '';
+  entries.value = [];
+  loading.value = true;
+  refreshing.value = false;
+
+  let hasCache = false;
+  try {
+    const cached = await apiGet(`${endpoint.value}?cacheOnly=true`);
+    if (current !== requestId) return;
+    if (cached?.cacheAvailable) {
+      entries.value = Array.isArray(cached.entries) ? cached.entries : [];
+      hasCache = true;
+      loading.value = false;
+    }
+  } catch (_error) {
+    // No local cache yet or repository not configured; the refresh request
+    // below reports the real error to the user.
+  }
+  if (current !== requestId) return;
+
+  refreshing.value = true;
   try {
     const data = await apiGet(endpoint.value);
     if (current !== requestId) return;
     entries.value = Array.isArray(data?.entries) ? data.entries : [];
+    error.value = '';
+    refreshError.value = '';
   } catch (err) {
     if (current !== requestId) return;
-    entries.value = [];
-    error.value = errorMessage(err, '读取改动历史失败，请稍后重试。');
+    if (hasCache) {
+      refreshError.value = '获取最新记录失败，当前显示本地缓存。';
+    } else {
+      entries.value = [];
+      error.value = errorMessage(err, '读取改动历史失败，请稍后重试。');
+    }
   } finally {
-    if (current === requestId) loading.value = false;
+    if (current === requestId) {
+      loading.value = false;
+      refreshing.value = false;
+    }
   }
 }
 
 watch(open, (isOpen) => {
   if (isOpen) load();
+  else requestId += 1;
 });
 
 watch(
@@ -112,10 +149,17 @@ function commitTitle(entry) {
       <p class="dbmaner-modal-desc">
         {{ subjectText }} 的 Git 改动记录，按日期分组显示。
       </p>
+      <div v-if="refreshing && !loading" class="history-refreshing">
+        正在获取最新改动记录…
+      </div>
+      <div v-if="refreshError" class="history-refreshing is-error">{{ refreshError }}</div>
       <div v-if="loading" class="history-state">正在读取改动历史…</div>
       <div v-else-if="error" class="history-state is-error">
         <span>{{ error }}</span>
         <a-button size="small" @click="load">重试</a-button>
+      </div>
+      <div v-else-if="!entries.length && refreshing" class="history-state">
+        正在获取最新改动记录…
       </div>
       <div v-else-if="!entries.length" class="history-state">暂无改动历史</div>
       <div v-else class="history-groups">

@@ -497,6 +497,19 @@ async fn history_endpoints_require_repo_and_return_entries() {
     };
     sync::write_config(&dir, &config).unwrap();
 
+    let cold = send(
+        &app,
+        Request::builder()
+            .uri("/api/projects/p1/history?cacheOnly=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(cold.status(), StatusCode::OK);
+    let cold_body = json_body(cold).await;
+    assert_eq!(cold_body["cacheAvailable"], false);
+    assert_eq!(cold_body["entries"].as_array().unwrap().len(), 0);
+
     for uri in [
         "/api/projects/p1/history",
         "/api/projects/p1/databases/db1/history",
@@ -514,7 +527,21 @@ async fn history_endpoints_require_repo_and_return_entries() {
         );
         let body = json_body(response).await;
         assert_eq!(body["entries"].as_array().unwrap().len(), 0);
+        assert_eq!(body["cacheAvailable"], true);
     }
+
+    let cached = send(
+        &app,
+        Request::builder()
+            .uri("/api/projects/p1/history?cacheOnly=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(cached.status(), StatusCode::OK);
+    let cached_body = json_body(cached).await;
+    assert_eq!(cached_body["cacheAvailable"], true);
+    assert_eq!(cached_body["entries"].as_array().unwrap().len(), 0);
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
 }

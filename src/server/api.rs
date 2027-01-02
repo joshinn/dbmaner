@@ -1340,19 +1340,27 @@ pub(super) async fn resolve_conflict(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct HistoryQuery {
+    cache_only: bool,
+}
+
 pub(super) async fn project_history(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<HistoryQuery>,
 ) -> Response {
+    let cache_only = query.cache_only;
     let result = {
         let id = id.clone();
         run_locked_sync(&state, move |state| {
-            sync::project_history(&state.store, &id)
+            sync::project_history(&state.store, &id, cache_only)
         })
         .await
     };
     match result {
-        Ok(Ok(entries)) => json_no_store(json!({ "entries": entries })),
+        Ok(Ok(entries)) => json_no_store(entries),
         Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -1361,15 +1369,17 @@ pub(super) async fn project_history(
 pub(super) async fn database_history(
     State(state): State<AppState>,
     Path((id, db_id)): Path<(String, String)>,
+    Query(query): Query<HistoryQuery>,
 ) -> Response {
+    let cache_only = query.cache_only;
     let result = {
         run_locked_sync(&state, move |state| {
-            sync::database_history(&state.store, &id, &db_id)
+            sync::database_history(&state.store, &id, &db_id, cache_only)
         })
         .await
     };
     match result {
-        Ok(Ok(entries)) => json_no_store(json!({ "entries": entries })),
+        Ok(Ok(entries)) => json_no_store(entries),
         Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -1378,15 +1388,17 @@ pub(super) async fn database_history(
 pub(super) async fn table_history(
     State(state): State<AppState>,
     Path((id, db_id, table_key)): Path<(String, String, String)>,
+    Query(query): Query<HistoryQuery>,
 ) -> Response {
+    let cache_only = query.cache_only;
     let result = {
         run_locked_sync(&state, move |state| {
-            sync::table_history(&state.store, &id, &db_id, &table_key)
+            sync::table_history(&state.store, &id, &db_id, &table_key, cache_only)
         })
         .await
     };
     match result {
-        Ok(Ok(entries)) => json_no_store(json!({ "entries": entries })),
+        Ok(Ok(entries)) => json_no_store(entries),
         Ok(Err(error)) => sync_error_response(error),
         Err(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
